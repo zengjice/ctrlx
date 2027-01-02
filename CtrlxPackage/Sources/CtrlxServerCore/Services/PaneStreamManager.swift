@@ -263,6 +263,7 @@
 
         private var localRecoveries: [UUID: LocalRecovery] = [:]
         package var localDeliveries: [UUID: LocalPaneStreamDelivery] = [:]
+        package var pendingFailedLocalDeliveries: [UUID: LocalPaneStreamDelivery] = [:]
 
         private var subscriptions: [UUID: Subscription] = [:]
 
@@ -735,6 +736,11 @@
         /// - Parameter subscriptionId: The subscription ID returned from subscribe()
         public func unsubscribe(_ subscriptionId: UUID) async {
             localDeliveries.removeValue(forKey: subscriptionId)?.stop()
+            pendingFailedLocalDeliveries.removeValue(forKey: subscriptionId)?.stop()
+            await unsubscribeSubscriptionState(subscriptionId)
+        }
+
+        private func unsubscribeSubscriptionState(_ subscriptionId: UUID) async {
             localRecoveries.removeValue(forKey: subscriptionId)?.task.cancel()
             guard let subscription = subscriptions.removeValue(forKey: subscriptionId) else {
                 logger.debug("Subscription not found: \(subscriptionId)")
@@ -930,10 +936,22 @@
                 ) else {
                 if !Task.isCancelled, localRecoveries[subscriptionId]?.token == token {
                     let callback = subscriptions[subscriptionId]?.onResync
-                    // The failure event must outlive removal of the subscription.
-                    _ = localDeliveries.removeValue(forKey: subscriptionId)
-                    await unsubscribe(subscriptionId)
-                    callback?(.failure(TmuxError.invalidPane(target: subscription.paneId)))
+                    let delivery = localDeliveries.removeValue(forKey: subscriptionId)
+                    let failure = TmuxError.invalidPane(target: subscription.paneId)
+                    // Detach our own recovery handle before teardown so we don't cancel
+                    // control-mode cleanup, and queue the terminal failure synchronously
+                    // so an activation or cancellation arriving during await sees it.
+                    localRecoveries.removeValue(forKey: subscriptionId)
+                    if let delivery {
+                        delivery.reset(.failure(failure))
+                        if !delivery.isActivated, !isShuttingDown {
+                            pendingFailedLocalDeliveries[subscriptionId] = delivery
+                        }
+                    }
+                    await unsubscribeSubscriptionState(subscriptionId)
+                    if delivery == nil {
+                        callback?(.failure(failure))
+                    }
                 }
                 return
             }
@@ -1028,6 +1046,10 @@
                 delivery.stop()
             }
             localDeliveries.removeAll()
+            for delivery in pendingFailedLocalDeliveries.values {
+                delivery.stop()
+            }
+            pendingFailedLocalDeliveries.removeAll()
             for recovery in localRecoveries.values {
                 recovery.task.cancel()
             }
@@ -1353,6 +1375,7 @@
             // unsubscribed, but this guards against shutdown ordering bugs).
             for subId in context.subscriberIds {
                 localDeliveries.removeValue(forKey: subId)?.stop()
+                pendingFailedLocalDeliveries.removeValue(forKey: subId)?.stop()
                 localRecoveries.removeValue(forKey: subId)?.task.cancel()
                 subscriptions.removeValue(forKey: subId)
             }

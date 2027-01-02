@@ -168,6 +168,9 @@
         package var workspaceRecoveryReady = false
         package var workspaceAgentDiscoveryComplete = false
         @ObservationIgnored package var recoveryAgentDescriptors: [UUID: (source: AgentForkSource, runtimeID: String, descriptor: AgentResumeDescriptor)] = [:]
+        @ObservationIgnored package var recoveryDescriptorRetryBackoff = RecoveryDescriptorRetryBackoff()
+        @ObservationIgnored package var recoveryRoleListCache = RecoveryRoleListCache()
+        @ObservationIgnored package var recoveryClockNow: @MainActor () -> ContinuousClock.Instant = { .now }
 
         /// Pane state and session tracking manager
         public let windowManager: MirrorWindowManager

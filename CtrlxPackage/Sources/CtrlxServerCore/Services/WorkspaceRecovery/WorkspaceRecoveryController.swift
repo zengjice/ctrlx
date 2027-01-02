@@ -37,6 +37,12 @@ final package class WorkspaceRecoveryController {
     @ObservationIgnored private var bootID: String?
     @ObservationIgnored private var operationInProgress = false
     @ObservationIgnored private var stopping = false
+
+    /// True while `stop()` is capturing the final shutdown checkpoint.
+    package var isStopping: Bool {
+        stopping
+    }
+
     @ObservationIgnored private var periodicTask: Task<Void, Never>?
     @ObservationIgnored package var onStateChange: (() -> Void)?
     @ObservationIgnored package var onRecoveryCompleted: (() -> Void)?

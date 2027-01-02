@@ -490,18 +490,34 @@ extension AntigravityPluginCore {
         let visiblePrompt: AntigravityNativePromptMatch
         let autoReview: Bool
         if let context = form.nativePermission {
-            switch await native.stepState(context, currentLines) {
-            case .settled:
-                retireNativeForm(baseRequestID: form.baseRequestID, pane: pane)
-                return (base: base, published: nil)
-            case let .pending(generation, match):
-                boundGeneration = generation
-                visiblePrompt = match
-            case nil:
-                boundGeneration = nil
-                visiblePrompt = .unverifiable
+            if let inspect = native.inspect {
+                let inspected = await inspect(context, currentLines)
+                switch inspected.stepState {
+                case .settled:
+                    retireNativeForm(baseRequestID: form.baseRequestID, pane: pane)
+                    return (base: base, published: nil)
+                case let .pending(generation, match):
+                    boundGeneration = generation
+                    visiblePrompt = match
+                case nil:
+                    boundGeneration = nil
+                    visiblePrompt = .unverifiable
+                }
+                autoReview = inspected.isAutoReview
+            } else {
+                switch await native.stepState(context, currentLines) {
+                case .settled:
+                    retireNativeForm(baseRequestID: form.baseRequestID, pane: pane)
+                    return (base: base, published: nil)
+                case let .pending(generation, match):
+                    boundGeneration = generation
+                    visiblePrompt = match
+                case nil:
+                    boundGeneration = nil
+                    visiblePrompt = .unverifiable
+                }
+                autoReview = await native.isAutoReview(context, currentLines)
             }
-            autoReview = await native.isAutoReview(context, currentLines)
         } else {
             boundGeneration = nil
             visiblePrompt = .unverifiable

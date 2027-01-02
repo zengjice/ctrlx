@@ -170,6 +170,7 @@ package extension AppCoordinator {
                 return nil
             }
             recoveryAgentDescriptors[paneUUID] = (source, proof.runtimeID, descriptor)
+            recoveryDescriptorRetryBackoff.clear(paneID: paneUUID)
             archivedAgentTracker.updateDescriptor(
                 descriptor,
                 forPane: paneUUID,

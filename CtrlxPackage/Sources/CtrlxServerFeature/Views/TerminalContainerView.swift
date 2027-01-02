@@ -1,8 +1,8 @@
-import CtrlxServerCore
-import CtrlxServerRuntime
 import AppKit
 import CtrlxCommon
 import CtrlxNetworking
+import CtrlxServerCore
+import CtrlxServerRuntime
 import Dependencies
 import Logging
 import SwiftTerm
@@ -205,6 +205,8 @@ struct TerminalContainerView: NSViewRepresentable {
         private weak var quickActionRouter: TerminalQuickActionRouter?
         private var subscriptionId: UUID?
         private var connectionTask: Task<Void, Never>?
+        private var mouseSyncTask: Task<Void, Never>?
+        private var terminalStateEpoch: UInt64 = 0
         private var isStopped = false
         private var streamState: StreamState = .disconnected
         private var columns = 80
@@ -275,14 +277,20 @@ struct TerminalContainerView: NSViewRepresentable {
             }
         }
 
+        private static let maximumQueuedBytes = 512 * 1_024
+        private static let earlyDrainQueuedBytes = 256 * 1_024
+
         /// Limits SwiftTerm parsing/drawing to a bounded MainActor time slice.
-        /// Pending keyboard input forces smaller chunks and a yield after each
-        /// feed while preserving the exact terminal byte order.
+        /// Steady bulk output is paced at ~60 Hz while initial/small bursts,
+        /// pending keyboard input, and backpressure approaching the 512 KiB
+        /// resync cap wake immediately without losing byte order.
         private lazy var feedCoalescer = TerminalFeedCoalescer(
             id: "local:\(paneState?.paneId ?? "unknown")",
             maximumFeedBytes: 8_192,
             prioritizedFeedBytes: 4_096,
             maximumTurnDuration: .milliseconds(2),
+            minimumFlushInterval: .milliseconds(16),
+            earlyDrainByteThreshold: Self.earlyDrainQueuedBytes,
             shouldPrioritizeInput: { [weak self] in
                 guard let self else { return false }
                 return self.pendingInputBatchCount > 0 || self.keyCoalescer.hasPendingKeys
@@ -359,6 +367,7 @@ struct TerminalContainerView: NSViewRepresentable {
                 guard let self, !keys.isEmpty, self.admitEdit() else { return }
                 self.quickActionEndpoint?.recordInput()
                 self.keyCoalescer.enqueue(keys)
+                self.feedCoalescer.wakeForPendingInput()
             }
 
             terminalView.onExpandCodexQuestions = { [weak self] count, questionID in
@@ -375,6 +384,7 @@ struct TerminalContainerView: NSViewRepresentable {
                     let paneID = self.paneState?.paneId, let tmux = self.tmuxService
                 else { return false }
                 do {
+                    self.feedCoalescer.wakeForPendingInput()
                     return try await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
                         try await tmux.expandCodexQuestions(paneID: paneID, expectedCount: count, expectedQuestionID: questionID)
                     }
@@ -432,6 +442,7 @@ struct TerminalContainerView: NSViewRepresentable {
             terminalView.onFileDrop = { [weak self] urls in
                 guard let self, let paneState = self.paneState, self.admitEdit() else { return }
                 self.quickActionEndpoint?.recordInput()
+                self.feedCoalescer.wakeForPendingInput()
                 let receivedAt = ContinuousClock.now
                 Task {
                     await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
@@ -450,17 +461,22 @@ struct TerminalContainerView: NSViewRepresentable {
                 let receivedAt = ContinuousClock.now
                 self.quickActionEndpoint?.recordInput()
                 self.keyCoalescer.flushPending()
+                let estimatedBytes = max(1, content.plainText.utf8.count + content.images.count)
+                self.addPendingInput(byteCount: estimatedBytes, paneId: pane.paneId)
                 let generation = self.inputGeneration
                 let previous = self.pendingKeyTask
                 self.pendingKeyTask = Task { @MainActor [weak self] in
                     await previous?.value
-                    guard let self, !Task.isCancelled, self.inputGeneration == generation, let tmux = self.tmuxService else { return }
+                    guard let self else { return }
+                    defer { self.removePendingInput(byteCount: estimatedBytes, paneId: pane.paneId) }
+                    guard !Task.isCancelled, self.inputGeneration == generation, let tmux = self.tmuxService else { return }
                     do {
                         @Dependency(RoomNotePasteClient.self) var paste
                         let parts = try await paste.localPastes(content)
                         for part in parts {
                             try Task.checkCancellation()
                             guard self.inputGeneration == generation else { return }
+                            self.feedCoalescer.wakeForPendingInput()
                             try await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
                                 try await tmux.loadAndPasteBuffer(target: pane.paneId, content: part, bufferName: "ctrlx-note-\(UUID())", preserveLineFeeds: true, expectedWorkspacePane: pane.workspaceIdentity)
                             }
@@ -598,6 +614,9 @@ struct TerminalContainerView: NSViewRepresentable {
                 let tmuxService,
                 let content = DroppedPathFormatter.format(urls: urls)
             else { return }
+            let byteCount = max(1, content.utf8.count)
+            addPendingInput(byteCount: byteCount, paneId: paneId)
+            defer { removePendingInput(byteCount: byteCount, paneId: paneId) }
             do {
                 // Per-drop buffer name. The host's tmux command queue isn't
                 // strictly ordered across our async load/paste pair (the
@@ -606,6 +625,7 @@ struct TerminalContainerView: NSViewRepresentable {
                 // quickly), so a stable name like `ctrlx-drop` would lose
                 // the first drop's contents under that race. The UUID suffix
                 // gives each drop its own buffer; `-d` cleans them up.
+                feedCoalescer.wakeForPendingInput()
                 try await tmuxService.loadAndPasteBuffer(
                     target: target,
                     content: content,
@@ -665,6 +685,7 @@ struct TerminalContainerView: NSViewRepresentable {
 
             pendingKeyTask?.cancel()
             pendingKeyTask = nil
+            _ = advanceTerminalStateEpoch()
             inputGeneration &+= 1
             pendingInputBatchCount = 0
             pendingInputBytes = 0
@@ -722,7 +743,7 @@ struct TerminalContainerView: NSViewRepresentable {
                     expectedWorkspacePane: expectedWorkspacePane,
                     onData: { [weak self] data in
                         guard let self, !self.isStopped else { return true }
-                        guard self.feedCoalescer.queuedBytes + data.count <= 512 * 1_024 else { return false }
+                        guard self.feedCoalescer.queuedBytes + data.count <= Self.maximumQueuedBytes else { return false }
                         self.handleData(data)
                         return true
                     },
@@ -735,30 +756,78 @@ struct TerminalContainerView: NSViewRepresentable {
                     }
                 )
 
-                guard !Task.isCancelled, !isStopped else {
-                    await paneStreamManager.unsubscribe(result.subscriptionId)
-                    return
-                }
-                subscriptionId = result.subscriptionId
-                updateState(.connected)
-
-                // Update dimensions from result
-                updateTerminalDimensions(cols: result.width, rows: result.height)
-
-                // Feed initial content to terminal
-                if !result.initialContent.isEmpty {
-                    handleData(result.initialContent)
-                }
-                await paneStreamManager.activateLocalSubscription(result.subscriptionId)
-
-                // capture-pane doesn't include DEC private mode state (mouse
-                // tracking). Query tmux for the pane's mouse flags and inject
-                // the enable sequences so SwiftTerm enters the correct mode.
-                await syncMouseMode(target: target, tmuxService: tmuxService)
+                _ = await completeLocalBootstrap(
+                    result: result,
+                    activateSubscription: { id in
+                        await paneStreamManager.activateLocalSubscription(id)
+                    },
+                    unsubscribe: { id in
+                        await paneStreamManager.unsubscribe(id)
+                    },
+                    fetchMouseMode: {
+                        try await tmuxService.getPaneMouseMode(target)
+                    }
+                )
             } catch {
                 guard !Task.isCancelled, !isStopped else { return }
                 updateState(.error(error.localizedDescription))
             }
+        }
+
+        @discardableResult
+        package func completeLocalBootstrap(
+            result: PaneStreamManager.SubscriptionResult,
+            activateSubscription: @MainActor (UUID) async -> Void,
+            unsubscribe: @MainActor (UUID) async -> Void,
+            fetchMouseMode: @escaping @MainActor () async throws -> TmuxService.PaneMouseMode
+        ) async -> Bool {
+            guard !Task.isCancelled, !isStopped else {
+                await unsubscribe(result.subscriptionId)
+                return false
+            }
+            subscriptionId = result.subscriptionId
+            updateState(.connected)
+
+            // Update dimensions from result
+            let stateEpoch = advanceTerminalStateEpoch()
+            updateTerminalDimensions(cols: result.width, rows: result.height)
+
+            // Feed initial content in time-sliced batches before activating
+            // live streaming and mouse-mode sync so bootstrap bytes stay
+            // ordered without blocking MainActor on large scrollback.
+            if !result.initialContent.isEmpty {
+                handleData(result.initialContent)
+                let drained = await feedCoalescer.drainPendingInSlices()
+                guard drained else {
+                    if Task.isCancelled || isStopped {
+                        await unsubscribe(result.subscriptionId)
+                    }
+                    return false
+                }
+            }
+            guard !Task.isCancelled, !isStopped, terminalStateEpoch == stateEpoch else {
+                if Task.isCancelled || isStopped {
+                    await unsubscribe(result.subscriptionId)
+                }
+                return false
+            }
+            await activateSubscription(result.subscriptionId)
+
+            // Re-verify epoch after awaiting actor-isolated activation in case
+            // a queued resync snapshot or failure superseded this bootstrap.
+            guard !Task.isCancelled, !isStopped, terminalStateEpoch == stateEpoch else {
+                return false
+            }
+
+            // capture-pane doesn't include DEC private mode state (mouse
+            // tracking). Query tmux for the pane's mouse flags and inject
+            // the enable sequences so SwiftTerm enters the correct mode.
+            let syncTask = scheduleMouseModeSync(
+                expectedEpoch: stateEpoch,
+                fetchMouseMode: fetchMouseMode
+            )
+            await syncTask.value
+            return true
         }
 
         // MARK: Title Handling
@@ -806,6 +875,7 @@ struct TerminalContainerView: NSViewRepresentable {
         private func addPendingInput(byteCount: Int, paneId: String) {
             pendingInputBatchCount += 1
             pendingInputBytes += byteCount
+            feedCoalescer.wakeForPendingInput()
             recordPendingInput(paneId: paneId)
         }
 
@@ -824,57 +894,143 @@ struct TerminalContainerView: NSViewRepresentable {
             )
         }
 
+        private func advanceTerminalStateEpoch() -> UInt64 {
+            terminalStateEpoch &+= 1
+            mouseSyncTask?.cancel()
+            mouseSyncTask = nil
+            return terminalStateEpoch
+        }
+
         private func handleResync(_ result: Result<PaneStreamManager.SubscriptionResult, Error>) {
             guard !isStopped else { return }
             switch result {
             case let .success(snapshot):
-                updateTerminalDimensions(cols: snapshot.width, rows: snapshot.height)
-                feedCoalescer.replace(with: snapshot.initialContent) { [weak self] in
-                    guard let self else { return }
-                    hasScrolledInitial = false
-                    terminalView.getTerminal().resetToInitialState()
-                    terminalView.preserveUserScroll = false
-                }
-                terminalView.preserveUserScroll = true
+                let stateEpoch = advanceTerminalStateEpoch()
+                applyResyncSnapshot(
+                    width: snapshot.width,
+                    height: snapshot.height,
+                    initialContent: snapshot.initialContent
+                )
 
                 if let paneState, let tmuxService {
-                    Task { [weak self] in
-                        await self?.syncMouseMode(target: paneState.target, tmuxService: tmuxService)
-                    }
+                    _ = scheduleMouseModeSync(
+                        target: paneState.target,
+                        tmuxService: tmuxService,
+                        expectedEpoch: stateEpoch
+                    )
                 }
 
             case let .failure(error):
+                _ = advanceTerminalStateEpoch()
                 updateState(.error("Terminal resync failed: \(error.localizedDescription)"))
             }
         }
 
+        private func applyResyncSnapshot(width: Int, height: Int, initialContent: Data) {
+            feedCoalescer.discardPending()
+            updateTerminalDimensions(cols: width, rows: height)
+            feedCoalescer.replace(with: initialContent) { [weak self] in
+                guard let self else { return }
+                hasScrolledInitial = false
+                terminalView.getTerminal().resetToInitialState()
+                terminalView.preserveUserScroll = false
+            }
+            terminalView.preserveUserScroll = true
+        }
+
+        /// Test seam exposing resync snapshot reset + epoch advancement.
+        @discardableResult
+        package func applyResyncSnapshotForTesting(
+            width: Int = 80,
+            height: Int = 24,
+            initialContent: Data = Data()
+        ) -> UInt64 {
+            let stateEpoch = advanceTerminalStateEpoch()
+            applyResyncSnapshot(width: width, height: height, initialContent: initialContent)
+            return stateEpoch
+        }
+
+        package func enqueueDataForTesting(_ data: Data) {
+            handleData(data)
+        }
+
+        package func configureFeedCoalescerForTesting(_ coalescer: TerminalFeedCoalescer) {
+            feedCoalescer = coalescer
+        }
+
+        package var hasPendingInputForTesting: Bool {
+            pendingInputBatchCount > 0 || keyCoalescer.hasPendingKeys
+        }
+
+        package func feedDataNowForTesting(_ data: Data) {
+            feedDataNow(data)
+        }
+
         // MARK: Mouse Mode Sync
+
+        package static func mouseTrackingEscapeSequence(for mode: TmuxService.PaneMouseMode) -> String? {
+            let prefix: String
+            switch mode {
+            case .standard:
+                prefix = "\u{1b}[?1000h"
+            case .button:
+                prefix = "\u{1b}[?1002h"
+            case .any:
+                prefix = "\u{1b}[?1003h"
+            case .off:
+                return nil
+            }
+            // SGR encoding (almost always paired with mouse tracking)
+            return prefix + "\u{1b}[?1006h"
+        }
+
+        @discardableResult
+        private func scheduleMouseModeSync(
+            target: String,
+            tmuxService: TmuxService,
+            expectedEpoch: UInt64
+        ) -> Task<Void, Never> {
+            scheduleMouseModeSync(expectedEpoch: expectedEpoch) {
+                try await tmuxService.getPaneMouseMode(target)
+            }
+        }
+
+        @discardableResult
+        package func scheduleMouseModeSync(
+            expectedEpoch: UInt64,
+            fetchMouseMode: @escaping @MainActor () async throws -> TmuxService.PaneMouseMode
+        ) -> Task<Void, Never> {
+            guard !isStopped, terminalStateEpoch == expectedEpoch else {
+                return Task { }
+            }
+            mouseSyncTask?.cancel()
+            let task: Task<Void, Never> = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await syncMouseMode(expectedEpoch: expectedEpoch, fetchMouseMode: fetchMouseMode)
+            }
+            mouseSyncTask = task
+            return task
+        }
 
         /// Queries the tmux pane's mouse tracking flags and injects the
         /// corresponding DEC private mode sequences into SwiftTerm.
         /// `capture-pane` only captures text + SGR attributes, not terminal
         /// state like mouse mode, so the mirror must sync this separately.
-        private func syncMouseMode(target: String, tmuxService: TmuxService) async {
+        package func syncMouseMode(
+            expectedEpoch: UInt64,
+            fetchMouseMode: @MainActor () async throws -> TmuxService.PaneMouseMode
+        ) async {
             do {
-                let result = try await tmuxService.getPaneMouseMode(target)
-                guard result != .off else { return }
+                let result = try await fetchMouseMode()
+                guard !Task.isCancelled, !isStopped, terminalStateEpoch == expectedEpoch else { return }
+                guard let sequences = Self.mouseTrackingEscapeSequence(for: result) else { return }
 
-                var sequences = ""
-                switch result {
-                case .standard:
-                    sequences += "\u{1b}[?1000h"
-                case .button:
-                    sequences += "\u{1b}[?1002h"
-                case .any:
-                    sequences += "\u{1b}[?1003h"
-                case .off:
-                    break
+                let pendingBeforeMouseSync = feedCoalescer.queuedBytes
+                if pendingBeforeMouseSync > 0 {
+                    let drained = await feedCoalescer.drainPendingInSlices(maxBytes: pendingBeforeMouseSync)
+                    guard drained else { return }
                 }
-                // SGR encoding (almost always paired with mouse tracking)
-                if result != .off {
-                    sequences += "\u{1b}[?1006h"
-                }
-
+                guard !Task.isCancelled, !isStopped, terminalStateEpoch == expectedEpoch else { return }
                 terminalView.feed(byteArray: Array(sequences.utf8)[...])
             } catch {
                 // Non-fatal — mouse just won't work until the app redraws
@@ -905,6 +1061,7 @@ struct TerminalContainerView: NSViewRepresentable {
             // can re-apply them when SwiftTerm's async processSizeChange fires.
             terminalView.lockedDimensions = (cols: columns, rows: rows)
             if changed {
+                feedCoalescer.flushPendingNow()
                 terminalView.getTerminal().resize(cols: columns, rows: rows)
                 updateTerminalFrameSize()
                 reapplyDimensionsIfNeeded()
