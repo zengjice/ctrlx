@@ -1,6 +1,6 @@
-import CtrlxServerCore
 import AppKit
 import CtrlxCommon
+import CtrlxServerCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -288,7 +288,7 @@ struct SidebarAgentTabDrop: NSViewRepresentable {
                     .withSymbolConfiguration(.init(paletteColors: [.white, .systemRed]))
                 icon?.draw(in: CGRect(x: rect.maxX - 34, y: rect.midY - 10, width: 20, height: 20))
             } else if highlight.roomID == nil, rect.height >= 24 {
-                let text = "Move to New Room…" as NSString
+                let text = "Move to New Folder Session…" as NSString
                 let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: NSColor.labelColor]
                 let size = text.size(withAttributes: attributes)
                 text.draw(at: CGPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2), withAttributes: attributes)

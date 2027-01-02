@@ -26,6 +26,7 @@ extension AgentWorkflowService {
         response.supportsNotificationRead = true
         let supportsRoomWorkflows = request.roomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion
         let supportsEnhancements = request.workflowEnhancementsVersion == AgentWorkflowWire.enhancementsVersion
+        let supportsAcceptance = request.workflowAcceptanceVersion == AgentWorkflowWire.acceptanceVersion
         switch request.operation {
         case let .roomCatalog(roomID):
             try Self.requireRoomWorkflowVersion(request)
@@ -109,7 +110,7 @@ extension AgentWorkflowService {
             response.launchCatalog = try await launchCatalog(pluginID, providerID, refresh, workingDirectory)
         case let .terminal(pane):
             let matches = archive.runs.reversed().filter { run in
-                guard supportsRoomWorkflows || run.definition.roomID == nil else { return false }
+                guard supportsRoomWorkflows || !run.isCrossHost else { return false }
                 return run.instances.contains { $0.workspacePane.isSamePane(as: pane) }
             }
             if let run = matches.first(where: { !$0.status.isTerminal }) ?? matches.first {
@@ -121,8 +122,8 @@ extension AgentWorkflowService {
         case let .definitions(offset):
             let allDefinitions = archive.allDefinitions
             let visibleDefinitions = allDefinitions.filter { definition in
-                (supportsRoomWorkflows || definition.roomID == nil)
-                    && (supportsEnhancements || (!definition.isReadOnlyBuiltIn && !definition.usesEnhancementsFeature))
+                (supportsEnhancements || (!definition.isReadOnlyBuiltIn && !definition.usesEnhancementsFeature))
+                    && (supportsAcceptance || !definition.usesAcceptanceFeature)
             }
             let total = visibleDefinitions.count
             guard (0...total).contains(offset) else { throw AgentWorkflowError("The workflow list changed. Reload it.") }
@@ -130,25 +131,24 @@ extension AgentWorkflowService {
                 .dropFirst(offset)
                 .prefix(AgentWorkflowWire.maximumPageItems)
                 .map { definition in
-                    let pool = definition.roomID != nil ? archive.allInstances : archive.instances
-                    return AgentWorkflowDefinitionSummary(definition.resolvingAgents(in: pool), includingAgents: true)
+                    AgentWorkflowDefinitionSummary(definition.resolvingAgents(in: archive.instances), includingAgents: true)
                 }
             response.definitions = try Self.pageSlice(slice, totalCount: total, offset: offset)
         case let .definition(id):
             guard let definition = archive.definition(id: id) else {
                 throw AgentWorkflowError("This workflow configuration no longer exists.")
             }
-            if definition.roomID != nil {
-                try Self.requireRoomWorkflowVersion(request)
-            }
             if definition.isReadOnlyBuiltIn || definition.usesEnhancementsFeature {
                 try Self.requireEnhancementsVersion(request)
+            }
+            if definition.usesAcceptanceFeature {
+                try Self.requireAcceptanceVersion(request)
             }
             response.definition = definition
         case let .save(definition, expectedRevision, clearWorkingDirectory):
             let existing = archive.definition(id: definition.id)
-            if definition.roomID != nil || existing?.roomID != nil {
-                try Self.requireRoomWorkflowVersion(request)
+            if definition.hasCrossHostBindings {
+                throw AgentWorkflowError("Workflow configurations do not belong to a Room and cannot save remote Host bindings. Choose a Room and remote Agents when starting a run.")
             }
             if
                 definition.isReadOnlyBuiltIn
@@ -157,28 +157,35 @@ extension AgentWorkflowService {
                     || existing?.usesEnhancementsFeature == true {
                 try Self.requireEnhancementsVersion(request)
             }
+            if definition.usesAcceptanceFeature || existing?.usesAcceptanceFeature == true {
+                try Self.requireAcceptanceVersion(request)
+            }
             response.definition = try await save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory)
         case let .deleteDefinition(id, expectedRevision):
             let existing = archive.definition(id: id)
-            if existing?.roomID != nil {
-                try Self.requireRoomWorkflowVersion(request)
-            }
             if existing?.isReadOnlyBuiltIn == true || existing?.usesEnhancementsFeature == true {
                 try Self.requireEnhancementsVersion(request)
+            }
+            if existing?.usesAcceptanceFeature == true {
+                try Self.requireAcceptanceVersion(request)
             }
             try await deleteDefinition(id: id, expectedRevision: expectedRevision)
         case let .start(definitionID, expectedRevision, requestID, authorizationExpiresAt, initialInput, roleBindings, roleLaunchSpecs, notifyOnAgentCompletion, additionalAttachmentIDs, allowDirectoryMismatch, confirmedDirectoryFingerprint, presetOptions, startRoomID):
             let existing = archive.definition(id: definitionID)
-            if startRoomID != nil || existing?.roomID != nil {
+            let requestsCrossHost = roleBindings?.values.contains(where: { $0.hostID != store.hostID }) == true
+                || roleLaunchSpecs?.values.contains(where: { ($0.hostID ?? store.hostID) != store.hostID }) == true
+            if requestsCrossHost {
                 try Self.requireRoomWorkflowVersion(request)
             }
             if
                 existing?.isReadOnlyBuiltIn == true
                     || existing?.usesEnhancementsFeature == true
                     || presetOptions?.isEmpty == false
-                    || startRoomID != nil
                     || roleLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true {
                 try Self.requireEnhancementsVersion(request)
+            }
+            if existing?.usesAcceptanceFeature == true || presetOptions?.acceptance == true {
+                try Self.requireAcceptanceVersion(request)
             }
             let run: AgentWorkflowRun
             do {
@@ -206,7 +213,7 @@ extension AgentWorkflowService {
         case let .runs(offset):
             let visibleRuns = supportsRoomWorkflows
                 ? archive.runs
-                : archive.runs.filter { $0.definition.roomID == nil }
+                : archive.runs.filter { !$0.isCrossHost }
             let total = visibleRuns.count
             guard (0...total).contains(offset) else { throw AgentWorkflowError("The workflow list changed. Reload it.") }
             let configuration = await retryConfiguration()
@@ -224,12 +231,12 @@ extension AgentWorkflowService {
             response.runs = try Self.pageSlice(slice, totalCount: total, offset: offset)
         case let .run(id):
             let run = try Self.run(id, in: archive)
-            if run.definition.roomID != nil {
+            if run.isCrossHost {
                 try Self.requireRoomWorkflowVersion(request)
             }
             response.run = await runState(run, in: archive)
         case let .acknowledgeNotification(runID, eventID):
-            if try Self.run(runID, in: archive).definition.roomID != nil {
+            if try Self.run(runID, in: archive).isCrossHost {
                 try Self.requireRoomWorkflowVersion(request)
             }
             try await acknowledgeNotification(runID: runID, eventID: eventID)
@@ -242,13 +249,13 @@ extension AgentWorkflowService {
             )
         case let .runDefinition(id):
             let run = try Self.run(id, in: archive)
-            if run.definition.roomID != nil {
+            if run.isCrossHost {
                 try Self.requireRoomWorkflowVersion(request)
             }
             response.definition = run.definition
         case let .invocations(runID, offset):
             let run = try Self.run(runID, in: archive)
-            if run.definition.roomID != nil {
+            if run.isCrossHost {
                 try Self.requireRoomWorkflowVersion(request)
             }
             let total = run.invocations.count
@@ -261,7 +268,7 @@ extension AgentWorkflowService {
             response.invocations = try Self.pageSlice(slice, totalCount: total, offset: offset)
         case let .text(runID, invocationID, part, offset):
             let run = try Self.run(runID, in: archive)
-            if run.definition.roomID != nil {
+            if run.isCrossHost {
                 try Self.requireRoomWorkflowVersion(request)
             }
             guard let invocation = run.invocations.first(where: { $0.id == invocationID }) else {
@@ -276,31 +283,31 @@ extension AgentWorkflowService {
             }
             response.text = try Self.textPage(text, offset: offset)
         case let .decideApproval(runID, invocationID, revision, approve):
-            if archive.runs.first(where: { $0.id == runID })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == runID })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             let run = try await decideApproval(runID: runID, invocationID: invocationID, expectedRevision: revision, approve: approve, operatorName: operatorName)
             response.run = try await runState(run, in: snapshot())
         case let .pause(id, revision):
-            if archive.runs.first(where: { $0.id == id })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == id })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             let run = try await pause(runID: id, expectedRevision: revision)
             response.run = try await runState(run, in: snapshot())
         case let .remindStep(runID, invocationID, revision):
-            if archive.runs.first(where: { $0.id == runID })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == runID })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             let run = try await remindStep(runID: runID, invocationID: invocationID, expectedRevision: revision)
             response.run = try await runState(run, in: snapshot())
         case let .checkInStep(runID, invocationID, revision):
-            if archive.runs.first(where: { $0.id == runID })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == runID })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             let run = try await checkInStep(runID: runID, invocationID: invocationID, expectedRevision: revision)
             response.run = try await runState(run, in: snapshot())
         case let .backgroundResult(runID, invocationID, offset):
-            if archive.runs.first(where: { $0.id == runID })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == runID })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             guard let backgroundRecovery else { throw AgentWorkflowError("Background reply review is unavailable on this Host.") }
@@ -309,7 +316,7 @@ extension AgentWorkflowService {
             response.backgroundResult = proof.descriptor
             response.text = try Self.textPage(proof.text, offset: offset)
         case let .acceptBackgroundResult(runID, invocationID, revision, sha256, expectedTurnID, confirmedLiveProcess, confirmedLaterConversation, confirmedUnrequestedCompletion):
-            if archive.runs.first(where: { $0.id == runID })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == runID })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             guard let backgroundRecovery else { throw AgentWorkflowError("Background reply review is unavailable on this Host.") }
@@ -326,13 +333,13 @@ extension AgentWorkflowService {
             )
             response.run = try await runState(run, in: snapshot())
         case let .retryUncertainStep(runID, invocationID, revision):
-            if archive.runs.first(where: { $0.id == runID })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == runID })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             let run = try await retryUncertainStep(runID: runID, invocationID: invocationID, expectedRevision: revision)
             response.run = try await runState(run, in: snapshot())
         case let .latestReply(runID, invocationID, offset):
-            if archive.runs.first(where: { $0.id == runID })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == runID })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             guard let backgroundRecovery else { throw AgentWorkflowError("Latest reply review is unavailable on this Host.") }
@@ -341,7 +348,7 @@ extension AgentWorkflowService {
             response.latestReply = proof.descriptor
             response.text = try Self.textPage(proof.reply.text, offset: offset)
         case let .acceptLatestReply(runID, invocationID, revision, turnID, sha256, confirmedUnrequestedCompletion):
-            if archive.runs.first(where: { $0.id == runID })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == runID })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             guard let backgroundRecovery else { throw AgentWorkflowError("Latest reply review is unavailable on this Host.") }
@@ -356,25 +363,25 @@ extension AgentWorkflowService {
             )
             response.run = try await runState(run, in: snapshot())
         case let .resume(id, revision, roundLimit):
-            if archive.runs.first(where: { $0.id == id })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == id })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             let run = try await resume(runID: id, expectedRevision: revision, roundLimit: roundLimit)
             response.run = try await runState(run, in: snapshot())
         case let .renewAndResume(id, revision, roundLimit, expiresAt):
-            if archive.runs.first(where: { $0.id == id })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == id })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             let run = try await resume(runID: id, expectedRevision: revision, roundLimit: roundLimit, authorizationExpiresAt: expiresAt)
             response.run = try await runState(run, in: snapshot())
         case let .end(id, revision):
-            if archive.runs.first(where: { $0.id == id })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == id })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             let run = try await end(runID: id, expectedRevision: revision)
             response.run = try await runState(run, in: snapshot())
         case let .deleteRun(id, revision):
-            if archive.runs.first(where: { $0.id == id })?.definition.roomID != nil {
+            if archive.runs.first(where: { $0.id == id })?.isCrossHost == true {
                 try Self.requireRoomWorkflowVersion(request)
             }
             try await deleteRun(id: id, expectedRevision: revision)
@@ -395,7 +402,7 @@ extension AgentWorkflowService {
         if let runID = response.run?.summary.id {
             let current = try await snapshot()
             response.run?.notification = current.notification(for: runID)
-            if let run = current.runs.first(where: { $0.id == runID }), run.status == .paused {
+            if let run = current.runs.first(where: { $0.id == runID }), run.status == .paused, run.restartRecoveryPending != true {
                 if let backgroundRecovery {
                     let backgroundStatuses = await backgroundRecovery.backgroundReplyStatuses(in: run, archive: current)
                     let verifiableBackgroundIDs = await backgroundRecovery.verifiableBackgroundResultInvocationIDs(
@@ -449,13 +456,19 @@ extension AgentWorkflowService {
         }
     }
 
+    private static func requireAcceptanceVersion(_ request: ManageAgentWorkflows) throws {
+        guard request.workflowAcceptanceVersion == AgentWorkflowWire.acceptanceVersion else {
+            throw AgentWorkflowError("Update CtrlX to use workflow acceptance testing (Design/Verify test cases and return-to-loop).")
+        }
+    }
+
     private func runState(_ run: AgentWorkflowRun, in archive: AgentWorkflowArchive) async -> AgentWorkflowRunState {
         let retry = run.status == .paused ? await retryStatus(for: run, in: archive, configuration: retryConfiguration()) : nil
-        let isRoomRun = run.definition.roomID != nil
-        let hostNames = isRoomRun ? await hostDisplayNames() : [:]
+        let isCrossHost = run.isCrossHost
+        let hostNames = isCrossHost ? await hostDisplayNames() : [:]
         var state = AgentWorkflowRunState(
             run,
-            currentInstances: isRoomRun ? archive.allInstances : archive.instances,
+            currentInstances: isCrossHost ? archive.allInstances : archive.instances,
             automaticRetry: retry,
             backgroundWaitingInvocationIDs: archive.backgroundWaitingInvocationIDs(in: run)
         )

@@ -183,7 +183,7 @@ struct AgentWorkflowScenarioTests {
              .investigation,
              .codeReview: nil
         }
-        #expect(AgentWorkflowScenario.currentVersion == 8)
+        #expect(AgentWorkflowScenario.currentVersion == 9)
         #expect(scenario.defaultMaximumRounds() == expectedRounds)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("ledger.json")
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
@@ -207,7 +207,7 @@ struct AgentWorkflowScenarioTests {
         let input = AgentWorkflowInput(text: "Task \(scenario.id)")
         let service = AgentWorkflowService(store: reopened, scan: { _ in agents.map(AgentWorkflowObservation.init) }, schedule: { _ in }, now: { now })
         for _ in 0..<2 {
-            let run = try await service.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: id, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: input, roleBindings: roles)
+            let run = try await service.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: id, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: input, roleBindings: roles, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             #expect(run.definition.initialInput == input && run.instances.count == roles.count)
             #expect(run.roundLimit == (expectedRounds ?? 1))
         }
@@ -375,7 +375,8 @@ struct AgentWorkflowScenarioTests {
             requestID: UUID(),
             authorizationExpiresAt: now.addingTimeInterval(600),
             initialInput: .init(text: "Run legacy \(scenario.id)"),
-            roleBindings: roles
+            roleBindings: roles,
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         #expect(run.roundLimit == legacyRounds)
         #expect(run.definition.loop?.maximumRounds == legacyRounds)
@@ -435,7 +436,7 @@ struct AgentWorkflowScenarioTests {
         for item in definitions {
             let entry = try #require(item.objectValue)
             #expect(entry["isBuiltIn"] == .bool(true))
-            #expect(entry["revision"] == .int(8))
+            #expect(entry["revision"] == .int(AgentWorkflowScenario.currentVersion))
         }
 
         for scenario in AgentWorkflowScenario.allCases {
@@ -445,7 +446,7 @@ struct AgentWorkflowScenarioTests {
             let rawDef = try #require(response.result?["definition"])
             let draft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(rawDef))
             let expected = try #require(expectedListRounds[scenario.id])
-            #expect(draft.id == presetID && draft.isBuiltIn == true && draft.template?.version == 8)
+            #expect(draft.id == presetID && draft.isBuiltIn == true && draft.template?.version == AgentWorkflowScenario.currentVersion)
             #expect(draft.loop?.maximumRounds == expected)
         }
     }
@@ -463,7 +464,7 @@ struct AgentWorkflowScenarioTests {
             draft.bind(agent.target, to: role.id)
         }
         let saved = try await store.saveDefinition(draft, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Fix bug"))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Fix bug"), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let dev = try #require(run.instances.first)
         let started = try await store.update(runID: run.id) { execution in
             let call = try execution.prepareInvocation(nodeID: saved.nodes[0].id, now: now)
@@ -497,15 +498,172 @@ struct AgentWorkflowScenarioTests {
         let report = OrbieWorkflowReport(run: pausedRun)
         #expect(report.attention && report.text.contains("[Reproduce] stopped and is waiting"))
 
-        let reminded = LockIsolated(0)
-        let service = AgentWorkflowService(store: store, scan: { _ in obs }, schedule: { _ in }, resumeStep: { _, _ in
-            reminded.withValue { $0 += 1 }
-        }, now: { now })
-        _ = try await service.remindStep(runID: run.id, invocationID: callID, expectedRevision: pausedRun.revision)
-        #expect(reminded.value == 1)
+        // Round 5 #1: Reminder and progress check-in MUST enforce directory consistency across
+        // both stale in-flight background scans (peer drift) AND final terminal `inspect` (recipient drift).
+        let liveObsBox = LockIsolated(obs)
+        let suspendNextScanBox = LockIsolated(false)
+        let scanSuspendedBox = LockIsolated(false)
+        let scanContBox = LockIsolated<CheckedContinuation<Void, Never>?>(nil)
+        let submitWritesBox = LockIsolated(0)
+        let inspectRecipientDirOverrideBox = LockIsolated<String?>(nil)
+        let gate = AgentWorkflowInputGate()
+        let tempTransportDir = dir.appendingPathComponent("transport-tmp")
+        try FileManager.default.createDirectory(at: tempTransportDir, withIntermediateDirectories: true)
+        let transport = await MainActor.run {
+            AgentWorkflowTerminalTransport(
+                store: store,
+                gate: gate,
+                temporaryDirectory: tempTransportDir,
+                inspect: { binding in
+                    let currentObs = liveObsBox.value
+                    var updated = binding
+                    if let matched = currentObs.first(where: { $0.workspacePane.isSamePane(as: binding.workspacePane) }) {
+                        updated.workingDirectory = matched.workingDirectory
+                        updated.readiness = matched.readiness
+                    }
+                    if let override = inspectRecipientDirOverrideBox.value, updated.agentID == dev.agentID {
+                        updated.workingDirectory = override
+                    }
+                    return updated
+                },
+                submit: { _, _, _, authorize, _ in
+                    try authorize {
+                        submitWritesBox.withValue { $0 += 1 }
+                    }
+                },
+                onFailure: { Issue.record("\($0)") }
+            )
+        }
+        let runtimeCatalog = AgentRuntimeCatalog(hostID: hostID) { _ in
+            let current = liveObsBox.value
+            let shouldSuspend = suspendNextScanBox.withValue { flag -> Bool in
+                if flag {
+                    flag = false
+                    return true
+                }
+                return false
+            }
+            if shouldSuspend {
+                await withCheckedContinuation { cont in
+                    scanContBox.setValue(cont)
+                    scanSuspendedBox.setValue(true)
+                }
+            }
+            return current
+        }
+        let service = AgentWorkflowService(
+            store: store,
+            scan: { confirmed in
+                await runtimeCatalog.seedConfirmedConversations(confirmed)
+                return try await runtimeCatalog.snapshotEntries(refresh: true, forceFresh: true).map { entry in
+                    var observation = AgentWorkflowObservation(entry.instance)
+                    observation.isStartupSplashSkeleton = entry.isStartupSplashSkeleton
+                    return observation
+                }
+            },
+            schedule: { _ in },
+            resumeStep: { invocation, instance in
+                try await transport.resumeStep(invocation, instance: instance)
+            },
+            performCheckIn: { invocation, instance, request in
+                try await transport.checkInStep(invocation, instance: instance, request: request)
+            },
+            now: { now }
+        )
+
+        // Subcase A: Background scan captures old aligned dir and suspends -> peer (`reviewer`) drifts ->
+        // `remindStep` forces a fresh scan, pauses the Run, and executes 0 writes!
+        let freshWaitState = LockIsolated<(signaled: Bool, cont: CheckedContinuation<Bool, Never>?)>((false, nil))
+        await service.setOnWaitingForStaleRefresh {
+            let contToResume = freshWaitState.withValue { state -> CheckedContinuation<Bool, Never>? in
+                state.signaled = true
+                let cont = state.cont
+                state.cont = nil
+                return cont
+            }
+            contToResume?.resume(returning: true)
+        }
+        suspendNextScanBox.setValue(true)
+        let staleBgScan = Task { try await service.refreshInstancesCatalog() }
+        for _ in 0..<100 where !scanSuspendedBox.value {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(scanSuspendedBox.value)
+        liveObsBox.withValue { $0[1].workingDirectory = dir.path + "/drifted-peer" }
+        let blockedRemindTask = Task {
+            try await service.remindStep(runID: run.id, invocationID: callID, expectedRevision: pausedRun.revision)
+        }
+        let freshWaitTimeout = Task {
+            try? await Task.sleep(for: .seconds(5))
+            let contToResume = freshWaitState.withValue { state -> CheckedContinuation<Bool, Never>? in
+                let cont = state.cont
+                state.cont = nil
+                return cont
+            }
+            contToResume?.resume(returning: false)
+        }
+        let didWaitForStaleScan = await withCheckedContinuation { cont in
+            let resumeNow = freshWaitState.withValue { state -> Bool in
+                if state.signaled {
+                    return true
+                }
+                state.cont = cont
+                return false
+            }
+            if resumeNow {
+                cont.resume(returning: true)
+            }
+        }
+        freshWaitTimeout.cancel()
+        scanContBox.value?.resume()
+        scanContBox.setValue(nil)
+        _ = try await staleBgScan.value
+        await service.setOnWaitingForStaleRefresh(nil)
+        #expect(didWaitForStaleScan, "Expected remindStep to wait on the in-flight stale scan before re-scanning")
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await blockedRemindTask.value
+        }
+        #expect(submitWritesBox.value == 0)
+        let pausedAfterPeerDrift = try #require(try await store.snapshot().runs.first { $0.id == run.id })
+        #expect(pausedAfterPeerDrift.status == .paused)
+        #expect(pausedAfterPeerDrift.issue?.contains("working directories") == true)
+
+        // Restore peer alignment and resume run cleanly.
+        liveObsBox.withValue { $0[1].workingDirectory = dir.path }
+        let resumedRun = try await service.resume(runID: run.id, expectedRevision: pausedAfterPeerDrift.revision)
+        // Note: `resume` sends continuation once directories are aligned; reset turn to test final `inspect` recipient drift.
+        #expect(submitWritesBox.value == 1)
+
+        // Observe a fresh stopped turn so we can test final `inspect` recipient directory drift on `remindStep`.
+        _ = try await store.update(runID: run.id) { execution in
+            try execution.observeStepTurn(
+                invocationID: callID, instance: dev,
+                turn: .init(id: "turn-1b", transcriptPath: "/mock/t.jsonl", prompt: "Follow-up")
+            )
+        }
+        let call1b = try #require(try await store.snapshot().runs.first?.invocations.first { $0.id == callID })
+        _ = try await store.recordCompletionEvidence(.init(
+            runID: run.id, invocation: call1b, instance: dev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "turn-1b", transcriptPath: "/mock/t.jsonl", text: "Waiting again.")
+        ))
+        let awaiting1b = try #require(try await store.snapshot().runs.first { $0.id == run.id })
+        #expect(resumedRun.status == .running && awaiting1b.hasAwaitingStepCompletion)
+
+        // Subcase B: Final `inspect` inside `AgentWorkflowTerminalTransport.resumeStep` reports recipient `dev`
+        // switched directories right before write -> MUST fail in `beginContinuation` with 0 writes!
+        inspectRecipientDirOverrideBox.setValue(dir.path + "/recipient-drifted-at-inspect")
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await service.remindStep(runID: run.id, invocationID: callID, expectedRevision: awaiting1b.revision)
+        }
+        #expect(submitWritesBox.value == 1)
+
+        // Preserved path: once recipient's final `inspect` directory matches again, `remindStep` writes cleanly!
+        inspectRecipientDirOverrideBox.setValue(nil)
+        _ = try await service.remindStep(runID: run.id, invocationID: callID, expectedRevision: awaiting1b.revision)
+        #expect(submitWritesBox.value == 2)
 
         // A follow-up turn (user reply or reminder) immediately clears the waiting notification,
-        // and the new active turn can complete the step cleanly.
+        // and we also verify sibling `checkInStep` blocks final `inspect` recipient directory drift with 0 writes.
         _ = try await store.update(runID: run.id) { execution in
             try execution.observeStepTurn(
                 invocationID: callID, instance: dev,
@@ -513,6 +671,14 @@ struct AgentWorkflowScenarioTests {
             )
         }
         #expect(try await store.snapshot().notifications?[run.id] == nil)
+        let activeTurn2Run = try #require(try await store.snapshot().runs.first { $0.id == run.id })
+        inspectRecipientDirOverrideBox.setValue(dir.path + "/recipient-drifted-at-checkin")
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await service.checkInStep(runID: run.id, invocationID: callID, expectedRevision: activeTurn2Run.revision)
+        }
+        #expect(submitWritesBox.value == 2)
+        inspectRecipientDirOverrideBox.setValue(nil)
+
         _ = try await store.update(runID: run.id) { execution in
             try execution.requestStepCompletion(invocationID: callID, instance: dev, turnID: "turn-2", now: now)
         }
@@ -534,7 +700,8 @@ struct AgentWorkflowScenarioTests {
         let saved = try await store.saveDefinition(draft, expectedRevision: nil)
         let run = try await store.start(
             definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(),
-            now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Fix bug")
+            now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Fix bug"),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let dev = try #require(run.instances.first)
         let reviewer = try #require(run.instances.last)
@@ -611,7 +778,7 @@ struct AgentWorkflowScenarioTests {
             draft.bind(agent.target, to: role.id)
         }
         let saved = try await store.saveDefinition(draft, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Fix crash"))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Fix crash"), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let nodes = saved.nodes
         let dev = try #require(run.instances.first)
 
@@ -685,7 +852,7 @@ struct AgentWorkflowScenarioTests {
             draft.bind(agent.target, to: role.id)
         }
         let saved = try await store.saveDefinition(draft, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Ship 1.0"))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Ship v1"), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let nodes = saved.nodes
         let runner = AgentWorkflowRunner(
             store: store,
@@ -846,7 +1013,7 @@ struct AgentWorkflowScenarioTests {
             draft.bind(agent.target, to: role.id)
         }
         let saved = try await store.saveDefinition(draft, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Ship"))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Ship"), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let nodes = saved.nodes
 
         func writeCodexTranscript(path: URL, conversationID: String, turnID: String, prompt: String, answer: String) throws {
@@ -945,7 +1112,7 @@ struct AgentWorkflowScenarioTests {
             bgDraft.bind(agent.target, to: role.id)
         }
         let bgSaved = try await bgStore.saveDefinition(bgDraft, expectedRevision: nil)
-        let bgRun = try await bgStore.start(definitionID: bgSaved.id, expectedRevision: bgSaved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Ship BG"))
+        let bgRun = try await bgStore.start(definitionID: bgSaved.id, expectedRevision: bgSaved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Ship BG"), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let bgTranscript = dir.appendingPathComponent("bg.jsonl")
         let bgPaused = try await bgStore.update(runID: bgRun.id) { execution in
             try execute(bgSaved.nodes[0], in: &execution, result: "Scope")
@@ -1027,7 +1194,7 @@ struct AgentWorkflowScenarioTests {
             entryNodeID: entry.id
         )
         let saved = try await store.saveDefinition(definition, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let started = try await store.update(runID: run.id) { execution in
             _ = try execution.prepareInvocation(nodeID: entry.id, now: now)
             let callA = try execution.prepareInvocation(nodeID: stepA.id, now: now)
@@ -1150,7 +1317,7 @@ struct AgentWorkflowScenarioTests {
         definition.setRequiresArtifacts(firstGateAlsoVerifies, for: signGate.id)
         definition.setRequiresArtifacts(true, for: publishGate.id)
         let saved = try await store.saveDefinition(definition, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
 
         // Prepare succeeds (returning manifest if the first gate also requires artifacts), then Approve Sign opens.
         let prepRun = try await store.update(runID: run.id) { execution in
@@ -1280,7 +1447,7 @@ struct AgentWorkflowScenarioTests {
         var definition = AgentWorkflowDefinition(name: "Protected", hostID: hostID, nodes: [action], edges: [], entryNodeID: action.id, initialInput: .init(text: "Task"))
         try definition.insertApproval(before: action.id)
         let saved = try await store.saveDefinition(definition, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let paused = try await store.update(runID: run.id) { _ = try $0.prepareInvocation(nodeID: saved.entryNodeID, now: now) }
         let request = try #require(paused.pendingApproval)
         #expect(request.delivery.input.text.contains("Execute exactly once") && request.delivery.input.text.contains("Task"))
@@ -1378,7 +1545,7 @@ struct AgentWorkflowScenarioTests {
         }
         definition.nodes[4].modelSelection = .init(model: "publisher", effort: "high")
         let saved = try await store.saveDefinition(definition, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Release"))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Release"), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let paused = try await store.update(runID: run.id) { execution in
             for (index, node) in saved.nodes.prefix(3).enumerated() {
                 try execute(node, in: &execution, result: manifest, exit: index == 2)

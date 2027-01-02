@@ -49,7 +49,7 @@ struct AgentWorkflowEnhancementsCommonTests {
             return AgentWorkflowResponse(hostID: hostID)
         }
 
-        // Plain Fresh start succeeds even when enhancements capability is false, omitting workflowEnhancementsVersion.
+        // Plain Fresh start without startRoomID succeeds even when enhancements capability is false, omitting workflowEnhancementsVersion.
         let freshStart = ManageAgentWorkflows.Operation.start(
             definitionID: UUID(), expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600),
             roleLaunchSpecs: [roleID: .init(pluginID: "codex", destination: .followBoundRole)]
@@ -58,12 +58,12 @@ struct AgentWorkflowEnhancementsCommonTests {
         #expect(sentRequests.count == 1)
         #expect(sentRequests[0].workflowEnhancementsVersion == nil)
 
-        // Preset options, startRoomID, Fork, and autoRecycle are rejected BEFORE sending over transport.
+        // Preset options, startRoomID (#3), Fork, and autoRecycle are rejected BEFORE sending over transport when enhancements are unsupported.
         let gatedOps: [ManageAgentWorkflows.Operation] = [
-            .start(definitionID: UUID(), expectedRevision: 8, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), presetOptions: .init(commit: true)),
-            .start(definitionID: UUID(), expectedRevision: 8, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), startRoomID: roomID),
-            .start(definitionID: UUID(), expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), roleLaunchSpecs: [roleID: .init(pluginID: "codex", destination: .followBoundRole, autoRecycle: true)]),
-            .start(definitionID: UUID(), expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), roleLaunchSpecs: [roleID: .init(pluginID: "codex", destination: .followBoundRole, mode: .fork, forkSource: .role(UUID()))]),
+            .start(definitionID: UUID(), expectedRevision: 8, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), presetOptions: .init(commit: true), startRoomID: roomID),
+            .start(definitionID: UUID(), expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), startRoomID: roomID),
+            .start(definitionID: UUID(), expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), roleLaunchSpecs: [roleID: .init(pluginID: "codex", destination: .followBoundRole, autoRecycle: true)], startRoomID: roomID),
+            .start(definitionID: UUID(), expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: Date().addingTimeInterval(600), roleLaunchSpecs: [roleID: .init(pluginID: "codex", destination: .followBoundRole, mode: .fork, forkSource: .role(UUID()))], startRoomID: roomID),
         ]
         for op in gatedOps {
             await #expect(throws: AgentWorkflowError.self) {
@@ -275,5 +275,218 @@ struct AgentWorkflowEnhancementsCommonTests {
         #expect(preservedFresh.effectiveMode == .fresh)
         #expect(preservedFresh.workingDirectory == "/work/room")
         #expect(preservedFresh.autoRecycle == true)
+    }
+
+    @Test
+    @MainActor
+    func duplicateInheritsCustomMaxRoundsAndEndpointGatesOldHostAfterDefaultNormalization() async throws {
+        let hostID = UUID(), roomID = UUID()
+        let feature = try AgentWorkflowScenario.feature.builtInDefinition(hostID: hostID)
+        let copyCustom = feature.duplicated(applying: .init(commit: true, maximumRounds: 6))
+        #expect(copyCustom.isBuiltIn == nil && !copyCustom.isReadOnlyBuiltIn)
+        #expect(copyCustom.nodes.last?.name == "Commit")
+        #expect(copyCustom.loop?.maximumRounds == 6)
+        try AgentWorkflowWire.validate(copyCustom)
+
+        let release = try AgentWorkflowScenario.release.builtInDefinition(hostID: hostID)
+        let copyRelease = release.duplicated(applying: .init(publish: true, requiresArtifacts: false, maximumRounds: 4))
+        #expect(copyRelease.isBuiltIn == nil)
+        #expect(copyRelease.loop?.maximumRounds == 4)
+        try AgentWorkflowWire.validate(copyRelease)
+
+        // Older v3.1.69 Host: supportsEnhancements == true, supportsPresetMaxRounds == false.
+        var sentRequests: [ManageAgentWorkflows] = []
+        var supportsPresetMaxRounds = false
+        let endpoint = AgentWorkflowEndpoint(
+            id: "remote-v3169",
+            name: "Mac v3.1.69",
+            connected: { true },
+            supported: { true },
+            supportsRoomWorkflows: { true },
+            supportsEnhancements: { true },
+            supportsPresetMaxRounds: { supportsPresetMaxRounds }
+        ) { request in
+            sentRequests.append(request)
+            return AgentWorkflowResponse(hostID: hostID)
+        }
+
+        // Explicit default (30 on Feature) + Commit normalizes out maximumRounds and succeeds on v3.1.69!
+        _ = try await endpoint.request(
+            .start(
+                definitionID: AgentWorkflowScenario.feature.presetID,
+                expectedRevision: AgentWorkflowScenario.currentVersion,
+                requestID: UUID(),
+                authorizationExpiresAt: Date().addingTimeInterval(600),
+                presetOptions: .init(commit: true, maximumRounds: 30),
+                startRoomID: roomID
+            ),
+            hostID: hostID
+        )
+        #expect(sentRequests.count == 1)
+        if case let .start(_, _, _, _, _, _, _, _, _, _, _, sentPreset, _) = sentRequests[0].operation {
+            #expect(sentPreset == AgentWorkflowPresetOptions(commit: true, maximumRounds: nil))
+        } else {
+            Issue.record("Expected normalized .start request")
+        }
+
+        // Custom non-default maximumRounds (5 on Feature) fails closed with 0 wire sends on v3.1.69.
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await endpoint.request(
+                .start(
+                    definitionID: AgentWorkflowScenario.feature.presetID,
+                    expectedRevision: AgentWorkflowScenario.currentVersion,
+                    requestID: UUID(),
+                    authorizationExpiresAt: Date().addingTimeInterval(600),
+                    presetOptions: .init(maximumRounds: 5),
+                    startRoomID: roomID
+                ),
+                hostID: hostID
+            )
+        }
+        #expect(sentRequests.count == 1)
+
+        // Once Host upgrades to advertise supportsPresetMaxRounds, custom maximumRounds succeeds.
+        supportsPresetMaxRounds = true
+        _ = try await endpoint.request(
+            .start(
+                definitionID: AgentWorkflowScenario.feature.presetID,
+                expectedRevision: AgentWorkflowScenario.currentVersion,
+                requestID: UUID(),
+                authorizationExpiresAt: Date().addingTimeInterval(600),
+                presetOptions: .init(maximumRounds: 5),
+                startRoomID: roomID
+            ),
+            hostID: hostID
+        )
+        #expect(sentRequests.count == 2)
+        if case let .start(_, _, _, _, _, _, _, _, _, _, _, sentPreset, _) = sentRequests[1].operation {
+            #expect(sentPreset == AgentWorkflowPresetOptions(maximumRounds: 5))
+        }
+    }
+
+    @Test
+    @MainActor
+    func acceptanceEndpointGatingDuplicateAndRunStateMetadata() async throws {
+        let hostID = UUID(), roomID = UUID()
+
+        // 1. Independent acceptance gating: Host with supportsEnhancements == true & supportsAcceptance == false
+        //    allows commit-only start while blocking acceptance start & acceptance definition save!
+        var sentRequests: [ManageAgentWorkflows] = []
+        var supportsAcceptance = false
+        let endpoint = AgentWorkflowEndpoint(
+            id: "remote",
+            name: "v8 Mac",
+            connected: { true },
+            supported: { true },
+            supportsRoomWorkflows: { true },
+            supportsEnhancements: { true },
+            supportsAcceptance: { supportsAcceptance }
+        ) { request in
+            sentRequests.append(request)
+            return AgentWorkflowResponse(hostID: hostID)
+        }
+
+        let commitOnly = ManageAgentWorkflows.Operation.start(
+            definitionID: AgentWorkflowScenario.feature.presetID,
+            expectedRevision: 9,
+            requestID: UUID(),
+            authorizationExpiresAt: Date().addingTimeInterval(600),
+            presetOptions: .init(commit: true),
+            startRoomID: roomID
+        )
+        _ = try await endpoint.request(commitOnly, hostID: hostID)
+        #expect(sentRequests.count == 1)
+        #expect(sentRequests[0].workflowEnhancementsVersion == AgentWorkflowWire.enhancementsVersion)
+        #expect(sentRequests[0].workflowAcceptanceVersion == nil)
+
+        let acceptanceStart = ManageAgentWorkflows.Operation.start(
+            definitionID: AgentWorkflowScenario.feature.presetID,
+            expectedRevision: 9,
+            requestID: UUID(),
+            authorizationExpiresAt: Date().addingTimeInterval(600),
+            presetOptions: .init(commit: true, acceptance: true),
+            startRoomID: roomID
+        )
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await endpoint.request(acceptanceStart, hostID: hostID)
+        }
+        #expect(sentRequests.count == 1)
+
+        // Duplicate preserves expanded 3-role acceptance graph, loop reentry fields, and strips isBuiltIn/bindings (D5).
+        let feature = try AgentWorkflowScenario.feature.builtInDefinition(hostID: hostID)
+        let copyAcceptance = feature.duplicated(applying: .init(commit: true, acceptance: true))
+        #expect(copyAcceptance.isBuiltIn == nil && !copyAcceptance.isReadOnlyBuiltIn)
+        #expect(copyAcceptance.agents.count == 3)
+        #expect(copyAcceptance.agents.last?.name == "QA")
+        #expect(copyAcceptance.usesAcceptanceFeature)
+        #expect(copyAcceptance.nodes.contains { $0.name == "Design test cases" })
+        #expect(copyAcceptance.nodes.contains { $0.name == "Verify test cases" })
+        #expect(copyAcceptance.nodes.last?.name == "Commit")
+        try AgentWorkflowWire.validate(copyAcceptance)
+
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await endpoint.request(.save(copyAcceptance, expectedRevision: nil), hostID: hostID)
+        }
+        #expect(sentRequests.count == 1)
+
+        // Once Host advertises supportsAcceptance, both acceptance start and save succeed with workflowAcceptanceVersion!
+        supportsAcceptance = true
+        _ = try await endpoint.request(acceptanceStart, hostID: hostID)
+        _ = try await endpoint.request(.save(copyAcceptance, expectedRevision: nil), hostID: hostID)
+        #expect(sentRequests.count == 3)
+        #expect(sentRequests[1].workflowAcceptanceVersion == AgentWorkflowWire.acceptanceVersion)
+        #expect(sentRequests[2].workflowAcceptanceVersion == AgentWorkflowWire.acceptanceVersion)
+
+        // 2. AgentWorkflowRunState exposes requiresAcceptanceDecision on Verify test cases and propagates acceptanceDecision.
+        let run = AgentWorkflowRun(
+            definition: copyAcceptance,
+            instances: [],
+            createdAt: Date(),
+            authorizationExpiresAt: Date().addingTimeInterval(600),
+            roomID: roomID
+        )
+        let state = AgentWorkflowRunState(run, currentInstances: [])
+        let verifyNode = try #require(state.nodes.first { $0.name == "Verify test cases" })
+        let reviewNode = try #require(state.nodes.first { $0.name == "Review" })
+        #expect(verifyNode.requiresAcceptanceDecision == true)
+        #expect(reviewNode.requiresAcceptanceDecision == nil)
+    }
+
+    @Test
+    @MainActor
+    func startViewPreservesLegacyHostRevisionForCommitAndReleaseAndPreviewMarksVerifyRepeatable() throws {
+        let hostID = UUID()
+        // R4: Rev-8 Feature + Commit preserves revision 8.
+        var rev8Feature = try AgentWorkflowScenario.feature.builtInDefinition(hostID: hostID)
+        rev8Feature.revision = 8
+        let expandedCommit = try #require(
+            AgentWorkflowStartView.expandedBuiltInDefinition(from: rev8Feature, options: .init(commit: true))
+        )
+        #expect(expandedCommit.revision == 8)
+        #expect(expandedCommit.nodes.last?.name == "Commit")
+
+        // R4: Rev-8 Release + Publish/RequiresArtifacts preserves revision 8.
+        var rev8Release = try AgentWorkflowScenario.release.builtInDefinition(hostID: hostID)
+        rev8Release.revision = 8
+        let expandedRelease = try #require(
+            AgentWorkflowStartView.expandedBuiltInDefinition(from: rev8Release, options: .init(publish: true, requiresArtifacts: false))
+        )
+        #expect(expandedRelease.revision == 8)
+        #expect(expandedRelease.nodes.contains { $0.name == "Publish once" })
+
+        // R4 preserved path: Rev-9 Feature + Acceptance preserves revision 9.
+        let rev9Feature = try AgentWorkflowScenario.feature.builtInDefinition(hostID: hostID)
+        let expandedAcceptance = try #require(
+            AgentWorkflowStartView.expandedBuiltInDefinition(from: rev9Feature, options: .init(commit: true, acceptance: true))
+        )
+        #expect(expandedAcceptance.revision == AgentWorkflowScenario.currentVersion)
+
+        // R9: Verify test cases is repeatable acceptance verification, while Commit stays single-run after loop.
+        let verifyNode = try #require(expandedAcceptance.nodes.first { $0.name == "Verify test cases" })
+        let commitNode = try #require(expandedAcceptance.nodes.first { $0.name == "Commit" })
+        let reviewNode = try #require(expandedAcceptance.nodes.first { $0.name == "Review" })
+        #expect(AgentWorkflowInputPreview.scheduleMode(definition: expandedAcceptance, node: verifyNode) == .repeatableAcceptanceVerification)
+        #expect(AgentWorkflowInputPreview.scheduleMode(definition: expandedAcceptance, node: commitNode) == .singleRunAfterLoop)
+        #expect(AgentWorkflowInputPreview.scheduleMode(definition: expandedAcceptance, node: reviewNode) == .loopParticipant)
     }
 }

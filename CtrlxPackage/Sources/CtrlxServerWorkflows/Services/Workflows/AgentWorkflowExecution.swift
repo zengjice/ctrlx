@@ -1,5 +1,5 @@
-import CtrlxServerCore
 import CtrlxNetworking
+import CtrlxServerCore
 import Foundation
 
 /// Pure transitions. The Host runner persists a changed value before performing
@@ -13,14 +13,17 @@ package struct AgentWorkflowExecution: Sendable {
         id: UUID = UUID(),
         now: Date,
         authorizationExpiresAt: Date,
+        roomID: UUID? = nil,
+        roomName: String? = nil,
         pinnedAutoCreateDirectories: [UUID: String]? = nil,
         pinnedForkSources: [UUID: AgentWorkflowPinnedForkSource]? = nil,
         presetOptions: AgentWorkflowPresetOptions? = nil
     ) throws {
-        try definition.validate()
+        let allowsCrossHost = roomID != nil
+        try definition.validate(allowsCrossHost: allowsCrossHost)
         var definition = definition.resolvingAgents(in: instances)
         definition.rememberTargets(from: instances)
-        try definition.validate()
+        try definition.validate(allowsCrossHost: allowsCrossHost)
         guard authorizationExpiresAt > now else { throw AgentWorkflowError("The workflow authorization has expired.") }
         let requiredRoleIDs = definition.agentInstanceIDs
         let autoCreateRoleIDs = Set(requiredRoleIDs.filter { definition.agentLaunchSpecs?[$0] != nil })
@@ -36,7 +39,7 @@ package struct AgentWorkflowExecution: Sendable {
         }
         for instance in instances {
             guard
-                instance.hostID == definition.hostID || definition.roomID != nil,
+                instance.hostID == definition.hostID || allowsCrossHost,
                 instance.processID > 1,
                 !instance.processRuntimeID.isEmpty, !instance.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) else {
                 throw AgentWorkflowStartRejection("\(instance.displayName): The Agent's process or conversation could not be verified. Edit the workflow and select a live Agent.")
@@ -63,7 +66,9 @@ package struct AgentWorkflowExecution: Sendable {
             definition: definition,
             instances: instances,
             createdAt: now,
-            authorizationExpiresAt: authorizationExpiresAt
+            authorizationExpiresAt: authorizationExpiresAt,
+            roomID: roomID,
+            roomName: roomName
         )
         newRun.pinnedAutoCreateDirectories = pinnedAutoCreateDirectories?.isEmpty == false ? pinnedAutoCreateDirectories : nil
         newRun.pinnedForkSources = pinnedForkSources?.isEmpty == false ? pinnedForkSources : nil
@@ -77,7 +82,8 @@ package struct AgentWorkflowExecution: Sendable {
         for index in run.invocations.indices where run.invocations[index].instance == nil {
             run.invocations[index].instance = run.instances.first { $0.id == run.invocations[index].delivery.toAgentID }
         }
-        try run.definition.validate()
+        let allowsCrossHost = run.effectiveRoomID != nil || run.isCrossHost
+        try run.definition.validate(allowsCrossHost: allowsCrossHost)
         let boundRoles = run.definition.agentInstanceIDs.filter { run.definition.agentLaunchSpecs?[$0] == nil }
         guard
             run.round > 0, run.roundLimit >= run.round,
@@ -89,13 +95,32 @@ package struct AgentWorkflowExecution: Sendable {
         }
         var slots: [String: AgentWorkflowInvocationStatus] = [:]
         let afterLoop = run.hasExitedLoop ? run.definition.afterLoopNodeIDs : []
+        let reentrySourceID = run.definition.loopReentrySourceNodeID
+        let loopExitSourceID = run.definition.loopExit?.source
+        let reenteredRounds: Set<Int> = if let reentrySourceID {
+            Set(run.invocations.compactMap { call in
+                (call.nodeID == reentrySourceID
+                    && call.status == .succeeded
+                    && call.acceptanceDecision?.outcome == .returnToLoop) ? call.round : nil
+            })
+        } else {
+            []
+        }
         for invocation in run.invocations {
             let node = run.definition.nodes.first { $0.id == invocation.nodeID }
             let attachments = invocation.result?.attachmentIDs ?? []
+            let isHistoricalReentrySource = node.map {
+                reentrySourceID == $0.id
+                    && reenteredRounds.contains(invocation.round)
+                    && run.invocations.contains(where: {
+                        $0.nodeID == loopExitSourceID && $0.round == invocation.round && $0.status == .succeeded
+                    })
+            } ?? false
             guard
                 let node, invocation.round > 0, invocation.round <= run.round,
                 run.definition.activeNodeIDs(round: invocation.round).contains(node.id)
-                || (invocation.round == run.round && afterLoop.contains(node.id)),
+                || (invocation.round == run.round && afterLoop.contains(node.id))
+                || isHistoricalReentrySource,
                 slots["\(invocation.round):\(invocation.nodeID)"].map({ $0 == .failed }) ?? true,
                 invocation.delivery.invocationID == invocation.id,
                 invocation.delivery.runID == run.id,
@@ -108,6 +133,33 @@ package struct AgentWorkflowExecution: Sendable {
                 (invocation.status == .succeeded) == (invocation.result != nil),
                 invocation.result.map({ $0.invocationID == invocation.id && $0.nativeTurnID == invocation.resultTurnID }) ?? true else {
                 throw AgentWorkflowError("The saved workflow contains an invalid invocation.")
+            }
+            if let decision = invocation.acceptanceDecision {
+                guard reentrySourceID == node.id else {
+                    throw AgentWorkflowError("Unexpected acceptance decision on a non-acceptance step.")
+                }
+                if decision.outcome == .returnToLoop {
+                    guard let reason = decision.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty else {
+                        throw AgentWorkflowError("A return-to-loop acceptance decision requires a non-empty reason.")
+                    }
+                }
+            }
+            if reentrySourceID == node.id, invocation.status == .succeeded {
+                guard let decision = invocation.acceptanceDecision else {
+                    throw AgentWorkflowError("A completed acceptance verification step must record an explicit acceptance decision.")
+                }
+                switch decision.outcome {
+                case .passed:
+                    guard invocation.round == run.round, run.hasExitedLoop else {
+                        throw AgentWorkflowError("A passed acceptance verification step cannot return to the loop or advance rounds.")
+                    }
+                case .returnToLoop:
+                    if let exit = run.loopExitRequest,
+                       let exitCall = run.invocations.first(where: { $0.id == exit.invocationID }),
+                       exitCall.round == invocation.round {
+                        throw AgentWorkflowError("A returned acceptance verification step must clear that round's loop exit.")
+                    }
+                }
             }
             if run.definition.requiresApproval(node.id) {
                 guard
@@ -131,7 +183,7 @@ package struct AgentWorkflowExecution: Sendable {
             if let approval = invocation.approval {
                 guard
                     let action = run.definition.approvalAction(for: node.id), action.id == approval.actionID,
-                    approval.target.hostID == run.definition.hostID || run.definition.roomID != nil,
+                    approval.target.hostID == run.definition.hostID || allowsCrossHost,
                     invocation.nativeTurnID == nil, invocation.stepTurn == nil, invocation.delivery.input.attachmentIDs.isEmpty,
                     (approval.approved == nil) == (approval.decidedAt == nil),
                     (approval.approved == nil) == (approval.decidedBy == nil),
@@ -177,6 +229,8 @@ package struct AgentWorkflowExecution: Sendable {
     package init(restoring run: AgentWorkflowRun) throws {
         try self.init(validating: run)
         if !run.status.isTerminal {
+            let wasActiveOrRecovering = run.status == .running || run.status == .finishing || run.restartRecoveryPending == true
+            var mutated = false
             for index in self.run.invocations.indices {
                 let invocation = self.run.invocations[index]
                 let isMultiTurnStep = self.run.isMultiTurnStep(for: invocation)
@@ -189,13 +243,54 @@ package struct AgentWorkflowExecution: Sendable {
                      .running:
                     self.run.invocations[index].status = .uncertain
                     self.run.invocations[index].issue = "Host restarted. Verify the native turn before continuing; do not resend."
+                    mutated = true
                 default: break
                 }
             }
-            self.run.status = .paused
-            self.run.automaticRetrySuppressed = true
-            self.run.issue = self.run.pendingApproval == nil ? "Host restarted. Verify Agent identities and pending tasks before continuing." : "Waiting for human approval."
-            changed()
+            // R3 (AC5 legacy compatibility): Backfill `pendingAutomaticRetrySources` for any
+            // restored non-terminal run whose latest invocation for a node in the current round
+            // is `.pending` after an earlier `.failed` attempt in the same round, so legacy
+            // ledgers cannot bypass cross-restart retry authority verification.
+            var latestIndexByNode: [UUID: Int] = [:]
+            var latestFailedByNode: [UUID: UUID] = [:]
+            for (index, invocation) in self.run.invocations.enumerated() where invocation.round == self.run.round {
+                if invocation.status == .failed {
+                    latestFailedByNode[invocation.nodeID] = invocation.id
+                }
+                latestIndexByNode[invocation.nodeID] = index
+            }
+            for (nodeID, latestIndex) in latestIndexByNode {
+                guard
+                    self.run.invocations[latestIndex].status == .pending,
+                    let priorFailedID = latestFailedByNode[nodeID],
+                    self.run.pendingAutomaticRetrySources?[nodeID] == nil else {
+                    continue
+                }
+                var sources = self.run.pendingAutomaticRetrySources ?? [:]
+                sources[nodeID] = priorFailedID
+                self.run.pendingAutomaticRetrySources = sources
+                mutated = true
+            }
+            if wasActiveOrRecovering {
+                self.run.status = .paused
+                self.run.restartRecoveryPending = true
+                self.run.issue = self.run.pendingApproval == nil
+                    ? "Host restarted. Recovering workflow…"
+                    : "Waiting for human approval."
+                changed()
+            } else {
+                let hadInterruptedAutoResume = latestIndexByNode.values.contains { index in
+                    let call = self.run.invocations[index]
+                    return call.status == .failed && call.automaticResumeAttempted == true
+                }
+                if hadInterruptedAutoResume, self.run.automaticRetrySuppressed != true {
+                    self.run.automaticRetrySuppressed = true
+                    mutated = true
+                }
+                if mutated {
+                    changed()
+                }
+            }
         }
     }
 
@@ -232,17 +327,23 @@ package struct AgentWorkflowExecution: Sendable {
             throw AgentWorkflowError("This node is still waiting for its upstream results.")
         }
         let invocationID = UUID()
-        let upstream: [AgentWorkflowInvocation]
-        if nodeID == run.definition.entryNodeID(round: run.round), run.round > 1, let finalID = run.definition.loop?.finalNodeID {
-            upstream = invocation(nodeID: finalID, round: run.round - 1).map { [$0] } ?? []
-        } else {
-            upstream = run.definition.upstream(of: nodeID).compactMap { invocation(nodeID: $0.id, round: run.round) }
-        }
+        let plannedSources = run.definition.expectedContextSources(
+            for: nodeID,
+            round: run.round,
+            hasCompletedAcceptanceBeforeRound: run.hasCompletedAcceptanceVerification(beforeRound: run.round),
+            acceptanceReentryRounds: run.acceptanceReentryRounds(beforeRound: run.round),
+            currentRoundReenteredFromAcceptance: run.loopReentryInvocation(inRound: run.round) != nil
+        )
+        var upstream: [AgentWorkflowInvocation] = []
         var sources: [AgentWorkflowSource] = []
-        for source in upstream {
-            guard let result = source.result, let sourceNode = run.definition.nodes.first(where: { $0.id == source.nodeID }) else {
+        for plan in plannedSources {
+            guard
+                let source = invocation(nodeID: plan.nodeID, round: plan.round),
+                let result = source.result,
+                let sourceNode = run.definition.nodes.first(where: { $0.id == source.nodeID }) else {
                 throw AgentWorkflowError("An upstream result is missing.")
             }
+            upstream.append(source)
             sources.append(.init(nodeID: sourceNode.id, agentInstanceID: source.delivery.toAgentID, resultID: result.id))
         }
         let workingDirectory: String? = node.kind == .agent
@@ -315,7 +416,17 @@ package struct AgentWorkflowExecution: Sendable {
         return created
     }
 
-    package mutating func decideApproval(id: UUID, approve: Bool, live: AgentWorkflowInstance?, now: Date, operatorName: String = "Host") throws {
+    package mutating func decideApproval(
+        id: UUID,
+        approve: Bool,
+        live: AgentWorkflowInstance?,
+        now: Date,
+        operatorName: String = "Host",
+        instances: [AgentWorkflowInstance]? = nil,
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+    ) throws {
         let index = try index(of: id)
         let call = run.invocations[index]
         guard
@@ -328,11 +439,32 @@ package struct AgentWorkflowExecution: Sendable {
                 throw AgentWorkflowError("This approval expired. Review a fresh proposal in a new run.")
             }
             guard let live, approval.matches(live), live.readiness == .ready else {
-                throw AgentWorkflowError("The target Agent, directory or conversation changed or is not ready. Nothing was authorized.")
+                throw AgentWorkflowError("The target Agent, folder or conversation changed or is not ready. Nothing was authorized.")
             }
+            var checkedInstances = run.instances
+            if let instances {
+                for idx in checkedInstances.indices {
+                    if let matched = instances.first(where: { $0.agentID == checkedInstances[idx].agentID }) {
+                        checkedInstances[idx] = matched
+                    }
+                }
+            }
+            if let liveIdx = checkedInstances.firstIndex(where: { $0.agentID == live.agentID }) {
+                checkedInstances[liveIdx] = live
+            } else {
+                checkedInstances.append(live)
+            }
+            try validateDirectoryAlignment(
+                instances: checkedInstances,
+                sessionDirectories: sessionDirectories,
+                hostHomeDirectory: hostHomeDirectory,
+                homeDirectoriesByHostID: homeDirectoriesByHostID,
+                requireUnresolvedVerification: true
+            )
             run.invocations[index].status = .succeeded
             run.invocations[index].result = .init(invocationID: id, nativeTurnID: nil, text: call.delivery.input.text, completedAt: now)
             run.status = .running
+            run.restartRecoveryPending = nil
             run.issue = nil
             run.automaticRetrySuppressed = nil
             run.controlRevision = (run.controlRevision ?? 0) + 1
@@ -348,7 +480,13 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].approval = approval
     }
 
-    package mutating func beginWriting(invocationID: UUID, instance: AgentWorkflowInstance, now: Date) throws {
+    package mutating func beginWriting(
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        now: Date,
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:]
+    ) throws {
         try requireScheduling(now: now)
         let index = try index(of: invocationID)
         try validate(instance, for: run.invocations[index])
@@ -366,9 +504,18 @@ package struct AgentWorkflowExecution: Sendable {
             let node = run.definition.nodes.first(where: { $0.id == run.invocations[index].nodeID }),
             node.kind == .agent {
             if let preparedDir = run.invocations[index].instance?.workingDirectory, preparedDir != instance.workingDirectory {
-                throw AgentWorkflowError("\(instance.displayName)'s working directory changed before submission. Pause and continue to refresh its task input.")
+                throw AgentWorkflowError("\(instance.displayName)'s working folder changed before submission. Pause and continue to refresh its task input.")
             }
             try validateCurrentPublisherDirectory(for: run.invocations[index], workingDirectory: instance.workingDirectory)
+        }
+        if
+            let node = run.definition.nodes.first(where: { $0.id == run.invocations[index].nodeID }),
+            node.kind == .agent {
+            try validateRecipientAndPeerDirectories(
+                liveRecipient: instance,
+                hostHomeDirectory: hostHomeDirectory,
+                homeDirectoriesByHostID: homeDirectoriesByHostID
+            )
         }
         run.invocations[index].status = .writing
         run.invocations[index].hasAskedQuestion = nil
@@ -393,6 +540,7 @@ package struct AgentWorkflowExecution: Sendable {
         // A native submit/finish can arrive before the terminal write returns.
         guard run.invocations[index].status == .writing else { return }
         run.invocations[index].status = .awaitingAcceptance
+        clearPendingAutomaticRetrySource(for: run.invocations[index].nodeID)
         changed()
     }
 
@@ -444,8 +592,10 @@ package struct AgentWorkflowExecution: Sendable {
         guard [.writing, .awaitingAcceptance].contains(run.invocations[index].status) else { return }
         run.invocations[index].status = .uncertain
         run.invocations[index].issue = reason
+        clearPendingAutomaticRetrySource(for: run.invocations[index].nodeID)
         if !run.status.isTerminal {
             run.status = .paused
+            run.restartRecoveryPending = nil
             run.issue = reason
         }
         changed()
@@ -542,6 +692,7 @@ package struct AgentWorkflowExecution: Sendable {
             run.invocations[index].nativeTranscriptPath = transcriptPath ?? invocation.nativeTranscriptPath
         }
         run.invocations[index].status = .running
+        clearPendingAutomaticRetrySource(for: run.invocations[index].nodeID)
         if
             invocation.stepTurn == nil,
             run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit,
@@ -567,6 +718,11 @@ package struct AgentWorkflowExecution: Sendable {
         if run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit {
             guard invocation.stepTurn?.completionRequested == true else { return false }
         }
+        if run.definition.isLoopReentrySource(invocation.nodeID) {
+            guard invocation.acceptanceDecision != nil else {
+                throw AgentWorkflowError("Acceptance verification requires an explicit pass (complete-step) or failure (return-to-loop) decision before it can complete.")
+            }
+        }
         if invocation.status == .succeeded {
             return false
         }
@@ -585,6 +741,14 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].pendingCheckInPrompt = nil
         run.invocations[index].stalledSince = nil
         run.invocations[index].stallReason = nil
+        clearPendingAutomaticRetrySource(for: run.invocations[index].nodeID)
+        if
+            run.definition.isLoopReentrySource(invocation.nodeID),
+            run.invocations[index].acceptanceDecision?.outcome == .returnToLoop {
+            // Atomically clear this round's loop exit while preserving both Review and Verify
+            // invocations so existing `readyNodeIDs` schedules same-round Judge findings (D1).
+            run.loopExitRequest = nil
+        }
         settle(now: now)
         changed()
         return true
@@ -614,14 +778,17 @@ package struct AgentWorkflowExecution: Sendable {
         }
         run.invocations[index].status = .failed
         run.invocations[index].issue = reason
+        run.invocations[index].retryFeedbackSkipState = .notAttempted
         run.invocations[index].checkInPending = nil
         if suppressAutomaticRetry {
             run.invocations[index].pendingCheckInPrompt = nil
         }
         run.invocations[index].stalledSince = nil
         run.invocations[index].stallReason = nil
+        clearPendingAutomaticRetrySource(for: run.invocations[index].nodeID)
         if !run.status.isTerminal {
             run.status = .paused
+            run.restartRecoveryPending = nil
             run.issue = reason
             if suppressAutomaticRetry {
                 run.automaticRetrySuppressed = true
@@ -674,8 +841,8 @@ package struct AgentWorkflowExecution: Sendable {
             guard let latest = self.invocation(nodeID: nodeID, round: run.round) else { return nil }
             guard
                 latest.status == .failed
-                    || latest.status == .uncertain
-                    || (latest.status == .running && latest.interruptedTurnID != nil) else { return nil }
+                || latest.status == .uncertain
+                || (latest.status == .running && latest.interruptedTurnID != nil) else { return nil }
             return latest
         }
         if remainingBlocking.isEmpty, run.pendingApproval == nil {
@@ -746,6 +913,7 @@ package struct AgentWorkflowExecution: Sendable {
         }
         run.invocations[index].stepTurn?.stopped = true
         run.invocations[index].stepTurn?.completionRequested = false
+        run.invocations[index].acceptanceDecision = nil
         run.invocations[index].status = .running
         run.invocations[index].interruptedTurnID = nativeTurnID
         run.invocations[index].interruptionResumeRequested = nil
@@ -765,6 +933,7 @@ package struct AgentWorkflowExecution: Sendable {
         }
         if !run.status.isTerminal {
             run.status = .paused
+            run.restartRecoveryPending = nil
             run.issue = reason
         }
         changed()
@@ -838,6 +1007,13 @@ package struct AgentWorkflowExecution: Sendable {
             ),
             run.isMultiTurnStep(for: invocation) || bound.matchesBinding(instance),
             invocation.nativeTurnID != nil, invocation.stepTurn?.completionRequested != true else { return false }
+        let isPendingCheckInTurn = invocation.checkInPending == true
+            && invocation.pendingCheckInPrompt?.isEmpty == false
+            && turn.prompt == invocation.pendingCheckInPrompt
+        let isSameUnstoppedTurn = invocation.resultTurnID == turn.id
+            && invocation.stepTurn?.stopped != true
+            && !confirmsContinuation
+        let isIndependentTurn = !isPendingCheckInTurn && !isSameUnstoppedTurn
         if invocation.stepTurn?.id == turn.id {
             guard invocation.stepTurn?.transcriptPath == turn.transcriptPath else {
                 throw AgentWorkflowError("The native turn changed its transcript path.")
@@ -870,6 +1046,9 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].pendingCheckInPrompt = nil
         run.invocations[index].stalledSince = nil
         run.invocations[index].stallReason = nil
+        if isIndependentTurn, invocation.effectiveConsecutiveAutomaticCheckInCount > 0 {
+            run.invocations[index].consecutiveAutomaticCheckInCount = 0
+        }
         if invocation.interruptedTurnID != nil {
             run.invocations[index].interruptionContinued = true
         }
@@ -877,7 +1056,48 @@ package struct AgentWorkflowExecution: Sendable {
         return true
     }
 
-    package mutating func beginContinuation(_ expected: AgentWorkflowInvocation, instance: AgentWorkflowInstance, now: Date) throws {
+    private func validateRecipientAndPeerDirectories(
+        liveRecipient: AgentWorkflowInstance,
+        hostHomeDirectory: String?,
+        homeDirectoriesByHostID: [UUID: String]
+    ) throws {
+        var liveInstances = run.instances
+        if let idx = liveInstances.firstIndex(where: { $0.agentID == liveRecipient.agentID }) {
+            liveInstances[idx] = liveRecipient
+        } else {
+            liveInstances.append(liveRecipient)
+        }
+        try validateDirectoryAlignment(
+            instances: liveInstances,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
+            requireUnresolvedVerification: false
+        )
+    }
+
+    private func validateRecipientDirectoryUnchanged(
+        expected: AgentWorkflowInstance,
+        live: AgentWorkflowInstance,
+        actionDescription: String,
+        hostHomeDirectory: String?,
+        homeDirectoriesByHostID: [UUID: String]
+    ) throws {
+        let effectiveHome = homeDirectoriesByHostID[live.hostID]
+            ?? (live.hostID == run.definition.hostID ? hostHomeDirectory : nil)
+        let expectedNorm = AgentWorkflowDirectoryPath.normalize(expected.workingDirectory, homeDirectory: effectiveHome)
+        let liveNorm = AgentWorkflowDirectoryPath.normalize(live.workingDirectory, homeDirectory: effectiveHome)
+        if !expectedNorm.isEmpty, liveNorm != expectedNorm {
+            throw AgentWorkflowError("\(live.displayName)'s working directory changed before \(actionDescription). Pause and resolve working directories before continuing.")
+        }
+    }
+
+    package mutating func beginContinuation(
+        _ expected: AgentWorkflowInvocation,
+        instance: AgentWorkflowInstance,
+        now: Date,
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:]
+    ) throws {
         try requireScheduling(now: now)
         let index = try index(of: expected.id)
         let invocation = run.invocations[index]
@@ -894,6 +1114,18 @@ package struct AgentWorkflowExecution: Sendable {
             current.matchesBinding(instance), instance.readiness == .ready else {
             throw AgentWorkflowError("The step changed or a continuation was already sent. Check the Agent tab before continuing again.")
         }
+        try validateRecipientDirectoryUnchanged(
+            expected: current,
+            live: instance,
+            actionDescription: "continuing",
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID
+        )
+        try validateRecipientAndPeerDirectories(
+            liveRecipient: instance,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID
+        )
         run.invocations[index].continuationTurnID = turn.id
         run.invocations[index].continuationInstance = instance
         run.invocations[index].issue = "Continuation requested. Waiting for the Agent to accept it; the original task will not be resent."
@@ -939,6 +1171,8 @@ package struct AgentWorkflowExecution: Sendable {
         package let wasAutomatic: Bool
         package let previousCount: Int?
         package let previousAutomaticCount: Int?
+        package let previousConsecutiveAutomaticCount: Int?
+        package let expectedConsecutiveAutomaticCount: Int?
         package let previousLastCheckInAt: Date?
         package let previousCheckInPending: Bool?
         package let previousPendingCheckInPrompt: String?
@@ -960,7 +1194,10 @@ package struct AgentWorkflowExecution: Sendable {
         prompt: String,
         isAutomatic: Bool,
         maxAutomaticCheckIns: Int?,
-        now: Date
+        hardMaxAutomaticCheckIns: Int? = nil,
+        now: Date,
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:]
     ) throws -> CheckInRollback {
         try requireScheduling(now: now)
         let index = try index(of: invocationID)
@@ -970,31 +1207,67 @@ package struct AgentWorkflowExecution: Sendable {
         }
         guard
             run.finishRequest?.invocationID != invocationID,
-            run.loopExitRequest?.invocationID != invocationID else {
-            throw AgentWorkflowError("This step already requested workflow completion or loop exit. Pause the workflow to review its saved reply instead.")
+            run.loopExitRequest?.invocationID != invocationID,
+            invocation.acceptanceDecision == nil else {
+            throw AgentWorkflowError("This step already requested workflow completion, loop exit, or loop return. Pause the workflow to review its saved reply instead.")
         }
         guard !prompt.isEmpty else {
             throw AgentWorkflowError("The progress check-in prompt cannot be empty.")
         }
+        let node = run.definition.nodes.first { $0.id == invocation.nodeID }
         guard
             invocation.status == .running, invocation.round == run.round,
             let nativeTurnID = invocation.nativeTurnID, !nativeTurnID.isEmpty,
             invocation.stepTurn?.stopped != true, invocation.stepTurn?.completionRequested != true,
             invocation.hasAskedQuestion != true,
-            run.instance(for: invocation)?.matchesBinding(instance) == true else {
+            let invocationBound = run.instance(for: invocation),
+            invocationBound.matchesBinding(instance) else {
             throw AgentWorkflowError("This step is no longer eligible for a progress check-in.")
         }
+        let directoryReference = node.flatMap { run.definition.instance(for: $0.agentInstanceID, in: run.instances) }
+            ?? invocationBound
+        try validateRecipientDirectoryUnchanged(
+            expected: directoryReference,
+            live: instance,
+            actionDescription: "checking progress",
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID
+        )
+        try validateRecipientAndPeerDirectories(
+            liveRecipient: instance,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID
+        )
         if isAutomatic {
             guard invocation.checkInPending != true else {
                 throw AgentWorkflowError("A progress check-in is already awaiting an Agent turn.")
             }
-            if let limit = maxAutomaticCheckIns, (invocation.automaticCheckInCount ?? 0) >= limit {
-                throw AgentWorkflowError("Automatic progress check-in limit reached for this step.")
+            if let limit = maxAutomaticCheckIns {
+                guard limit > 0 else {
+                    throw AgentWorkflowError("Automatic progress check-ins are disabled.")
+                }
+                guard invocation.effectiveConsecutiveAutomaticCheckInCount < limit else {
+                    throw AgentWorkflowError("Automatic progress check-in limit reached for this step.")
+                }
+                let hardLimit = hardMaxAutomaticCheckIns
+                    ?? AgentWorkflowStallConfiguration(maxCheckIns: limit).effectiveHardMaxCheckIns
+                let stepAutoCount = run.automaticCheckInCount(forNodeID: invocation.nodeID, round: invocation.round)
+                guard stepAutoCount < hardLimit else {
+                    throw AgentWorkflowError("Step automatic progress check-in safety limit reached.")
+                }
+            } else if let hardLimit = hardMaxAutomaticCheckIns {
+                let stepAutoCount = run.automaticCheckInCount(forNodeID: invocation.nodeID, round: invocation.round)
+                guard hardLimit > 0, stepAutoCount < hardLimit else {
+                    throw AgentWorkflowError("Step automatic progress check-in safety limit reached.")
+                }
             }
         } else if invocation.checkInPending == true, let last = invocation.lastCheckInAt, now.timeIntervalSince(last) < 30 {
             throw AgentWorkflowError("A progress check-in was just sent. Wait a moment before checking again.")
         }
         let nextCount = (invocation.checkInCount ?? 0) + 1
+        let nextConsecutive: Int? = isAutomatic
+            ? invocation.effectiveConsecutiveAutomaticCheckInCount + 1
+            : nil
         let initializedStepTurn = invocation.stepTurn == nil && invocation.nativeTranscriptPath?.isEmpty == false
         if initializedStepTurn, let path = invocation.nativeTranscriptPath {
             run.invocations[index].stepTurn = .init(
@@ -1007,6 +1280,8 @@ package struct AgentWorkflowExecution: Sendable {
             wasAutomatic: isAutomatic,
             previousCount: invocation.checkInCount,
             previousAutomaticCount: invocation.automaticCheckInCount,
+            previousConsecutiveAutomaticCount: invocation.consecutiveAutomaticCheckInCount,
+            expectedConsecutiveAutomaticCount: nextConsecutive,
             previousLastCheckInAt: invocation.lastCheckInAt,
             previousCheckInPending: invocation.checkInPending,
             previousPendingCheckInPrompt: invocation.pendingCheckInPrompt,
@@ -1020,6 +1295,7 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].checkInCount = nextCount
         if isAutomatic {
             run.invocations[index].automaticCheckInCount = (invocation.automaticCheckInCount ?? 0) + 1
+            run.invocations[index].consecutiveAutomaticCheckInCount = nextConsecutive
         }
         run.invocations[index].lastCheckInAt = now
         run.invocations[index].checkInPending = true
@@ -1028,6 +1304,27 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].stallReason = nil
         changed()
         return rollback
+    }
+
+    /// Resets consecutive automatic check-ins only after a manual check-in is confirmed
+    /// written to the terminal, never clobbering a later automatic check-in.
+    /// Also allows resetting an invocation that received a delayed failure while preserving
+    /// this manual check-in's `pendingCheckInPrompt` for `adoptDelayedCheckInAfterFailure`.
+    package mutating func confirmManualCheckInWritten(invocationID: UUID, rollback: CheckInRollback) throws {
+        guard !rollback.wasAutomatic else { return }
+        let index = try index(of: invocationID)
+        let current = run.invocations[index]
+        let isAdoptableFailure = current.status == .failed
+            && current.pendingCheckInPrompt == rollback.expectedPrompt
+        guard
+            current.status == .running || isAdoptableFailure,
+            current.lastCheckInAt == rollback.expectedLastCheckInAt,
+            (current.automaticCheckInCount ?? 0) == (rollback.previousAutomaticCount ?? 0),
+            current.effectiveConsecutiveAutomaticCheckInCount > 0 else {
+            return
+        }
+        run.invocations[index].consecutiveAutomaticCheckInCount = 0
+        changed()
     }
 
     package mutating func checkInNotWritten(invocationID: UUID, rollback: CheckInRollback) throws {
@@ -1040,6 +1337,14 @@ package struct AgentWorkflowExecution: Sendable {
         if rollback.wasAutomatic {
             let currentAuto = current.automaticCheckInCount ?? 0
             run.invocations[index].automaticCheckInCount = currentAuto > 1 ? currentAuto - 1 : nil
+            // Restore consecutive count only if no concurrent real progress, new turn,
+            // or newer check-in already superseded this attempt.
+            if
+                current.lastCheckInAt == rollback.expectedLastCheckInAt,
+                current.resultTurnID == rollback.expectedResultTurnID,
+                current.consecutiveAutomaticCheckInCount == rollback.expectedConsecutiveAutomaticCount {
+                run.invocations[index].consecutiveAutomaticCheckInCount = rollback.previousConsecutiveAutomaticCount
+            }
         }
         if current.lastCheckInAt == rollback.expectedLastCheckInAt {
             run.invocations[index].lastCheckInAt = rollback.previousLastCheckInAt
@@ -1062,6 +1367,36 @@ package struct AgentWorkflowExecution: Sendable {
             }
         }
         changed()
+    }
+
+    @discardableResult
+    package mutating func resetConsecutiveAutomaticCheckIns(
+        invocationID: UUID,
+        expectedCheckInCount: Int?,
+        expectedLastCheckInAt: Date?,
+        expectedTurnID: String?
+    ) -> Bool {
+        guard
+            [.running, .finishing].contains(run.status),
+            let index = run.invocations.firstIndex(where: { $0.id == invocationID }),
+            run.invocations[index].round == run.round,
+            run.invocations[index].status == .running,
+            run.invocations[index].checkInPending != true,
+            run.invocations[index].checkInCount == expectedCheckInCount,
+            run.invocations[index].lastCheckInAt == expectedLastCheckInAt,
+            run.invocations[index].resultTurnID == expectedTurnID else {
+            return false
+        }
+        let clearsStall = run.invocations[index].stalledSince != nil || run.invocations[index].stallReason != nil
+        let resetsConsecutive = run.invocations[index].effectiveConsecutiveAutomaticCheckInCount > 0
+        guard resetsConsecutive || clearsStall else { return false }
+        if resetsConsecutive {
+            run.invocations[index].consecutiveAutomaticCheckInCount = 0
+        }
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
+        changed()
+        return true
     }
 
     @discardableResult
@@ -1108,7 +1443,56 @@ package struct AgentWorkflowExecution: Sendable {
             !turn.stopped || turn.completionRequested else {
             throw AgentWorkflowError("This step needs a current accepted Agent turn before it can be completed.")
         }
+        if run.definition.isLoopReentrySource(invocation.nodeID) {
+            if invocation.acceptanceDecision?.outcome == .returnToLoop {
+                throw AgentWorkflowError("This acceptance verification step already requested return-to-loop. Finish the turn to hand off its failure report instead of marking it passed.")
+            }
+            if invocation.acceptanceDecision?.outcome == .passed, turn.completionRequested {
+                return
+            }
+            run.invocations[index].acceptanceDecision = .init(outcome: .passed, reason: nil, decidedAt: now)
+            run.invocations[index].stepTurn?.completionRequested = true
+            changed()
+            return
+        }
         guard !turn.completionRequested else { return }
+        run.invocations[index].stepTurn?.completionRequested = true
+        changed()
+    }
+
+    package mutating func requestLoopReentry(
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        turnID: String?,
+        reason: String,
+        now: Date
+    ) throws {
+        let index = try index(of: invocationID)
+        let invocation = run.invocations[index]
+        try validate(instance, for: invocation)
+        guard run.definition.isLoopReentrySource(invocation.nodeID) else {
+            throw AgentWorkflowError("This step is not authorized to return to the workflow loop.")
+        }
+        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard
+            !run.status.isTerminal, now < run.authorizationExpiresAt,
+            invocation.round == run.round, invocation.status == .running,
+            run.hasExitedLoop, run.finishRequest == nil,
+            run.instance(for: invocation)?.matchesBinding(instance) == true,
+            !trimmedReason.isEmpty,
+            let turn = invocation.stepTurn, turn.id == turnID,
+            invocation.continuationTurnID != turn.id || invocation.continuationInstance == nil,
+            !turn.stopped || turn.completionRequested else {
+            throw AgentWorkflowError("This step needs a current accepted Agent turn before it can return to the workflow loop.")
+        }
+        if invocation.acceptanceDecision?.outcome == .passed
+            || (turn.completionRequested && invocation.acceptanceDecision == nil) {
+            throw AgentWorkflowError("This acceptance verification step already requested completion to advance. It cannot also return to the workflow loop.")
+        }
+        if invocation.acceptanceDecision?.outcome == .returnToLoop, turn.completionRequested {
+            return
+        }
+        run.invocations[index].acceptanceDecision = .init(outcome: .returnToLoop, reason: trimmedReason, decidedAt: now)
         run.invocations[index].stepTurn?.completionRequested = true
         changed()
     }
@@ -1143,6 +1527,39 @@ package struct AgentWorkflowExecution: Sendable {
         }
     }
 
+    /// Revokes a stale remote turn's completion/decision flags only when the authoritative
+    /// Participant Host proves the turn was interrupted (`.uncertain` without completion/decision)
+    /// or advanced to a distinct follow-up turn. Never used for local background `waitForResult`.
+    package mutating func revokeRemoteStepCompletion(invocationID: UUID) {
+        guard
+            !run.status.isTerminal,
+            let index = run.invocations.firstIndex(where: { $0.id == invocationID }),
+            [.running, .uncertain].contains(run.invocations[index].status) else { return }
+        var didMutate = false
+        if run.invocations[index].stepTurn?.completionRequested == true {
+            run.invocations[index].stepTurn?.completionRequested = false
+            didMutate = true
+        }
+        if run.invocations[index].acceptanceDecision != nil {
+            run.invocations[index].acceptanceDecision = nil
+            didMutate = true
+        }
+        if run.loopExitRequest?.invocationID == invocationID {
+            run.loopExitRequest = nil
+            didMutate = true
+        }
+        if run.finishRequest?.invocationID == invocationID {
+            run.finishRequest = nil
+            if run.status == .finishing {
+                run.status = .running
+            }
+            didMutate = true
+        }
+        if didMutate {
+            changed()
+        }
+    }
+
     package mutating func waitForResult(invocationID: UUID, turnID: String?, reason: String) {
         guard
             !run.status.isTerminal,
@@ -1161,15 +1578,28 @@ package struct AgentWorkflowExecution: Sendable {
 
     package mutating func pause(reason: String, operatorInitiated: Bool = false) {
         guard !run.status.isTerminal else { return }
-        guard run.status != .paused || run.issue != reason || operatorInitiated else { return }
+        guard run.status != .paused || run.issue != reason || operatorInitiated || run.restartRecoveryPending == true else { return }
         run.status = .paused
+        run.restartRecoveryPending = nil
         run.issue = reason
         if operatorInitiated {
             run.automaticRetrySuppressed = true
+            run.pendingAutomaticRetrySources = nil
             run.controlRevision = (run.controlRevision ?? 0) + 1
             for index in run.invocations.indices where run.invocations[index].round == run.round && run.invocations[index].status == .failed {
                 run.invocations[index].pendingCheckInPrompt = nil
             }
+        }
+        changed()
+    }
+
+    package mutating func failRestartRecovery(reason: String, suppressAutomaticRetry: Bool = false) {
+        guard !run.status.isTerminal, run.status == .paused, run.restartRecoveryPending == true else { return }
+        run.restartRecoveryPending = nil
+        run.issue = reason
+        if suppressAutomaticRetry {
+            run.automaticRetrySuppressed = true
+            run.pendingAutomaticRetrySources = nil
         }
         changed()
     }
@@ -1190,7 +1620,13 @@ package struct AgentWorkflowExecution: Sendable {
     }
 
     @discardableResult
-    package mutating func refreshBindings(instances: [AgentWorkflowInstance], scopedHostIDs: Set<UUID>? = nil) throws -> String? {
+    package mutating func refreshBindings(
+        instances: [AgentWorkflowInstance],
+        scopedHostIDs: Set<UUID>? = nil,
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
+        validateDirectories: Bool = true
+    ) throws -> String? {
         var replacements: [AgentWorkflowInstance] = []
         var waiting: [String] = []
         var busyWaiting: [String] = []
@@ -1252,6 +1688,17 @@ package struct AgentWorkflowExecution: Sendable {
                 run.issue = issue
                 updated = true
             }
+        }
+        // D2 (#1): Reject mid-run per-Host directory drift before refreshing pending
+        // invocation inputs so a peer that `cd`d into another worktree pauses the run
+        // instead of receiving the next step.
+        if validateDirectories {
+            try validateDirectoryAlignment(
+                instances: run.instances,
+                hostHomeDirectory: hostHomeDirectory,
+                homeDirectoriesByHostID: homeDirectoriesByHostID,
+                requireUnresolvedVerification: false
+            )
         }
         for index in run.invocations.indices where run.invocations[index].status == .pending {
             let invocation = run.invocations[index]
@@ -1339,7 +1786,7 @@ package struct AgentWorkflowExecution: Sendable {
             workingDirectory: effectiveWorkingDirectory
         )
         if expected != invocation.delivery.input {
-            throw AgentWorkflowError("The publisher's working directory changed before submission. Pause and continue to refresh \(node.name)'s task input.")
+            throw AgentWorkflowError("The publisher's working folder changed before submission. Pause and continue to refresh \(node.name)'s task input.")
         }
     }
 
@@ -1366,9 +1813,12 @@ package struct AgentWorkflowExecution: Sendable {
                 let sourceNode = run.definition.nodes.first(where: { $0.id == source.nodeID }) else {
                 throw AgentWorkflowError("An upstream result is missing.")
             }
-            let includesResult = upstreamCall.round < round
-                ? run.definition.loop?.includesResult == true
-                : run.definition.edges.contains { $0.source == sourceNode.id && $0.target == node.id && $0.includesResult }
+            let includesResult = run.definition.includesContextSource(
+                sourceNode.id,
+                sourceRound: upstreamCall.round,
+                for: node.id,
+                targetRound: round
+            )
             if includesResult {
                 answers.append(.init(role: sourceNode.name, round: upstreamCall.round, text: result.text, attachmentIDs: result.attachmentIDs, kind: sourceNode.kind))
             }
@@ -1382,7 +1832,8 @@ package struct AgentWorkflowExecution: Sendable {
             invocationReference: invocationID.uuidString,
             round: round,
             workingDirectory: workingDirectory,
-            publisherWorkingDirectory: publisherWorkingDirectory(for: node)
+            publisherWorkingDirectory: publisherWorkingDirectory(for: node),
+            isFirstAcceptanceVerification: !run.hasCompletedAcceptanceVerification(beforeRound: round)
         )
     }
 
@@ -1569,6 +2020,49 @@ package struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
+    package func validateDirectoryAlignment(
+        instances candidateInstances: [AgentWorkflowInstance]? = nil,
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:],
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
+        requireUnresolvedVerification: Bool = true
+    ) throws {
+        let evaluatedInstances = candidateInstances ?? run.instances
+        let directoryCheck = AgentWorkflowDirectoryCheck.evaluate(
+            definition: run.definition,
+            instances: evaluatedInstances,
+            sessionDirectories: sessionDirectories,
+            pinnedAutoCreateDirectories: run.pinnedAutoCreateDirectories ?? [:],
+            homeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID
+        )
+        if directoryCheck.deviatesFromTargetDirectory || directoryCheck.hasCrossRoleMismatch {
+            throw AgentWorkflowError(directoryCheck.rejectionMessage())
+        }
+        let hasUnresolvedBoundRole = directoryCheck.roles.contains { role in
+            role.normalizedDirectory == nil && run.definition.instance(for: role.roleID, in: evaluatedInstances) != nil
+        }
+        if
+            directoryCheck.requiresUnresolvedDirectoryVerification,
+            (requireUnresolvedVerification && directoryCheck.hasUnresolvedRoles) || hasUnresolvedBoundRole {
+            throw AgentWorkflowError(directoryCheck.rejectionMessage())
+        }
+        if let pinned = run.pinnedAutoCreateDirectories, !pinned.isEmpty {
+            for (roleID, expectedDir) in pinned {
+                guard let bound = run.definition.instance(for: roleID, in: evaluatedInstances) else { continue }
+                let roleName = run.definition.agents.first { $0.id == roleID }?.name ?? bound.displayName
+                let roleHome = homeDirectoriesByHostID[bound.hostID]
+                    ?? (bound.hostID == run.definition.hostID ? hostHomeDirectory : nil)
+                try Self.verifyPinnedDirectory(
+                    roleName: roleName,
+                    actualDirectory: bound.workingDirectory,
+                    pinnedDirectory: expectedDir,
+                    homeDirectory: roleHome
+                )
+            }
+        }
+    }
+
     package static func verifyPinnedDirectory(
         roleName: String,
         actualDirectory: String?,
@@ -1582,11 +2076,11 @@ package struct AgentWorkflowExecution: Sendable {
         guard
             let actual = actualDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
             !actual.isEmpty else {
-            throw AgentWorkflowError("\(roleName): Could not verify the auto-created Agent's working directory against the pinned start directory '\(pinned)'.")
+            throw AgentWorkflowError("\(roleName): Could not verify the auto-created Agent's working folder against the pinned start folder '\(pinned)'.")
         }
         let actualNorm = AgentWorkflowDirectoryPath.normalize(actual, homeDirectory: homeDirectory)
         guard actualNorm == expectedNorm else {
-            throw AgentWorkflowError("\(roleName): The auto-created Agent is in '\(actual)' instead of the pinned start directory '\(pinned)'. Adjust its directory or start a new run.")
+            throw AgentWorkflowError("\(roleName): The auto-created Agent is in '\(actual)' instead of the pinned start folder '\(pinned)'. Adjust its folder or start a new run.")
         }
     }
 
@@ -1613,7 +2107,7 @@ package struct AgentWorkflowExecution: Sendable {
             homeDirectory: homeDirectory
         )
         guard
-            instance.hostID == run.definition.hostID || run.definition.roomID != nil,
+            instance.hostID == run.definition.hostID || run.effectiveRoomID != nil,
             !run.instances.contains(where: { $0.agentID == instance.agentID }),
             instance.processID > 1, !instance.processRuntimeID.isEmpty,
             !instance.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) else {
@@ -1667,12 +2161,111 @@ package struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
+    package struct ConfirmedRestartSubmission: Sendable {
+        package let invocationID: UUID
+        package let instance: AgentWorkflowInstance
+        package let turn: PluginWorkflowTurn
+        package let allowFirstConversationBinding: Bool
+
+        package init(
+            invocationID: UUID,
+            instance: AgentWorkflowInstance,
+            turn: PluginWorkflowTurn,
+            allowFirstConversationBinding: Bool
+        ) {
+            self.invocationID = invocationID
+            self.instance = instance
+            self.turn = turn
+            self.allowFirstConversationBinding = allowFirstConversationBinding
+        }
+    }
+
+    package mutating func completeRestartRecovery(
+        instances: [AgentWorkflowInstance],
+        now: Date,
+        confirmedSubmissions: [ConfirmedRestartSubmission] = [],
+        resumedLiveInvocationIDs: Set<UUID> = [],
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+    ) throws {
+        try run.checkApprovalBeforeResume()
+        guard run.status == .paused, run.restartRecoveryPending == true, now < run.authorizationExpiresAt else {
+            throw AgentWorkflowError("The workflow is no longer awaiting restart recovery.")
+        }
+        for submission in confirmedSubmissions {
+            try recoverAcceptance(
+                invocationID: submission.invocationID,
+                instance: submission.instance,
+                turn: submission.turn,
+                allowFirstConversationBinding: submission.allowFirstConversationBinding
+            )
+        }
+        for id in resumedLiveInvocationIDs {
+            guard
+                let call = run.invocations.first(where: { $0.id == id }),
+                call.round == run.round,
+                call.status == .uncertain,
+                call.nativeTurnID != nil,
+                run.definition.nodes.first(where: { $0.id == call.nodeID })?.kind == .agent else {
+                throw AgentWorkflowError("The workflow changed before restart recovery completed.")
+            }
+        }
+        guard !run.invocations.contains(where: {
+            $0.round == run.round && $0.status == .uncertain && !resumedLiveInvocationIDs.contains($0.id)
+        }) else {
+            throw AgentWorkflowError("Unverified tasks remain after Host restart.")
+        }
+        guard !run.invocations.contains(where: {
+            $0.round == run.round && $0.status == .running && $0.interruptedTurnID != nil && $0.interruptionContinued != true
+        }) else {
+            throw AgentWorkflowError("An interrupted step requires human review before continuing.")
+        }
+        let latestByNode: [UUID: AgentWorkflowInvocation] = run.invocations.reduce(into: [:]) { result, call in
+            guard call.round == run.round else { return }
+            result[call.nodeID] = call
+        }
+        guard !latestByNode.values.contains(where: { $0.status == .failed }) else {
+            throw AgentWorkflowError("A failed step in the current round cannot be resumed directly by restart recovery.")
+        }
+        let issue = try refreshBindings(
+            instances: instances,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
+            validateDirectories: false
+        )
+        try validateDirectoryAlignment(
+            instances: run.instances,
+            sessionDirectories: sessionDirectories,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
+            requireUnresolvedVerification: true
+        )
+        for index in run.invocations.indices where resumedLiveInvocationIDs.contains(run.invocations[index].id) {
+            run.invocations[index].status = .running
+            run.invocations[index].issue = nil
+        }
+        run.restartRecoveryPending = nil
+        run.status = run.finishRequest == nil ? .running : .finishing
+        run.automaticRetrySuppressed = nil
+        run.issue = issue
+        settle(now: now)
+        if run.status != .paused {
+            run.controlRevision = (run.controlRevision ?? 0) + 1
+        }
+        changed()
+    }
+
     package mutating func resume(
         instances: [AgentWorkflowInstance],
         roundLimit: Int? = nil,
         now: Date,
         reboundInterrupted: [UUID: AgentWorkflowInstance] = [:],
-        resumedBackgroundMonitoringIDs: Set<UUID> = []
+        resumedBackgroundMonitoringIDs: Set<UUID> = [],
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        homeDirectoriesByHostID: [UUID: String] = [:],
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:],
+        automaticRetrySourceByNode: [UUID: UUID] = [:]
     ) throws {
         try run.checkApprovalBeforeResume()
         guard run.status == .paused, now < run.authorizationExpiresAt else {
@@ -1700,7 +2293,24 @@ package struct AgentWorkflowExecution: Sendable {
         if run.finishRequest == nil, run.definition.loop != nil, !run.hasExitedLoop, roundSucceeded, limit <= run.round {
             throw AgentWorkflowError("Increase the round limit to continue this workflow.")
         }
-        let issue = try refreshBindings(instances: instances)
+        let issue = try refreshBindings(
+            instances: instances,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
+            validateDirectories: false
+        )
+        // D2 (#2): Enforce strict per-Host working-directory consistency (including unresolved
+        // roles when multiple roles or an explicit target directory exist, and pinned auto-create
+        // directories) on resume so a paused run cannot silently continue after drift or an empty
+        // working directory. Single-role workflows without a fixed target or pinned directory
+        // continue to rebuild and resume cleanly.
+        try validateDirectoryAlignment(
+            instances: run.instances,
+            sessionDirectories: sessionDirectories,
+            hostHomeDirectory: hostHomeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
+            requireUnresolvedVerification: true
+        )
         if let finish = run.finishRequest, run.invocations.first(where: { $0.id == finish.invocationID })?.status == .failed {
             run.finishRequest = nil
         }
@@ -1734,7 +2344,22 @@ package struct AgentWorkflowExecution: Sendable {
             run.invocations[index].issue = nil
         }
         run.status = run.finishRequest == nil ? .running : .finishing
+        run.restartRecoveryPending = nil
         run.automaticRetrySuppressed = nil
+        if automaticRetrySourceByNode.isEmpty {
+            run.pendingAutomaticRetrySources = nil
+        } else {
+            var merged: [UUID: UUID] = [:]
+            if let existing = run.pendingAutomaticRetrySources {
+                for (nodeID, sourceID) in existing where invocation(nodeID: nodeID, round: run.round)?.status == .pending {
+                    merged[nodeID] = sourceID
+                }
+            }
+            for (nodeID, sourceID) in automaticRetrySourceByNode {
+                merged[nodeID] = sourceID
+            }
+            run.pendingAutomaticRetrySources = merged.isEmpty ? nil : merged
+        }
         run.issue = issue
         settle(now: now)
         run.controlRevision = (run.controlRevision ?? 0) + 1
@@ -1776,6 +2401,7 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].status = .failed
         run.invocations[index].issue = reason
         run.invocations[index].stepTurn = nil
+        run.invocations[index].acceptanceDecision = nil
         run.invocations[index].interruptedTurnID = nil
         run.invocations[index].interruptionResumeRequested = nil
         run.invocations[index].interruptionContinued = nil
@@ -1793,7 +2419,9 @@ package struct AgentWorkflowExecution: Sendable {
             run.loopExitRequest = nil
         }
         run.status = .paused
+        run.restartRecoveryPending = nil
         run.automaticRetrySuppressed = true
+        run.pendingAutomaticRetrySources = nil
         run.issue = "Step marked for retry by operator. Choose Continue when ready."
         run.controlRevision = (run.controlRevision ?? 0) + 1
         changed()
@@ -1823,6 +2451,11 @@ package struct AgentWorkflowExecution: Sendable {
             !nativeTurnID.isEmpty,
             invocation.resultTurnID == nativeTurnID else {
             throw AgentWorkflowError("This step cannot accept the saved reply.")
+        }
+        if run.definition.isLoopReentrySource(node.id) {
+            guard invocation.acceptanceDecision != nil, invocation.stepTurn?.completionRequested == true else {
+                throw AgentWorkflowError("Acceptance verification requires an explicit pass (complete-step) or failure (return-to-loop) decision from the QA Agent before a saved background reply can be adopted.")
+            }
         }
         if node.completion == .explicit, invocation.stepTurn?.completionRequested != true {
             guard !run.definition.requiresApproval(node.id) else {
@@ -1897,6 +2530,11 @@ package struct AgentWorkflowExecution: Sendable {
             operatorConfirmedAt: now,
             candidateVerified: candidateVerified ? true : nil
         )
+        if
+            run.definition.isLoopReentrySource(run.invocations[index].nodeID),
+            run.invocations[index].acceptanceDecision?.outcome == .returnToLoop {
+            run.loopExitRequest = nil
+        }
         run.invocations[index].issue = nil
         run.invocations[index].interruptionResumeRequested = nil
         run.invocations[index].continuationTurnID = nil
@@ -1907,6 +2545,7 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].stallReason = nil
         run.invocations[index].hasAskedQuestion = nil
         run.status = .paused
+        run.restartRecoveryPending = nil
         run.automaticRetrySuppressed = true
         run.issue = "Saved background reply confirmed by operator. Continue when ready."
         run.controlRevision = (run.controlRevision ?? 0) + 1
@@ -1935,6 +2574,14 @@ package struct AgentWorkflowExecution: Sendable {
             let originalTurnID = invocation.nativeTurnID, !originalTurnID.isEmpty,
             !turnID.isEmpty, !transcriptPath.isEmpty else {
             throw AgentWorkflowError("This step is no longer eligible to adopt a latest reply.")
+        }
+        if run.definition.isLoopReentrySource(node.id) {
+            if isFollowUpTurn {
+                throw AgentWorkflowError("Acceptance verification cannot adopt a cross-turn reply without an explicit pass or return-to-loop decision on that turn.")
+            }
+            guard invocation.acceptanceDecision != nil, invocation.stepTurn?.completionRequested == true else {
+                throw AgentWorkflowError("Acceptance verification requires an explicit pass (complete-step) or failure (return-to-loop) decision from the QA Agent before its latest reply can be adopted.")
+            }
         }
         if run.definition.requiresApproval(node.id) {
             if isFollowUpTurn {
@@ -2049,6 +2696,11 @@ package struct AgentWorkflowExecution: Sendable {
             operatorConfirmedAt: now,
             candidateVerified: candidateVerified ? true : nil
         )
+        if
+            run.definition.isLoopReentrySource(run.invocations[index].nodeID),
+            run.invocations[index].acceptanceDecision?.outcome == .returnToLoop {
+            run.loopExitRequest = nil
+        }
         run.invocations[index].issue = nil
         run.invocations[index].interruptionResumeRequested = nil
         run.invocations[index].continuationTurnID = nil
@@ -2059,6 +2711,7 @@ package struct AgentWorkflowExecution: Sendable {
         run.invocations[index].stallReason = nil
         run.invocations[index].hasAskedQuestion = nil
         run.status = .paused
+        run.restartRecoveryPending = nil
         run.automaticRetrySuppressed = true
         run.issue = isFollowUpTurn
             ? "Latest follow-up reply confirmed by operator. Continue when ready."
@@ -2115,12 +2768,22 @@ package struct AgentWorkflowExecution: Sendable {
     package mutating func end() {
         guard !run.status.isTerminal else { return }
         run.status = .ended
+        run.restartRecoveryPending = nil
+        run.pendingAutomaticRetrySources = nil
         run.controlRevision = (run.controlRevision ?? 0) + 1
         run.issue = nil
         for index in run.invocations.indices where run.invocations[index].status == .pending {
             run.invocations[index].status = .cancelled
         }
         changed()
+    }
+
+    private mutating func clearPendingAutomaticRetrySource(for nodeID: UUID) {
+        guard run.pendingAutomaticRetrySources?[nodeID] != nil else { return }
+        run.pendingAutomaticRetrySources?[nodeID] = nil
+        if run.pendingAutomaticRetrySources?.isEmpty == true {
+            run.pendingAutomaticRetrySources = nil
+        }
     }
 
     private func invocation(nodeID: UUID, round: Int) -> AgentWorkflowInvocation? {
@@ -2148,8 +2811,21 @@ package struct AgentWorkflowExecution: Sendable {
         }
     }
 
+    private var hasPendingLoopReentry: Bool {
+        guard let reentrySourceID = run.definition.loopReentrySourceNodeID else { return false }
+        return run.invocations.contains {
+            $0.round == run.round
+                && $0.nodeID == reentrySourceID
+                && $0.acceptanceDecision?.outcome == .returnToLoop
+                && !$0.status.isTerminal
+        }
+    }
+
     private var canSchedule: Bool {
-        run.status == .running && run.finishRequest == nil && (run.loopExitRequest == nil || run.hasExitedLoop)
+        run.status == .running
+            && run.finishRequest == nil
+            && (run.loopExitRequest == nil || run.hasExitedLoop)
+            && !hasPendingLoopReentry
     }
 
     private var roundSucceeded: Bool {
@@ -2161,6 +2837,7 @@ package struct AgentWorkflowExecution: Sendable {
         if let finish = run.finishRequest {
             if run.invocations.first(where: { $0.id == finish.invocationID })?.status == .succeeded {
                 run.status = .completed
+                run.pendingAutomaticRetrySources = nil
                 run.issue = nil
             }
             return
@@ -2168,6 +2845,7 @@ package struct AgentWorkflowExecution: Sendable {
         guard run.status == .running else { return }
         if roundSucceeded, run.definition.loop == nil || run.hasExitedLoop {
             run.status = .completed
+            run.pendingAutomaticRetrySources = nil
             run.issue = nil
         } else if now >= run.authorizationExpiresAt {
             run.status = .paused
@@ -2175,6 +2853,7 @@ package struct AgentWorkflowExecution: Sendable {
         } else if roundSucceeded {
             if run.round < run.roundLimit {
                 run.round += 1
+                run.pendingAutomaticRetrySources = nil
             } else {
                 run.status = .paused
                 run.issue = "Round limit reached. Increase the limit to continue, or end this workflow."

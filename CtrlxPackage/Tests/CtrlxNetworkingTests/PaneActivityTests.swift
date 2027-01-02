@@ -36,7 +36,29 @@ struct PaneActivityTests {
         decoder.dateDecodingStrategy = .iso8601
         let decoded = try decoder.decode(PaneState.self, from: legacy)
         #expect(decoded.lastAgentActivityAt == nil)
+        #expect(decoded.lastPaneInteractionAtMs == nil)
+        #expect(decoded.lastPaneInteractionAt == nil)
         #expect(decoded.sessionName == "work")
         #expect(decoded.agentSession?.state == .idle)
+    }
+
+    @Test("Per-pane interaction timestamps retain millisecond precision across ISO8601 JSON round-trip")
+    func paneInteractionMillisecondRoundTrip() throws {
+        let first = Date(timeIntervalSince1970: 1_760_000_100.125)
+        let second = Date(timeIntervalSince1970: 1_760_000_100.875)
+        let snapshot = SessionStateMessage(pairId: "host", paneStates: [
+            "%1": PaneState(paneId: "%1", sessionName: "work", lastPaneInteractionAt: first),
+            "%2": PaneState(paneId: "%2", sessionName: "work", lastPaneInteractionAt: second),
+        ])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(SessionStateMessage.self, from: encoder.encode(snapshot))
+        let decodedFirst = try #require(decoded.paneStates["%1"]?.lastPaneInteractionAt)
+        let decodedSecond = try #require(decoded.paneStates["%2"]?.lastPaneInteractionAt)
+        #expect(decoded.paneStates["%1"]?.lastPaneInteractionAtMs == 1_760_000_100_125)
+        #expect(decoded.paneStates["%2"]?.lastPaneInteractionAtMs == 1_760_000_100_875)
+        #expect(decodedSecond > decodedFirst)
     }
 }

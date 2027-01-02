@@ -113,17 +113,17 @@ public enum CloseRemoteWindowMacScenario {
         TestStep.macClickButton(titled: "Close tab", instance: 1)
 
         // Confirmation alert should appear
-        TestStep.macWaitForElement(titled: "Close Room?", timeout: 5, instance: 1)
+        TestStep.macWaitForElement(titled: "Close Folder?", timeout: 5, instance: 1)
         TestStep.macScreenshot(label: "viewer-close-session-confirmation", instance: 1)
 
         TestStep.macPressKey(.escape, instance: 1)
         TestStep.waitForTmuxDisplayMessage(target: "mac-close:0", format: "#{session_windows}", contains: "1", timeout: 5)
         TestStep.macClickButton(titled: "Close tab", instance: 1)
-        TestStep.macWaitForElement(titled: "Close Room", timeout: 5, instance: 1)
+        TestStep.macWaitForElement(titled: "Close Folder", timeout: 5, instance: 1)
 
         // 7. Confirm closing the entire session.
         TestStep.log("Phase 6: Confirm close — session should be killed")
-        TestStep.macCGClickElement(query: .allOf([.role("AXButton"), .label("Close Room")]), instance: 1)
+        TestStep.macCGClickElement(query: .allOf([.role("AXButton"), .label("Close Folder")]), instance: 1)
 
         // Session should be gone from both host and viewer
         TestStep.macWaitForElementToDisappear(titled: "mac-close", timeout: 10, instance: 1)

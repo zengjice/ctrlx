@@ -495,6 +495,7 @@ final public class AgentBrowserService: NSObject, @preconcurrency CXBrowserHostD
         }
         let paneID = parent.flatMap { tabs[$0]?.paneID } ?? route["pane"]
         let resourceSessionID = parent.flatMap { tabs[$0]?.resourceSessionID } ?? route["resourceSession"].flatMap(UUID.init(uuidString:))
+        let sourceRoomID = parent.flatMap { tabs[$0]?.sourceRoomID } ?? route["sourceRoom"].flatMap(UUID.init(uuidString:))
         guard paneID?.isEmpty == false || (owner.isEmpty && resourceSessionID != nil) else { runtime?.closeTab(identifier)
             return
         }
@@ -509,7 +510,8 @@ final public class AgentBrowserService: NSObject, @preconcurrency CXBrowserHostD
             service: self,
             manualTarget: manualTarget,
             manualRouteID: manualRouteID,
-            resourceSessionID: resourceSessionID
+            resourceSessionID: resourceSessionID,
+            sourceRoomID: sourceRoomID
         )
         state.sessionName = manualTarget?.sessionName ?? parent.flatMap { tabs[$0]?.sessionName } ?? route["session"] ?? ""
         state.sourceAgentID = parent.flatMap { tabs[$0]?.sourceAgentID }
@@ -812,12 +814,12 @@ final public class AgentBrowserService: NSObject, @preconcurrency CXBrowserHostD
         manualRoutes.removeAll()
     }
 
-    package func openResourceBrowser(session: ResourceRoom, url: URL? = nil) async throws -> AgentBrowserTabState {
+    package func openResourceBrowser(session: ResourceRoom, url: URL? = nil, sourceRoomID: UUID? = nil) async throws -> AgentBrowserTabState {
         if let url, !BrowserWebURL.isSupported(url) {
             throw ManualBrowserError.creation("Only HTTP and HTTPS links without embedded usernames or passwords can open in the Host browser.")
         }
         try await ensureStarted()
-        let tab = try await createManualTab(sessionName: session.name, pane: nil, resourceSessionID: session.id)
+        let tab = try await createManualTab(sessionName: session.name, pane: nil, resourceSessionID: session.id, sourceRoomID: sourceRoomID)
         tab.requestsInitialAddressFocus = url == nil
         runtime?.navigateTab(tab.identifier, url: (url ?? BrowserWebURL.homepage).absoluteString)
         return tab
@@ -845,10 +847,15 @@ final public class AgentBrowserService: NSObject, @preconcurrency CXBrowserHostD
     }
 
     private func createPaneTab(_ pane: PaneInfo) async throws -> AgentBrowserTabState {
-        try await createManualTab(sessionName: pane.sessionName, pane: pane, resourceSessionID: nil)
+        try await createManualTab(sessionName: pane.sessionName, pane: pane, resourceSessionID: nil, sourceRoomID: nil)
     }
 
-    private func createManualTab(sessionName: String, pane: PaneInfo?, resourceSessionID: UUID?) async throws -> AgentBrowserTabState {
+    private func createManualTab(
+        sessionName: String,
+        pane: PaneInfo?,
+        resourceSessionID: UUID?,
+        sourceRoomID: UUID?
+    ) async throws -> AgentBrowserTabState {
         guard !closing, let runtime else { throw ManualBrowserError.unavailable }
         let workspaceID = (pane.flatMap { pane in workspaces.values.first { $0.acceptsPane(pane) } }
             ?? workspaces.values.first { $0.acceptsTab == nil && $0.acceptsSession(sessionName) })?.id ?? parkingID
@@ -859,6 +866,7 @@ final public class AgentBrowserService: NSObject, @preconcurrency CXBrowserHostD
         route["pane"] = pane?.paneId
         route["window"] = pane?.windowId
         route["resourceSession"] = resourceSessionID?.uuidString
+        route["sourceRoom"] = sourceRoomID?.uuidString
         route["manualRoute"] = routeID
         route["remote"] = "true"
         do {
@@ -920,6 +928,7 @@ final package class AgentBrowserTabState {
     package var sourceAgentID: AgentID?
     package var grantAgentID: AgentID?
     package let resourceSessionID: UUID?
+    package let sourceRoomID: UUID?
     package var grant: ResourceTabGrant?
     package let owner: String
     package let service: AgentBrowserService
@@ -951,7 +960,8 @@ final package class AgentBrowserTabState {
         service: AgentBrowserService,
         manualTarget: ManualBrowserTarget? = nil,
         manualRouteID: String? = nil,
-        resourceSessionID: UUID? = nil
+        resourceSessionID: UUID? = nil,
+        sourceRoomID: UUID? = nil
     ) {
         self.id = id
         self.identifier = identifier
@@ -959,6 +969,7 @@ final package class AgentBrowserTabState {
         self.workspaceID = workspaceID
         self.paneID = paneID
         self.resourceSessionID = resourceSessionID
+        self.sourceRoomID = sourceRoomID
         self.owner = owner
         self.service = service
         self.manualTarget = manualTarget

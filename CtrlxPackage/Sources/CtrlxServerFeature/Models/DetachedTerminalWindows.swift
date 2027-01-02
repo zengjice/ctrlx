@@ -259,12 +259,14 @@ final class DetachedTerminalWindows {
         return mainTabs
     }
 
-    func hasOpenEditor(at path: String, session: String, folder: String) -> Bool {
+    func hasOpenEditor(matching key: LayoutSnapshotMapper.FileAttributionKey, session: String, folder: String) -> Bool {
         let stores = [mainTabs] + workspaces.values.map(\.tabs)
         return stores.contains { store in
             guard let tabs = store.local[session] else { return false }
             return tabs.openFileTabs.contains {
-                !$0.isDirectory && !$0.isDeleted && $0.path == path && tabs.tabFolders[.file($0.id)]?.contains(folder) != false
+                !$0.isDirectory && !$0.isDeleted
+                    && LayoutSnapshotMapper.FileAttributionKey($0) == key
+                    && tabs.tabFolders[.file($0.id)]?.contains(folder) != false
             }
         }
     }

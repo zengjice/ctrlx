@@ -24,7 +24,7 @@ struct OrbieWorkflowResultsTests {
         let definition = AgentWorkflowDefinition(name: "Research", hostID: x.f.hostID, nodes: [node], edges: [], entryNodeID: node.id)
         let saved = try await x.workflow.save(definition, expectedRevision: nil)
         let runID = UUID()
-        return (parent, runID, ["id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(runID.uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))), "summarize": .bool(summarize)])
+        return (parent, runID, ["id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(runID.uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))), "summarize": .bool(summarize), "roomID": .string(UUID().uuidString)])
     }
 
     private func finish(_ x: Fixture, parent: UUID) async throws {
@@ -223,7 +223,7 @@ struct OrbieWorkflowResultsTests {
         }
         let node = AgentWorkflowNode(name: "Independent", content: .init(text: "Task"))
         let definition = try await x.workflow.save(.init(name: "Independent", hostID: x.f.hostID, nodes: [node], edges: [], entryNodeID: node.id), expectedRevision: nil)
-        let params: [String: JSONValue] = ["id": .string(definition.id.uuidString), "revision": .int(definition.revision), "requestID": .string(UUID().uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600)))]
+        let params: [String: JSONValue] = ["id": .string(definition.id.uuidString), "revision": .int(definition.revision), "requestID": .string(UUID().uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))), "roomID": .string(UUID().uuidString)]
         #expect(await x.call("workflows.start", params).ok)
         #expect(try await x.workflow.snapshot().runs.count == 1)
         if let history {
@@ -411,7 +411,8 @@ struct OrbieWorkflowResultsTests {
         let runID = UUID()
         _ = try await x.workflow.start(
             definitionID: saved.id, expectedRevision: saved.revision, requestID: runID,
-            authorizationExpiresAt: .now.addingTimeInterval(3_600), initialInput: .init(text: "Fix crash")
+            authorizationExpiresAt: .now.addingTimeInterval(3_600), initialInput: .init(text: "Fix crash"),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let nodes = saved.nodes
         func record(_ node: AgentWorkflowNode, round: Int, text: String, exit: Bool = false) async throws {

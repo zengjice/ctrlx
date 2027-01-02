@@ -28,7 +28,7 @@ public struct TerminalFileDestination: Sendable, Equatable {
             throw FileBrowserError.message("Invalid workspace-relative path.")
         }
         guard let context else {
-            throw FileBrowserError.message("The source Agent's project directory is unavailable.")
+            throw FileBrowserError.message("The source Agent's project folder is unavailable.")
         }
         let response: FileBrowserResponse
         do {

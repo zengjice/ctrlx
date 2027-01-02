@@ -129,40 +129,55 @@ rows receive comparable display snapshots; status, progress and menu values shar
 one aggregation. Unchanged rows skip display updates while theme and configured
 field changes remain observed by SwiftUI.
 
-Mac and iOS use a Host-owned order and group membership for each session's
-terminal, Files, Browser, and Simulator tabs. Drag onto a tab or group to combine
-them, or drop at the leading edge of a tab to reorder. Click or tap a group to
-show its tabs vertically. Drops on expanded members reorder within that group.
-Drag a group header to move the group as a unit, including automatic source-pane
-groups. In the iOS Tabs panel, tapping the entire group row (name, empty space,
-count, or chevron) expands or collapses it; long-pressing the row starts a group
-drag, just like dragging a single tab. Manual groups expose **Ungroup Tabs** in a
-separate tap-only **⋯** menu, without a competing long-press context menu.
+Mac and iOS use a Host-owned order and group membership for each Folder's
+terminal, Files, Browser, and Simulator tabs, while unified Rooms sync
+cross-Host Agent and shared-resource layouts through `WorkspaceRoom.tabLayout`
+(via Relay SQLite v5 or self-hosted Primary Host `HostWorkspaceRoomStore`).
+Both Folder and unified Room auto-group all ungrouped resources by
+`ResourceTabKind` in canonical order `Files → Browser → Simulator` (at most one
+automatic capsule per kind, folding even a single resource into its capsule)
+while keeping `sourcePaneID`, Agent control grants, annotation routing, and
+manual `sourceRoomID` attribution independent. Clicking or tapping a capsule
+body directly selects its current or last-selected member; clicking the `▾`
+arrow on Mac or the independent 44×44 chevron on iOS expands or collapses the
+member list. Dragging a tab onto a manual group header joins the full manual
+group, whereas dropping onto an automatic resource capsule merges only with the
+capsule's currently displayed member, leaving all other members in the automatic
+resource group. Dragging a group header moves the group as a unit without
+changing member ownership. Manual groups expose **Ungroup Tabs** (returning
+resources to their automatic kind group); automatic capsules cannot be ungrouped.
 Mac uses a vertical insertion line and iOS uses a horizontal line at the
-destination; dropping a group does not merge it or change its members' ownership.
-Group drags stay within the current Mac tab strip. Single tabs keep their existing
-grouping and detached-window gestures. Shared group ordering requires an updated
-Host; groups made entirely of private tabs keep their ordering on that client.
-The first shared group move checks the revision of its initial visible order.
-Manual group moves also validate the group's identity and exact current members.
-Automatic groups validate the Host's current source-pane members, excluding private
-tabs and manually grouped resources. Initialization preserves live tmux window order
-and the visible rows of untouched manual and source groups, including hidden members;
-source-group targets resolve to their first member in the complete session,
-including members in other windows.
-The initial baseline includes source groups wholly owned by other workbenches, in
-their original pane order. Hidden top-level rows retain their positions relative
-to stable, unmoved neighbors; a partially visible manual group cannot seed a row
-position from its later members. Both edges of a visible gap use the first shared
-row after that gap within the same section, skipping private Files. Section-end
-drops retain anchors outside that section.
+destination. Group drags stay within the current Mac tab strip. Single tabs keep
+their existing grouping and detached-window gestures. Automatic resource-group
+reordering (`resource:files`, `resource:browser`, `resource:simulator`) requires
+`RoomTabLayout.supportsResourceKindGroups == true`, unified Room resource
+attribution requires `SessionStateMessage.supportsResourceRoomAttribution == true`,
+and cross-Host Room layout sync requires `WorkspaceRoomsSnapshot.supportsTabLayout == true`;
+older Hosts/services degrade cleanly without sending unsupported keys or silently
+dropping Room attribution. Device-private tabs stay local and are never persisted
+into shared Folder or Room layouts. The first shared group move checks the
+revision of its initial visible order. Manual group moves validate the group's
+identity and current live members; automatic groups validate the Host's current
+resource-kind members excluding private tabs and active manual-group members,
+while preserving offline-Host slot positions and cross-Host manual peers.
+Initialization preserves live tmux window order and visible rows of untouched
+manual and automatic resource groups, including hidden members; resource-group
+targets resolve to their first member in the complete session, including members
+in other windows.
+The initial baseline includes resource groups wholly owned by other
+workbenches, in canonical kind order. Hidden top-level rows retain their
+positions relative to stable, unmoved neighbors; a partially visible manual
+group cannot seed a row position from its later members. Both edges of a visible
+gap use the first shared row after that gap within the same section, skipping
+private Files. Section-end drops retain anchors outside that section.
 Both fresh and saved legacy layouts locate hidden top-level tabs before the
-source-group suffix, using displayed row order rather than resource catalog positions.
-Only an unseeded catalog fills visible member slots from the sender's initial order,
-preserving Browser/Files order without shifting unrelated rows. Saved Host top-level
-positions and member order remain authoritative even when client-local groups split
-the shared row. Visible source groups retain their pre-drag order, including when a
-source terminal has been detached. Mac initial-order metadata excludes client-local
+automatic resource-group suffix, using displayed row order rather than resource
+catalog positions. Only an unseeded catalog fills visible member slots from the
+sender's initial order, preserving Browser/Files order without shifting
+unrelated rows. Saved Host top-level positions and member order remain
+authoritative even when client-local groups split the shared row. Visible
+resource groups retain their pre-drag order, including when a source terminal
+has been detached. Mac initial-order metadata excludes client-local
 group members so their fragments cannot reposition an untouched shared group.
 Private anchors and split boundaries are resolved in the complete session order;
 moving an iOS private group preserves the relative order of shared rows.
@@ -2032,28 +2047,12 @@ old Viewers ignore them, and no new command or Relay change is required.
 `RoomStore` scopes this metadata by Host pair ID and clears it on downgrade
 or disconnect. Viewers never inspect those paths on their own filesystem.
 
-Mac local/Viewer sidebars and the iOS session list show a compact status button
-at the trailing edge of each session: an orange branch for pending commits, a
-secondary checkmark when all selected worktrees are in their own local base,
-or a dash when comparison is unavailable. Sessions without Git metadata omit
-the button. Mac hovering shows the status/count without increasing row height;
-iOS keeps a 44-point tap target within the session row. These buttons are
-independent of configured sidebar fields and notification state.
-A session's terminal panes select worktrees by their current directory, including
-ordinary repositories' primary checkouts. Non-Git paths contribute no status;
-sessions with only those paths omit the icon. Several panes in one worktree count
-it once. Different worktrees and repositories compare independently. Any pending
-worktree takes icon priority, with a tooltip note if other comparisons are
-unavailable; without pending commits, any unavailable comparison takes priority
-over the merged checkmark. The detail list names each repository's base.
-Session status buttons list only worktrees referenced by terminal panes across
-that session's tabs, with each worktree shown once. The Host section's Worktrees
-entry shows the complete repository list and remains available when everything
-is merged. The local Mac Git page's Worktrees entry shows its complete associated
-repository. Mac uses a popover and iOS a sheet; their contents follow
-incoming snapshots. A missing comparison shows its reason instead of claiming
-that the branch is merged. “No commits pending merge” is not a clean-worktree or
-safe-to-delete assertion.
+The Mac sidebar/Git-tab and iOS session-list Worktrees status browser UI
+controls (`WorktreeStatusButton`, `RoomWorktreeStatusModifier`, and
+`WorktreeStatusList`) have been removed. Host-side scanning (including visible
+local Git-tab directory registration via `MirrorWindowManager.trackGitDirectory`),
+`SessionStateMessage.worktreeRepositories` synchronization, `RoomStore`
+storage, and `WorktreeStatusSelection` remain intact.
 
 ## Shared Viewer services (Mac and iOS)
 

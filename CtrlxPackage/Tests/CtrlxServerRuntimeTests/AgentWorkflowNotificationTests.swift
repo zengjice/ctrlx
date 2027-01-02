@@ -94,7 +94,7 @@ struct AgentWorkflowNotificationTests {
             name: "Develop and review", hostID: hostID, nodes: [review, commit],
             edges: [.init(source: review.id, target: commit.id)], entryNodeID: review.id
         ), expectedRevision: nil)
-        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         return .init(directory: directory, store: store, run: run)
     }
 
@@ -172,7 +172,7 @@ struct AgentWorkflowNotificationTests {
             edges: [.init(source: entry.id, target: a.id), .init(source: entry.id, target: b.id)],
             entryNodeID: entry.id
         ), expectedRevision: nil)
-        let started = try await f.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600))
+        let started = try await f.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let active = try await f.store.update(runID: started.id) { execution in
             _ = try execution.prepareInvocation(nodeID: entry.id, now: .now)
             for (node, instance) in zip([a, b], instances) {
@@ -206,7 +206,7 @@ struct AgentWorkflowNotificationTests {
         let definition = try await f.store.saveDefinition(.init(
             name: "Dev loop", hostID: f.run.definition.hostID, nodes: [node], edges: [], entryNodeID: node.id
         ), expectedRevision: nil)
-        let started = try await f.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600))
+        let started = try await f.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         _ = try await f.store.update(runID: started.id) { execution in
             let call = try execution.prepareInvocation(nodeID: node.id, now: .now)
             try execution.beginWriting(invocationID: call.id, instance: instance, now: .now)
@@ -252,7 +252,8 @@ struct AgentWorkflowNotificationTests {
         ), expectedRevision: nil)
         let started = try await f.store.start(
             definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(),
-            now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600)
+            now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let active = try await f.store.update(runID: started.id) { execution in
             _ = try execution.prepareInvocation(nodeID: entry.id, now: .now)
@@ -334,7 +335,8 @@ struct AgentWorkflowNotificationTests {
         ), expectedRevision: nil)
         let started = try await f.store.start(
             definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(),
-            now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600)
+            now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let active = try await f.store.update(runID: started.id) { execution in
             _ = try execution.prepareInvocation(nodeID: entry.id, now: .now)
@@ -435,7 +437,8 @@ struct AgentWorkflowNotificationTests {
         let now = Date()
         let started = try await f.store.start(
             definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(),
-            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let active = try await f.store.update(runID: started.id) { execution in
             let call = try execution.prepareInvocation(nodeID: node.id, now: now)
@@ -545,7 +548,8 @@ struct AgentWorkflowNotificationTests {
         let now = Date()
         let started = try await f.store.start(
             definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(),
-            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+            now: now, authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let active = try await f.store.update(runID: started.id) { execution in
             _ = try execution.prepareInvocation(nodeID: entry.id, now: now)
@@ -649,7 +653,8 @@ struct AgentWorkflowNotificationTests {
         let baseTime = Date()
         let started = try await seedStore.start(
             definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(),
-            now: baseTime, authorizationExpiresAt: baseTime.addingTimeInterval(3_600)
+            now: baseTime, authorizationExpiresAt: baseTime.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let active = try await seedStore.update(runID: started.id) { execution in
             _ = try execution.prepareInvocation(nodeID: entry.id, now: baseTime)
@@ -845,7 +850,7 @@ struct AgentWorkflowNotificationTests {
         )]).first)
         let node = AgentWorkflowNode(name: "Developer", agentInstanceID: instance.id)
         let definition = try await fixture.store.saveDefinition(.init(name: "Agent work", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id), expectedRevision: nil)
-        let run = try await fixture.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        let run = try await fixture.store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         #expect(try await fixture.store.suppressesProgressNotifications(agentID: instance.agentID, runtimeID: instance.processRuntimeID, conversationID: instance.conversationID))
         #expect(try await fixture.store.suppressesProgressNotifications(agentID: instance.agentID, runtimeID: "different-process", conversationID: instance.conversationID) == false)
         let restored = AgentWorkflowStore(fileURL: await fixture.store.fileURL, hostID: hostID)
@@ -888,7 +893,8 @@ struct AgentWorkflowNotificationTests {
             expectedRevision: f.run.definition.revision,
             requestID: UUID(),
             now: sameTimestamp,
-            authorizationExpiresAt: sameTimestamp.addingTimeInterval(3_600)
+            authorizationExpiresAt: sameTimestamp.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let paused = try await f.store.update(runID: pausedRun.id) { $0.pause(reason: "Needs operator review") }
         #expect(paused.status == .paused)
@@ -910,7 +916,8 @@ struct AgentWorkflowNotificationTests {
                 expectedRevision: f.run.definition.revision,
                 requestID: UUID(),
                 now: sameTimestamp,
-                authorizationExpiresAt: sameTimestamp.addingTimeInterval(3_600)
+                authorizationExpiresAt: sameTimestamp.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             let finished = try await f.store.update(runID: started.id) { execution in
                 for node in execution.run.definition.nodes {
@@ -931,7 +938,8 @@ struct AgentWorkflowNotificationTests {
             expectedRevision: f.run.definition.revision,
             requestID: UUID(),
             now: sameTimestamp,
-            authorizationExpiresAt: sameTimestamp.addingTimeInterval(3_600)
+            authorizationExpiresAt: sameTimestamp.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let concurrentCompleted = try await f.store.update(runID: concurrentStart.id) { execution in
             for node in execution.run.definition.nodes {

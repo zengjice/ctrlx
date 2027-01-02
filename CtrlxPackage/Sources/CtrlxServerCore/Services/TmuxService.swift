@@ -233,6 +233,7 @@ final public class TmuxService {
         get { gateStorage.withLock { $0 } }
         set { gateStorage.withLock { $0 = newValue } }
     }
+
     /// Serializes concurrent directory-backed launches per canonical path on this Host
     /// so parallel creates targeting the same Directory reuse a single backing session.
     @ObservationIgnored package let directoryCoordinator = HostDirectoryCoordinator()
@@ -518,7 +519,7 @@ final public class TmuxService {
         launchContext: WorkspaceRecoveryAgentLaunchContext? = nil
     ) async throws {
         @Dependency(WorkspaceRecoverySystem.self) var system
-        guard system.directoryExists(pane.directory) else { throw WorkspaceRecoveryError("The original working directory is unavailable: \(pane.directory)") }
+        guard system.directoryExists(pane.directory) else { throw WorkspaceRecoveryError("The original working folder is unavailable: \(pane.directory)") }
         let process: [String]
         var launchPayload: String?
         #if os(macOS)
@@ -2419,6 +2420,22 @@ final public class TmuxService {
         package let sessionName: String
         package let sessionID: UUID?
         package let orbieHostID: UUID?
+        package let paneID: String?
+        package let paneUUID: UUID?
+
+        package init(
+            sessionName: String,
+            sessionID: UUID?,
+            orbieHostID: UUID?,
+            paneID: String? = nil,
+            paneUUID: UUID? = nil
+        ) {
+            self.sessionName = sessionName
+            self.sessionID = sessionID
+            self.orbieHostID = orbieHostID
+            self.paneID = paneID
+            self.paneUUID = paneUUID
+        }
     }
 
     package nonisolated func paneStreamTarget(_ paneID: String) async throws -> (sessionName: String, serverID: String, persistentPaneID: UUID?) {
@@ -2440,7 +2457,7 @@ final public class TmuxService {
         scope: WorkspaceTerminalInputGuard.Scope
     ) async -> TerminalInteractionRoom? {
         guard !target.isEmpty else { return nil }
-        let format = "#{session_name}\u{1F}#{\(WorkspaceTmuxRecovery.sessionKey)}\u{1F}#{\(WorkspaceTmuxRecovery.orbieHostKey)}"
+        let format = "#{session_name}\u{1F}#{\(WorkspaceTmuxRecovery.sessionKey)}\u{1F}#{\(WorkspaceTmuxRecovery.orbieHostKey)}\u{1F}#{pane_id}\u{1F}#{\(WorkspaceTmuxRecovery.paneKey)}"
         guard
             let result = try? await runWorkspaceCommand(
                 [["display-message", "-p", "-t", target, format]],
@@ -2453,13 +2470,17 @@ final public class TmuxService {
         let fields = result.stdoutString
             .trimmingCharacters(in: .newlines)
             .components(separatedBy: "\u{1F}")
-        guard fields.count == 3, !fields[0].isEmpty else {
+        guard fields.count >= 3, !fields[0].isEmpty else {
             return nil
         }
+        let paneID = fields.count > 3 && !fields[3].isEmpty ? fields[3] : nil
+        let paneUUID = fields.count > 4 ? UUID(uuidString: fields[4]) : nil
         return TerminalInteractionRoom(
             sessionName: fields[0],
             sessionID: UUID(uuidString: fields[1]),
-            orbieHostID: UUID(uuidString: fields[2])
+            orbieHostID: UUID(uuidString: fields[2]),
+            paneID: paneID,
+            paneUUID: paneUUID
         )
     }
 
@@ -4521,14 +4542,14 @@ final public class TmuxService {
     ) async throws {
         if
             workspaceCloseHandler != nil
-                || archiveCloseHandler != nil
-                || expected != nil
-                || expectedCreationID != nil
-                || expectedPaneCount != nil
-                || expectedPaneIDs != nil
-                || refreshBeforePhysicalCloseCheck != nil
-                || beforePhysicalCloseCheck != nil
-                || launchPhysicalClose != nil {
+            || archiveCloseHandler != nil
+            || expected != nil
+            || expectedCreationID != nil
+            || expectedPaneCount != nil
+            || expectedPaneIDs != nil
+            || refreshBeforePhysicalCloseCheck != nil
+            || beforePhysicalCloseCheck != nil
+            || launchPhysicalClose != nil {
             let request = try await workspaceCloseRequest(kind, target: target, expected: expected)
             let archiveRequest = TmuxCloseArchiveRequest(
                 kind: kind,
@@ -4584,7 +4605,7 @@ final public class TmuxService {
         if let archiveCloseHandler {
             try await archiveCloseHandler(request, closeOperation)
         } else {
-            try await closeOperation({})
+            try await closeOperation { }
         }
     }
 
@@ -5088,12 +5109,13 @@ final public class TmuxService {
         return try await directoryCoordinator.withDirectoryLock(canonicalPath: canonicalPath) { @MainActor in
             await self.refreshPanes()
             let recent = await self.directoryCoordinator.recentSession(for: canonicalPath)
-            if let existing = HostDirectoryCoordinator.matchingSingleDirectorySession(
-                for: canonicalPath,
-                panes: self.panes,
-                resourceRooms: self.resourceRooms,
-                recentSession: recent
-            ) {
+            if
+                let existing = HostDirectoryCoordinator.matchingSingleDirectorySession(
+                    for: canonicalPath,
+                    panes: self.panes,
+                    resourceRooms: self.resourceRooms,
+                    recentSession: recent
+                ) {
                 let hasLivePanes = self.panes.contains { $0.sessionName == existing.sessionName }
                 let existingResourceID: UUID? = hasLivePanes
                     ? nil

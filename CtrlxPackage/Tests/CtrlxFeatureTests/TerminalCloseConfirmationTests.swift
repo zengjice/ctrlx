@@ -11,9 +11,9 @@ struct TerminalCloseConfirmationTests {
             target: "last", runningProcesses: hasProcesses ? [process(paneIndex: 0, name: "codex")] : [],
             inputBinding: .legacy(pairID: "office"), closesSession: true
         )
-        #expect(confirmation.title == "Close Room?")
-        #expect(confirmation.actionTitle == "Close Room")
-        #expect(confirmation.message.contains("close the entire room"))
+        #expect(confirmation.title == "Close Folder?")
+        #expect(confirmation.actionTitle == "Close Folder")
+        #expect(confirmation.message.contains("close the entire folder"))
         #expect(confirmation.message.contains("codex") == hasProcesses)
         #expect(confirmation.message.contains("still running") == hasProcesses)
     }
@@ -24,7 +24,7 @@ struct TerminalCloseConfirmationTests {
             target: "files", runningProcesses: [], inputBinding: .legacy(pairID: "office"),
             closesSession: true, resourceSessionID: UUID()
         )
-        #expect(confirmation.message == "Close this room and all of its terminal, Files, Browser and iOS Simulator tabs?")
+        #expect(confirmation.message == "Close this folder and all of its terminal, Files, Browser and iOS Simulator tabs?")
     }
 
     @Test("Confirmation preserves the selected host and session")

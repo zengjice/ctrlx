@@ -24,7 +24,7 @@ struct AgentWorkflowModelExecutionTests {
             AgentWorkflowNode(name: "Continue", agentInstanceID: instance.id),
         ]
         let definition = try await store.saveDefinition(.init(name: "One Agent", hostID: hostID, nodes: nodes, edges: [.init(source: nodes[0].id, target: nodes[1].id), .init(source: nodes[1].id, target: nodes[2].id)], entryNodeID: nodes[0].id), expectedRevision: nil)
-        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: .distantFuture)
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: .distantFuture, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         // Editing a saved configuration never mutates an in-flight snapshot.
         var edited = definition
         edited.nodes[0].modelSelection = high

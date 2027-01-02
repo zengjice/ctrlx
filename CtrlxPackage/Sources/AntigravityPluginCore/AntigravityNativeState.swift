@@ -316,8 +316,9 @@ actor AntigravityNativeStateCache {
         let file = cli.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
         guard let tail = try explicitInputTail(path: file, step: row.step) else { return nil }
         if row.count != tail + 1 {
-            // Native ERROR rows (step_type=17, status DONE=3 or CANCELED=5) can be
-            // committed without appearing in JSONL.
+            // Native ERROR rows (step_type=17, status DONE=3 or legacy DONE=5) and
+            // canceled tool rows (step_type=132, status CANCELED=6) can be committed
+            // without appearing in JSONL.
             guard
                 row.count > tail + 1,
                 committedErrors(
@@ -482,11 +483,14 @@ actor AntigravityNativeStateCache {
             return false
         }
         metricsValue.committedErrorChecks += 1
-        return AntigravityNativeReplyReader.verifyOmittedNativeErrorSteps(
+        if case .verified = AntigravityNativeReplyReader.verifyOmittedNativeErrorSteps(
             databaseURL: file,
             from: Int(low),
             through: Int(high)
-        ) == .verified
+        ) {
+            return true
+        }
+        return false
     }
 }
 

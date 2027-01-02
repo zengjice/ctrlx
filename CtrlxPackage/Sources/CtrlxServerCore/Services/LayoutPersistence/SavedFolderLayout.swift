@@ -98,17 +98,26 @@
         package var path: String
         package var directoryPath: String
         package var browser: FileBrowserTabSnapshot? = nil
+        package var sourcePaneID: String?
+        package var sourcePaneUUID: UUID?
+        package var sourceRoomID: UUID?
 
         package init(
             id: UUID,
             path: String,
             directoryPath: String,
-            browser: FileBrowserTabSnapshot? = nil
+            browser: FileBrowserTabSnapshot? = nil,
+            sourcePaneID: String? = nil,
+            sourcePaneUUID: UUID? = nil,
+            sourceRoomID: UUID? = nil
         ) {
             self.id = id
             self.path = path
             self.directoryPath = directoryPath
             self.browser = browser
+            self.sourcePaneID = sourcePaneID
+            self.sourcePaneUUID = sourcePaneUUID
+            self.sourceRoomID = sourceRoomID
         }
     }
 
@@ -120,17 +129,20 @@
         package var url: URL
         package var displayTitle: String?
         package var parentId: UUID?
+        package var sourceRoomID: UUID?
 
         package init(
             id: UUID,
             url: URL,
             displayTitle: String? = nil,
-            parentId: UUID? = nil
+            parentId: UUID? = nil,
+            sourceRoomID: UUID? = nil
         ) {
             self.id = id
             self.url = url
             self.displayTitle = displayTitle
             self.parentId = parentId
+            self.sourceRoomID = sourceRoomID
         }
     }
 

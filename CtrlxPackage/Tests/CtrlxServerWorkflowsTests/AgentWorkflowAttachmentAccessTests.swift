@@ -23,7 +23,7 @@ struct AgentWorkflowAttachmentAccessTests {
         }
 
         func start(accepted: Bool = true) async throws -> AgentWorkflowInvocation {
-            let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600))
+            let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             let updated = try await store.update(runID: run.id) {
                 let task = try $0.prepareInvocation(nodeID: definition.entryNodeID, now: .now)
                 if accepted {
@@ -206,7 +206,7 @@ struct AgentWorkflowAttachmentAccessTests {
         }
         let service = AgentWorkflowService(store: f.store, scan: { _ in [f.observation] }, schedule: { _ in Issue.record("Invalid media was scheduled") })
         await #expect(throws: AgentWorkflowError.self) {
-            try await service.start(definitionID: f.definition.id, expectedRevision: f.definition.revision, requestID: UUID(), authorizationExpiresAt: .now.addingTimeInterval(3_600))
+            try await service.start(definitionID: f.definition.id, expectedRevision: f.definition.revision, requestID: UUID(), authorizationExpiresAt: .now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         }
         #expect(try await f.store.snapshot().runs.isEmpty)
     }

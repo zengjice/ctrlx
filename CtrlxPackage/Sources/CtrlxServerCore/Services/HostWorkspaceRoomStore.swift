@@ -13,7 +13,7 @@ package actor HostWorkspaceRoomStore {
     package init(fileURL: URL, hostID: UUID) {
         self.fileURL = fileURL
         self.hostID = hostID
-        self.snapshot = WorkspaceRoomsSnapshot(accountID: nil, revision: 0, rooms: [])
+        self.snapshot = WorkspaceRoomsSnapshot(accountID: nil, revision: 0, rooms: [], supportsTabLayout: true)
     }
 
     package func currentRevision() throws -> Int {
@@ -30,14 +30,14 @@ package actor HostWorkspaceRoomStore {
         guard request.version == WorkspaceRoomWire.version else {
             return WorkspaceRoomsResponse(
                 hostID: hostID,
-                snapshot: (try? currentSnapshot()) ?? WorkspaceRoomsSnapshot(),
+                snapshot: (try? currentSnapshot()) ?? WorkspaceRoomsSnapshot(supportsTabLayout: true),
                 error: WorkspaceRoomError(code: .unsupported, message: "Update CtrlX to manage Workspace Rooms.")
             )
         }
         if let expectedHostID = request.expectedHostID, expectedHostID != hostID {
             return WorkspaceRoomsResponse(
                 hostID: hostID,
-                snapshot: (try? currentSnapshot()) ?? WorkspaceRoomsSnapshot(),
+                snapshot: (try? currentSnapshot()) ?? WorkspaceRoomsSnapshot(supportsTabLayout: true),
                 error: WorkspaceRoomError(code: .conflict, message: "The Primary Room Host identity changed. Reload before retrying.")
             )
         }
@@ -67,6 +67,7 @@ package actor HostWorkspaceRoomStore {
         let description = try WorkspaceRoomWire.validateOptionalDescription(request.description)
         let emoji = try WorkspaceRoomWire.validateOptionalEmoji(request.emoji)
         let color = try WorkspaceRoomWire.validateOptionalColor(request.color)
+        let validatedTabLayout = try request.tabLayout?.validated()
         guard snapshot.rooms.count < WorkspaceRoomWire.maxRoomsPerAccount else {
             throw WorkspaceRoomError(
                 code: .limitExceeded,
@@ -146,7 +147,8 @@ package actor HostWorkspaceRoomStore {
             revision: 1,
             createdAt: now,
             updatedAt: now,
-            members: members
+            members: members,
+            tabLayout: validatedTabLayout
         )
         rooms.append(created)
         rooms.sort(by: Self.roomOrder)
@@ -159,6 +161,7 @@ package actor HostWorkspaceRoomStore {
         let validatedDescription = try request.description.map { try WorkspaceRoomWire.validateOptionalDescription($0) }
         let validatedEmoji = try request.emoji.map { try WorkspaceRoomWire.validateOptionalEmoji($0) }
         let validatedColor = try request.color.map { try WorkspaceRoomWire.validateOptionalColor($0) }
+        let validatedTabLayout = try request.tabLayout?.validated()
         var rooms = snapshot.rooms
         guard let index = rooms.firstIndex(where: { $0.id == id }) else {
             throw WorkspaceRoomError(code: .notFound, message: "This room no longer exists.")
@@ -198,6 +201,11 @@ package actor HostWorkspaceRoomStore {
         }
         if let sortOrder = request.sortOrder {
             rooms[index].sortOrder = sortOrder
+        }
+        if request.clearTabLayout == true {
+            rooms[index].tabLayout = nil
+        } else if let validatedTabLayout {
+            rooms[index].tabLayout = validatedTabLayout
         }
         rooms[index].revision += 1
         rooms[index].updatedAt = now
@@ -345,7 +353,13 @@ package actor HostWorkspaceRoomStore {
             let data = try Data(contentsOf: fileURL)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            snapshot = try decoder.decode(WorkspaceRoomsSnapshot.self, from: data)
+            let decoded = try decoder.decode(WorkspaceRoomsSnapshot.self, from: data)
+            snapshot = WorkspaceRoomsSnapshot(
+                accountID: decoded.accountID,
+                revision: decoded.revision,
+                rooms: decoded.rooms,
+                supportsTabLayout: true
+            )
         }
         hasLoaded = true
     }
@@ -354,7 +368,8 @@ package actor HostWorkspaceRoomStore {
         let next = WorkspaceRoomsSnapshot(
             accountID: nil,
             revision: snapshot.revision + 1,
-            rooms: rooms
+            rooms: rooms,
+            supportsTabLayout: true
         )
         try FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(),

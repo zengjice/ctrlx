@@ -99,7 +99,7 @@ extension AgentWorkflowStore {
         guard var notifications = archive.notifications, !notifications.isEmpty else { return 0 }
         let completedRunIDs = Set(
             archive.runs.lazy
-                .filter { $0.status == .completed && (includeRoomWorkflows || $0.definition.roomID == nil) }
+                .filter { $0.status == .completed && (includeRoomWorkflows || !$0.isCrossHost) }
                 .map(\.id)
         )
         var acknowledged = 0

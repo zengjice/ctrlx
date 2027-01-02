@@ -111,7 +111,29 @@ public struct AgentWorkflowStepTurn: Codable, Equatable, Sendable {
     }
 }
 
+public struct AgentWorkflowAcceptanceDecision: Codable, Equatable, Sendable {
+    public enum Outcome: String, Codable, Equatable, Sendable {
+        case passed
+        case returnToLoop
+    }
+
+    public let outcome: Outcome
+    public let reason: String?
+    public let decidedAt: Date
+
+    public init(outcome: Outcome, reason: String? = nil, decidedAt: Date) {
+        self.outcome = outcome
+        self.reason = reason
+        self.decidedAt = decidedAt
+    }
+}
+
 public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendable {
+    public enum RetryFeedbackSkipState: String, Codable, Equatable, Sendable {
+        case notAttempted
+        case attempted
+    }
+
     public let id: UUID
     public let nodeID: UUID
     public let round: Int
@@ -132,10 +154,17 @@ public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendabl
     public var continuationInstance: AgentWorkflowInstance?
     /// Persist before automatic Exit and Resume; an interrupted restart is not replayable.
     public var automaticResumeAttempted: Bool?
+    /// Persisted write-ahead progress for Antigravity auto-retry rating-survey dismissal.
+    /// Legacy records decode as `nil` (treated conservatively as unprovable after restart).
+    public var retryFeedbackSkipState: RetryFeedbackSkipState?
     /// Total number of progress check-ins sent for this invocation (automatic + manual, persisted across restarts).
     public var checkInCount: Int?
     /// Number of automatic progress check-ins sent for this invocation (separate from manual check-ins).
     public var automaticCheckInCount: Int?
+    /// Consecutive automatic progress check-ins sent since the last verified independent
+    /// progress or confirmed manual check-in. Explicit `0` after reset distinguishes
+    /// reset invocations from legacy records (`nil`), which fall back to `automaticCheckInCount`.
+    public var consecutiveAutomaticCheckInCount: Int?
     /// Timestamp of the latest progress check-in written to this invocation's Agent.
     public var lastCheckInAt: Date?
     /// True while a written progress check-in is waiting for the Agent's follow-up turn.
@@ -147,6 +176,9 @@ public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendabl
     /// Human-readable reason explaining why this running invocation was flagged as stalled.
     public var stallReason: String?
     public var approval: AgentWorkflowApproval?
+    /// Explicit acceptance verification outcome recorded for a loop-reentry source step
+    /// (`passed` via `complete-step` or `returnToLoop` via `return-to-loop`).
+    public var acceptanceDecision: AgentWorkflowAcceptanceDecision?
 
     public var resultTurnID: String? {
         stepTurn?.id ?? nativeTurnID
@@ -154,6 +186,10 @@ public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendabl
 
     public var resultTranscriptPath: String? {
         stepTurn?.transcriptPath ?? nativeTranscriptPath
+    }
+
+    public var effectiveConsecutiveAutomaticCheckInCount: Int {
+        max(0, consecutiveAutomaticCheckInCount ?? automaticCheckInCount ?? 0)
     }
 
     /// Older in-flight calls received attachment lookup instructions as text.
@@ -374,6 +410,12 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
     public var controlRevision: Int?
     /// Preserve manual/restart pause intent even when a late failure replaces its issue.
     public var automaticRetrySuppressed: Bool?
+    /// Set during Host restart restoration for runs that were active (or still recovering)
+    /// before restart; isolates them from normal scheduling/retry until post-boot recovery settles.
+    public var restartRecoveryPending: Bool?
+    /// Maps `nodeID -> failedInvocationID` for `.pending` invocations scheduled by automatic retry
+    /// so a Host restart before `.writing` can reconstruct verified input authority without resending.
+    public var pendingAutomaticRetrySources: [UUID: UUID]?
     public var round: Int
     public var roundLimit: Int
     public var status: AgentWorkflowRunStatus
@@ -388,12 +430,87 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
     public var pinnedAutoCreateDirectories: [UUID: String]?
     /// Verified live source identities pinned at start time for `.agent` Fork auto-create roles.
     public var pinnedForkSources: [UUID: AgentWorkflowPinnedForkSource]?
+    /// Authoritative logical Workspace Room ownership for this run (`WorkspaceRoom.id`, D1).
+    /// Required for all new runs; `nil` only on legacy pre-v19 runs migrated from older ledgers.
+    public var roomID: UUID?
+    /// Optional display-name snapshot of `roomID` captured at start/update time so deleted or
+    /// renamed Rooms remain identifiable in Run history and details (AC2).
+    public var roomName: String?
     /// Normalized preset options applied when starting a built-in preset configuration.
     public var presetOptions: AgentWorkflowPresetOptions?
+
+    /// Effective Room ID, falling back to legacy v18 `definition.legacyRoomID` before migration.
+    public var effectiveRoomID: UUID? {
+        roomID ?? definition.legacyRoomID
+    }
+
+    /// `true` whenever this run involves any Participant Host other than the Coordinator Host.
+    /// Used for legacy Viewer capability gating and cross-Host membership enforcement (D1/D6).
+    public var isCrossHost: Bool {
+        let localHostID = definition.hostID
+        if instances.contains(where: { $0.hostID != localHostID }) {
+            return true
+        }
+        if definition.hasCrossHostBindings {
+            return true
+        }
+        if let provisioned = provisionedRoles, provisioned.values.contains(where: { ($0.hostID ?? localHostID) != localHostID }) {
+            return true
+        }
+        if invocations.contains(where: { $0.instance.map { $0.hostID != localHostID } == true }) {
+            return true
+        }
+        return false
+    }
 
     public var hasExitedLoop: Bool {
         guard let request = loopExitRequest else { return false }
         return invocations.contains { $0.id == request.invocationID && $0.status == .succeeded }
+    }
+
+    /// Verified succeeded `Verify test cases` invocation in `round` that decided `.returnToLoop`.
+    public func loopReentryInvocation(inRound round: Int) -> AgentWorkflowInvocation? {
+        guard let sourceID = definition.loopReentrySourceNodeID else { return nil }
+        return invocations.last {
+            $0.nodeID == sourceID
+                && $0.round == round
+                && $0.status == .succeeded
+                && $0.acceptanceDecision?.outcome == .returnToLoop
+        }
+    }
+
+    /// All rounds strictly before `round` (ascending, deduplicated) in which `Verify test cases`
+    /// succeeded with `.returnToLoop`.
+    public func acceptanceReentryRounds(beforeRound round: Int) -> [Int] {
+        guard let sourceID = definition.loopReentrySourceNodeID else { return [] }
+        let rounds = Set(
+            invocations.compactMap { call -> Int? in
+                guard
+                    call.nodeID == sourceID,
+                    call.round < round,
+                    call.status == .succeeded,
+                    call.acceptanceDecision?.outcome == .returnToLoop else { return nil }
+                return call.round
+            }
+        )
+        return rounds.sorted()
+    }
+
+    /// Most recent round strictly before `round` in which `Verify test cases` returned to the loop.
+    public func lastAcceptanceReentryRound(beforeRound round: Int) -> Int? {
+        acceptanceReentryRounds(beforeRound: round).last
+    }
+
+    /// Whether the acceptance verification step has already succeeded in any earlier round.
+    public func hasCompletedAcceptanceVerification(beforeRound round: Int) -> Bool {
+        guard let sourceID = definition.loopReentrySourceNodeID else { return false }
+        return invocations.contains {
+            $0.nodeID == sourceID && $0.round < round && $0.status == .succeeded
+        }
+    }
+
+    public var usesAcceptanceFeature: Bool {
+        definition.usesAcceptanceFeature || presetOptions?.acceptance == true
     }
 
     public var activeNodeIDs: Set<UUID> {
@@ -433,6 +550,7 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
             && invocation.hasAskedQuestion != true
             && !definition.requiresApproval(invocation.nodeID)
             && invocation.stepTurn?.completionRequested != true
+            && invocation.acceptanceDecision == nil
             && finishRequest?.invocationID != invocation.id
             && loopExitRequest?.invocationID != invocation.id
     }
@@ -491,12 +609,23 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
         invocation.instance ?? instances.first { $0.id == invocation.delivery.toAgentID }
     }
 
+    /// Cumulative automatic progress check-ins across all invocations of the same node
+    /// in the same round (including failed retries), enforcing the step-level hard cap.
+    public func automaticCheckInCount(forNodeID nodeID: UUID, round: Int) -> Int {
+        invocations.reduce(0) { total, invocation in
+            guard invocation.nodeID == nodeID, invocation.round == round else { return total }
+            return total + max(0, invocation.automaticCheckInCount ?? 0)
+        }
+    }
+
     public init(
         id: UUID = UUID(),
         definition: AgentWorkflowDefinition,
         instances: [AgentWorkflowInstance],
         createdAt: Date,
-        authorizationExpiresAt: Date
+        authorizationExpiresAt: Date,
+        roomID: UUID? = nil,
+        roomName: String? = nil
     ) {
         self.id = id
         self.definition = definition
@@ -508,5 +637,7 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
         self.roundLimit = definition.loop?.maximumRounds ?? 1
         self.status = .running
         self.invocations = []
+        self.roomID = roomID
+        self.roomName = roomName
     }
 }

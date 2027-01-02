@@ -6,6 +6,7 @@ struct NewRoomCreation: Equatable, Sendable {
     struct Destination: Equatable, Sendable {
         let hostID: String
         let sessionName: String
+        let paneID: String
         let initialFit: NewRoomSizing.InitialFit?
     }
 
@@ -62,6 +63,7 @@ struct NewRoomCreation: Equatable, Sendable {
         let destination = Destination(
             hostID: hostID,
             sessionName: pane.sessionName,
+            paneID: paneID,
             initialFit: automaticFit ? .init(hostID: hostID, sessionName: pane.sessionName, paneID: paneID, sessionBinding: sessionBinding) : nil
         )
         cancel()
@@ -75,6 +77,17 @@ struct NewRoomCreation: Equatable, Sendable {
     ) -> Destination? {
         guard let paneID, paneID == selectedPaneID else { return nil }
         return takeDestination(paneStates: paneStates, isConnected: isConnected)
+    }
+
+    /// Releases an in-flight creation attempt; returns `true` when the attempt was abandoned
+    /// without receiving a `paneID` (e.g. failure or routing elsewhere) so callers can restore
+    /// resource-only Folder selection after the `inout` write completes.
+    @discardableResult
+    mutating func finishAttempt(revision: Int, isCreatingWindow: inout Bool) -> Bool {
+        isCreatingWindow = false
+        guard self.revision == revision, paneID == nil else { return false }
+        cancel()
+        return true
     }
 
     mutating func cancel() {

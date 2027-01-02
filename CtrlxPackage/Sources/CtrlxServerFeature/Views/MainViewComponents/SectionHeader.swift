@@ -1,5 +1,5 @@
-import CtrlxServerCore
 import CtrlxCommon
+import CtrlxServerCore
 import SwiftUI
 
 /// A prominent section header with icon and title, optionally showing a "+" button with popover and trailing content
@@ -98,9 +98,9 @@ struct SectionHeader<Trailing: View, Popover: View>: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(isNewRoomDisabled)
-                .accessibilityLabel("Create new room")
+                .accessibilityLabel("Start in folder")
                 .accessibilityIdentifier(newRoomButtonIdentifier ?? "")
-                .macShortcutHelp("Create new room", action: newRoomButtonIdentifier == "new-session-local" ? .newRoom : nil)
+                .macShortcutHelp("Start in folder", action: newRoomButtonIdentifier == "new-session-local" ? .newRoom : nil)
                 .popover(isPresented: $showingPopover) {
                     popover
                 }

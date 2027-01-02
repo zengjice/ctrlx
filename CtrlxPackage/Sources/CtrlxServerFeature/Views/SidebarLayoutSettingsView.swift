@@ -1,7 +1,7 @@
-import CtrlxServerCore
-import CtrlxServerRuntime
 import CtrlxCommon
 import CtrlxNetworking
+import CtrlxServerCore
+import CtrlxServerRuntime
 import SwiftUI
 
 /// Preferences tab for customizing which fields appear in sidebar session rows and their order.
@@ -12,7 +12,7 @@ struct SidebarLayoutSettingsView: View {
     @State private var selectedRoomType: RoomType = .claude
 
     enum RoomType: String, CaseIterable, Identifiable {
-        case claude = "Agent Rooms"
+        case claude = "Agent Folders"
         case terminal = "Terminals"
 
         var id: String {
@@ -26,7 +26,7 @@ struct SidebarLayoutSettingsView: View {
         GeometryReader { geometry in
             ScrollView {
                 VStack(spacing: 0) {
-                    Picker("Room Type", selection: $selectedRoomType) {
+                    Picker("Folder Type", selection: $selectedRoomType) {
                         ForEach(RoomType.allCases) { type in
                             Text(type.rawValue).tag(type)
                         }
@@ -92,7 +92,7 @@ struct SidebarLayoutSettingsView: View {
                                 }
                                 .pickerStyle(.radioGroup)
                                 .labelsHidden()
-                                Text("Activity First pins active and recent rooms at the top of the sidebar.")
+                                Text("Activity First pins active and recent rooms and folders at the top of the sidebar.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -129,7 +129,7 @@ struct SidebarLayoutSettingsView: View {
                                 }
                                 .pickerStyle(.radioGroup)
                                 .labelsHidden()
-                                Text("Drag rooms to use manual order. Use the sort button beside + to restore automatic sorting.")
+                                Text("Drag folders to use manual order. Use the sort button beside + to restore automatic sorting.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)

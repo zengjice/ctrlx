@@ -1,16 +1,17 @@
-import CtrlxLoopbackTestSupport
-import CtrlxServerWorkflowsTestSupport
 import CodexPluginCore
+import CryptoKit
 import CtrlxCore
 import CtrlxEncryption
+import CtrlxLoopbackTestSupport
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxServerWorkflowsTestSupport
 import Dependencies
 import Foundation
 import Testing
 @testable import CtrlxServerCore
-@testable import CtrlxServerWorkflows
 @testable import CtrlxServerRuntime
+@testable import CtrlxServerWorkflows
 
 @MainActor
 struct OrbieManagementTests {
@@ -174,6 +175,56 @@ struct OrbieManagementTests {
         let snapshot = try await x.workflow.snapshot()
         #expect(snapshot.definitions.isEmpty && snapshot.runs.isEmpty)
         try await x.f.cleanup()
+    }
+
+    @Test
+    func orbieWorkflowsShowAndStartSupportAcceptanceOptionAndRejectUnsupportedPreset() async throws {
+        let x = try await Fixture()
+        defer { Task { try? await x.f.cleanup() } }
+        let hotfixID = AgentWorkflowScenario.hotfix.presetID
+
+        // 1. orbie.workflows.show with acceptance: true expands 3rd QA role with deterministic qaRoleID.
+        let shown = await x.call("workflows.show", ["id": .string(hotfixID.uuidString), "acceptance": .bool(true)])
+        #expect(shown.ok, "\(shown.error?.message ?? "")")
+        let rawDef = try #require(shown.result?["definition"])
+        let decoded = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(rawDef))
+        #expect(decoded.agents.count == 3)
+        #expect(decoded.agents[2] == AgentWorkflowParticipant(agentInstanceID: AgentWorkflowScenario.hotfix.qaRoleID, name: "QA"))
+        #expect(decoded.usesAcceptanceFeature)
+
+        // 2. Non-development preset rejects acceptance: true on show.
+        let badShow = await x.call("workflows.show", ["id": .string(AgentWorkflowScenario.release.presetID.uuidString), "acceptance": .bool(true)])
+        #expect(!badShow.ok)
+
+        // 3. orbie.workflows.start with acceptance: true accepts 3rd QA role launch spec and starts 3-role run.
+        let workDir = x.f.root.appendingPathComponent("work-acceptance").path
+        let launchSpecs: JSONValue = .object([
+            AgentWorkflowScenario.hotfix.leadRoleID.uuidString: .object([
+                "pluginID": .string("codex"), "destination": .string("newRoom"), "workingDirectory": .string(workDir),
+            ]),
+            AgentWorkflowScenario.hotfix.reviewerRoleID.uuidString: .object([
+                "pluginID": .string("codex"), "destination": .string("newRoom"), "workingDirectory": .string(workDir),
+            ]),
+            AgentWorkflowScenario.hotfix.qaRoleID.uuidString: .object([
+                "pluginID": .string("codex"), "destination": .string("newRoom"), "workingDirectory": .string(workDir),
+            ]),
+        ])
+        let started = await x.call("workflows.start", [
+            "id": .string(hotfixID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600))),
+            "roomID": .string(UUID().uuidString),
+            "acceptance": .bool(true),
+            "commit": .bool(true),
+            "roleLaunchSpecs": launchSpecs,
+        ])
+        #expect(started.ok, "\(started.error?.message ?? "")")
+        let run = try #require(try await x.workflow.snapshot().runs.first)
+        #expect(run.definition.agents.count == 3)
+        #expect(run.definition.usesAcceptanceFeature)
+        #expect(run.definition.nodes.last?.name == "Commit")
+        #expect(run.presetOptions == .init(commit: true, acceptance: true))
     }
 
     @Test(arguments: ["none", "native-failure", "auth-reply"])
@@ -528,6 +579,7 @@ struct OrbieManagementTests {
             "id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(UUID().uuidString),
             "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
             "roleBindings": .object([role.uuidString: .object(chosen)]),
+            "roomID": .string(UUID().uuidString),
         ]
         let response = await x.call("workflows.start", start)
         #expect(response.ok, "\(response.error?.message ?? "")")
@@ -563,6 +615,7 @@ struct OrbieManagementTests {
                 "id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(token.uuidString),
                 "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
                 "initialInput": OrbieAPIParameters.encode(AgentWorkflowInput(text: "Fix for \(author)")), "roleBindings": .object(bindings),
+                "roomID": .string(UUID().uuidString),
             ])
             #expect(reply.ok, "\(reply.error?.message ?? "")")
             return try #require(try await x.workflow.snapshot().runs.first { $0.id == token })
@@ -598,6 +651,7 @@ struct OrbieManagementTests {
             "id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(requestID.uuidString),
             "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
             "roleBindings": .object([role.uuidString: .object(chosen)]),
+            "roomID": .string(UUID().uuidString),
         ]
         try #require(await x.call("workflows.start", start).ok)
         let original = x.f.observations[1]
@@ -643,6 +697,7 @@ struct OrbieManagementTests {
         var params: [String: JSONValue] = [
             "id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(UUID().uuidString),
             "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
+            "roomID": .string(UUID().uuidString),
         ]
         for key in ["conversationID", "runtimeID", "project", "instanceID"] {
             var stale = chosen
@@ -845,7 +900,7 @@ struct OrbieManagementTests {
             $0.nativeEvent = .init(kind: .submitted, nativeTurnID: parent.uuidString, transcriptPath: "original", text: $0.prompt)
         }
         let token = UUID()
-        let start: [String: JSONValue] = ["id": .string(definition.id.uuidString), "revision": .int(1), "requestID": .string(token.uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600)))]
+        let start: [String: JSONValue] = ["id": .string(definition.id.uuidString), "revision": .int(1), "requestID": .string(token.uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600))), "roomID": .string(UUID().uuidString)]
         #expect(await x.call("workflows.start", start).ok)
         #expect(await x.call("workflows.start", start).ok)
         #expect(try await x.workflow.snapshot().runs.count == 1)
@@ -874,7 +929,7 @@ struct OrbieManagementTests {
         let saved = try await service.save(definition, expectedRevision: nil)
         let target = AgentWorkflowTarget(hostID: x.f.hostID, windowID: pane.windowID, paneID: pane.paneID)
         let manager = OrbieManagementService(orbiters: x.orbiters, interaction: x.f.interaction, workflows: { service })
-        let params: [String: JSONValue] = try ["id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(UUID().uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))), "initialInput": OrbieAPIParameters.encode(AgentWorkflowInput(text: "This run only")), "roleBindings": .object([role.uuidString: OrbieAPIParameters.encode(target)])]
+        let params: [String: JSONValue] = try ["id": .string(saved.id.uuidString), "revision": .int(saved.revision), "requestID": .string(UUID().uuidString), "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))), "initialInput": OrbieAPIParameters.encode(AgentWorkflowInput(text: "This run only")), "roleBindings": .object([role.uuidString: OrbieAPIParameters.encode(target)]), "roomID": .string(UUID().uuidString)]
         let caller = try #require(x.main.instance)
         _ = try await manager.handle(.init(id: "start", method: "orbie.workflows.start", params: params), caller: caller)
         let archive = try await x.workflowStore.snapshot()
@@ -1370,7 +1425,7 @@ struct OrbieManagementTests {
                 "model": .string("gpt-5.4"),
             ])
             #expect(!reply.ok, "Expected rejection for \(badDirectory)")
-            #expect(reply.error?.message.contains("Orbie's own role directory") == true)
+            #expect(reply.error?.message.contains("Orbie's own role folder") == true)
         }
         #expect(x.f.launches.count == 1)
         #expect(validatedModels == 0)
@@ -1492,6 +1547,7 @@ struct OrbieManagementTests {
             "revision": .int(legacySaved.revision),
             "requestID": .string(UUID().uuidString),
             "expiresAt": .string(expiresAt),
+            "roomID": .string(UUID().uuidString),
             "roleLaunchSpecs": .object([
                 legacyRoleID.uuidString: OrbieAPIParameters.encode(
                     AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: nil)
@@ -1521,6 +1577,7 @@ struct OrbieManagementTests {
             "revision": .int(1),
             "requestID": .string(UUID().uuidString),
             "expiresAt": .string(expiresAt),
+            "roomID": .string(UUID().uuidString),
             "roleLaunchSpecs": .object([
                 cleanRoleID.uuidString: OrbieAPIParameters.encode(
                     AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: symlinkDir)
@@ -1538,6 +1595,7 @@ struct OrbieManagementTests {
             "revision": .int(1),
             "requestID": .string(UUID().uuidString),
             "expiresAt": .string(expiresAt),
+            "roomID": .string(UUID().uuidString),
             "roleLaunchSpecs": .object([
                 cleanRoleID.uuidString: OrbieAPIParameters.encode(
                     AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .existingRoom, session: roomRef, workingDirectory: nil)
@@ -1566,6 +1624,7 @@ struct OrbieManagementTests {
             "revision": .int(1),
             "requestID": .string(startRequestID.uuidString),
             "expiresAt": .string(expiresAt),
+            "roomID": .string(UUID().uuidString),
             "roleLaunchSpecs": .object([
                 cleanRoleID.uuidString: OrbieAPIParameters.encode(
                     AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .existingRoom, session: roomRef, workingDirectory: nil)
@@ -1595,7 +1654,8 @@ struct OrbieManagementTests {
             expectedRevision: savedLegacyRunDef.revision,
             requestID: legacyRunReqID,
             now: Date(),
-            authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            authorizationExpiresAt: Date().addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         #expect(preExistingRun.id == legacyRunReqID)
         let retryLegacyRun = await x.call("workflows.start", [
@@ -1603,6 +1663,7 @@ struct OrbieManagementTests {
             "revision": .int(savedLegacyRunDef.revision),
             "requestID": .string(legacyRunReqID.uuidString),
             "expiresAt": .string(expiresAt),
+            "roomID": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(retryLegacyRun.ok)
         #expect(try await x.workflowStore.snapshot().runs.count == 2)
@@ -1612,6 +1673,7 @@ struct OrbieManagementTests {
             "revision": .int(savedLegacyRunDef.revision),
             "requestID": .string(UUID().uuidString),
             "expiresAt": .string(expiresAt),
+            "roomID": .string("00000000-0000-0000-0000-000000000001"),
         ])
         #expect(!newStartOfLegacy.ok)
         #expect(try await x.workflowStore.snapshot().runs.count == 2)
@@ -1682,6 +1744,650 @@ struct OrbieManagementTests {
         #expect(observed.last?.providerID == "openai")
         #expect(observed.last?.workingDirectory == boundDir.path)
 
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func orbieWorkflowsStartSupportsMaxRoundsRejectsConflictsAndNormalizesDelegationFingerprint() async throws {
+        let x = try await Fixture()
+        defer { Task { try? await x.f.cleanup() } }
+        let devPane = try x.f.create(UUID(), pluginID: "codex", title: "Developer", directory: x.f.root.path)
+        let revPane = try x.f.create(UUID(), pluginID: "claude-code", title: "Reviewer", directory: x.f.root.path)
+        let roomID = UUID()
+        let expiresAt = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600))
+        let feature = AgentWorkflowScenario.feature
+        let bindings = try OrbieAPIParameters.encode([
+            feature.leadRoleID.uuidString: AgentWorkflowTarget(hostID: x.f.hostID, windowID: devPane.windowID, paneID: devPane.paneID),
+            feature.reviewerRoleID.uuidString: AgentWorkflowTarget(hostID: x.f.hostID, windowID: revPane.windowID, paneID: revPane.paneID),
+        ])
+
+        // 1. Top-level maximumRounds starts Feature with roundLimit == 5; next start without maximumRounds restores default 30.
+        let customReq = UUID()
+        let customStart = await x.call("workflows.start", [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(customReq.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "maximumRounds": .int(5),
+        ])
+        #expect(customStart.ok, "\(customStart.error?.message ?? "")")
+        let customRun = try #require(try await x.workflowStore.snapshot().runs.first { $0.id == customReq })
+        #expect(customRun.roundLimit == 5)
+        _ = try await x.workflowStore.update(runID: customRun.id) { $0.end() }
+
+        // 2. Conflict rejection: presetOptions + top-level maximumRounds or commit is rejected cleanly.
+        let conflict1 = await x.call("workflows.start", [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "presetOptions": .object(["commit": .bool(true)]),
+            "maximumRounds": .int(5),
+        ])
+        #expect(!conflict1.ok)
+        let conflict2 = await x.call("workflows.start", [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "presetOptions": .object(["maximumRounds": .int(5)]),
+            "commit": .bool(true),
+        ])
+        #expect(!conflict2.ok)
+
+        // 3. Non-integer maximumRounds (bool, double, string) and non-looping presets are rejected.
+        for badValue in [JSONValue.bool(true), .double(5.5), .string("5"), .int(0)] {
+            let bad = await x.call("workflows.start", [
+                "id": .string(feature.presetID.uuidString),
+                "revision": .int(AgentWorkflowScenario.currentVersion),
+                "requestID": .string(UUID().uuidString),
+                "expiresAt": .string(expiresAt),
+                "roomID": .string(roomID.uuidString),
+                "roleBindings": bindings,
+                "maximumRounds": badValue,
+            ])
+            #expect(!bad.ok)
+        }
+        let invBindings = try OrbieAPIParameters.encode([
+            AgentWorkflowScenario.investigation.leadRoleID.uuidString: AgentWorkflowTarget(hostID: x.f.hostID, windowID: devPane.windowID, paneID: devPane.paneID),
+        ])
+        let nonLooping = await x.call("workflows.start", [
+            "id": .string(AgentWorkflowScenario.investigation.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": invBindings,
+            "maximumRounds": .int(5),
+        ])
+        #expect(!nonLooping.ok)
+
+        // 4. Delegation fingerprint equivalence with parentMessageID: omitted <-> explicit default (30) <-> presetOptions default.
+        let parentID = UUID()
+        try await x.main.send(text: "Start feature workflow", id: parentID)
+        try await x.f.interaction.store.update(parentID) {
+            $0.status = .running
+            $0.nativeEvent = .init(kind: .submitted, nativeTurnID: parentID.uuidString, transcriptPath: "original", text: $0.prompt)
+        }
+
+        let reqA = UUID()
+        let baseParamsA: [String: JSONValue] = [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqA.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "parentMessageID": .string(parentID.uuidString),
+        ]
+        let firstA = await x.call("workflows.start", baseParamsA)
+        #expect(firstA.ok, "\(firstA.error?.message ?? "")")
+        let runA = try #require(try await x.workflowStore.snapshot().runs.first { $0.id == reqA })
+        #expect(runA.roundLimit == 30)
+
+        // Retry reqA passing explicit default maximumRounds: 30 (top-level AND nested presetOptions) matches fingerprint & existingStart!
+        var retryATop = baseParamsA
+        retryATop["maximumRounds"] = .int(30)
+        #expect(await x.call("workflows.start", retryATop).ok)
+        var retryANested = baseParamsA
+        retryANested["presetOptions"] = .object(["maximumRounds": .int(30)])
+        #expect(await x.call("workflows.start", retryANested).ok)
+
+        // Retrying reqA with non-default maximumRounds: 8 is rejected!
+        var conflictA = baseParamsA
+        conflictA["maximumRounds"] = .int(8)
+        #expect(await !x.call("workflows.start", conflictA).ok)
+        _ = try await x.workflowStore.update(runID: runA.id) { $0.end() }
+
+        // Reverse direction: first start passes explicit default maximumRounds: 30, retry omits maximumRounds!
+        let reqB = UUID()
+        let baseParamsB: [String: JSONValue] = [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqB.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "parentMessageID": .string(parentID.uuidString),
+        ]
+        var firstBParams = baseParamsB
+        firstBParams["maximumRounds"] = .int(30)
+        let firstB = await x.call("workflows.start", firstBParams)
+        #expect(firstB.ok, "\(firstB.error?.message ?? "")")
+        let retryBOmitted = await x.call("workflows.start", baseParamsB)
+        #expect(retryBOmitted.ok, "\(retryBOmitted.error?.message ?? "")")
+        _ = try await x.workflowStore.update(runID: reqB) { $0.end() }
+
+        // 4b (#1a): Equivalent non-default custom maximumRounds replays idempotently between top-level and nested presetOptions.
+        let reqC = UUID()
+        let baseParamsC: [String: JSONValue] = [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqC.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "parentMessageID": .string(parentID.uuidString),
+        ]
+        var firstCTop = baseParamsC
+        firstCTop["maximumRounds"] = .int(5)
+        let resC1 = await x.call("workflows.start", firstCTop)
+        #expect(resC1.ok, "\(resC1.error?.message ?? "")")
+        var retryCNested = baseParamsC
+        retryCNested["presetOptions"] = .object(["maximumRounds": .int(5)])
+        let resC2 = await x.call("workflows.start", retryCNested)
+        #expect(resC2.ok, "\(resC2.error?.message ?? "")")
+        var conflictCNested = baseParamsC
+        conflictCNested["presetOptions"] = .object(["maximumRounds": .int(8)])
+        #expect(await !x.call("workflows.start", conflictCNested).ok)
+        _ = try await x.workflowStore.update(runID: reqC) { $0.end() }
+
+        // Reverse direction with combined commit + custom maximumRounds: nested -> top-level!
+        let reqD = UUID()
+        let baseParamsD: [String: JSONValue] = [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqD.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "parentMessageID": .string(parentID.uuidString),
+        ]
+        var firstDNested = baseParamsD
+        firstDNested["presetOptions"] = .object(["commit": .bool(true), "maximumRounds": .int(4)])
+        #expect(await x.call("workflows.start", firstDNested).ok)
+        var retryDTop = baseParamsD
+        retryDTop["commit"] = .bool(true)
+        retryDTop["maximumRounds"] = .int(4)
+        let resD2 = await x.call("workflows.start", retryDTop)
+        #expect(resD2.ok, "\(resD2.error?.message ?? "")")
+        _ = try await x.workflowStore.update(runID: reqD) { $0.end() }
+
+        // 4b-2 (#1a round 2): Equivalent default-rounds shapes replay idempotently in both directions:
+        // (i) presetOptions: {} <-> presetOptions: {maximumRounds: 30} <-> omitted <-> commit: false
+        let reqE = UUID()
+        let baseParamsE: [String: JSONValue] = [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqE.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "parentMessageID": .string(parentID.uuidString),
+        ]
+        var firstEEmpty = baseParamsE
+        firstEEmpty["presetOptions"] = .object([:])
+        let resE1 = await x.call("workflows.start", firstEEmpty)
+        #expect(resE1.ok, "\(resE1.error?.message ?? "")")
+        var retryEDefaultNested = baseParamsE
+        retryEDefaultNested["presetOptions"] = .object(["maximumRounds": .int(30)])
+        let resE2 = await x.call("workflows.start", retryEDefaultNested)
+        #expect(resE2.ok, "\(resE2.error?.message ?? "")")
+        let resE3 = await x.call("workflows.start", baseParamsE)
+        #expect(resE3.ok, "\(resE3.error?.message ?? "")")
+        var retryEFalseCommit = baseParamsE
+        retryEFalseCommit["commit"] = .bool(false)
+        let resE4 = await x.call("workflows.start", retryEFalseCommit)
+        #expect(resE4.ok, "\(resE4.error?.message ?? "")")
+        var conflictE = baseParamsE
+        conflictE["maximumRounds"] = .int(8)
+        #expect(await !x.call("workflows.start", conflictE).ok)
+        _ = try await x.workflowStore.update(runID: reqE) { $0.end() }
+
+        // (ii) top-level commit: true <-> presetOptions: {commit: true, maximumRounds: 30} <-> presetOptions: {commit: true}
+        let reqF = UUID()
+        let baseParamsF: [String: JSONValue] = [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqF.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "parentMessageID": .string(parentID.uuidString),
+        ]
+        var firstFTopCommit = baseParamsF
+        firstFTopCommit["commit"] = .bool(true)
+        let resF1 = await x.call("workflows.start", firstFTopCommit)
+        #expect(resF1.ok, "\(resF1.error?.message ?? "")")
+        var retryFNestedCommitDefault = baseParamsF
+        retryFNestedCommitDefault["presetOptions"] = .object(["commit": .bool(true), "maximumRounds": .int(30)])
+        let resF2 = await x.call("workflows.start", retryFNestedCommitDefault)
+        #expect(resF2.ok, "\(resF2.error?.message ?? "")")
+        var retryFNestedCommit = baseParamsF
+        retryFNestedCommit["presetOptions"] = .object(["commit": .bool(true)])
+        let resF3 = await x.call("workflows.start", retryFNestedCommit)
+        #expect(resF3.ok, "\(resF3.error?.message ?? "")")
+        #expect(await !x.call("workflows.start", baseParamsF).ok)
+        var conflictF = baseParamsF
+        conflictF["presetOptions"] = .object(["commit": .bool(true), "maximumRounds": .int(8)])
+        #expect(await !x.call("workflows.start", conflictF).ok)
+        _ = try await x.workflowStore.update(runID: reqF) { $0.end() }
+
+        // Reverse direction: nested commit + default maximumRounds -> top-level commit: true
+        let reqG = UUID()
+        let baseParamsG: [String: JSONValue] = [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqG.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "parentMessageID": .string(parentID.uuidString),
+        ]
+        var firstGNested = baseParamsG
+        firstGNested["presetOptions"] = .object(["commit": .bool(true), "maximumRounds": .int(30)])
+        #expect(await x.call("workflows.start", firstGNested).ok)
+        var retryGTop = baseParamsG
+        retryGTop["commit"] = .bool(true)
+        let resG2 = await x.call("workflows.start", retryGTop)
+        #expect(resG2.ok, "\(resG2.error?.message ?? "")")
+        _ = try await x.workflowStore.update(runID: reqG) { $0.end() }
+
+        // (iii) Pre-change persisted delegation fingerprints (raw top-level commit: true and raw presetOptions: {})
+        // remain compatible on equivalent retries and still reject conflicting options.
+        let legacyEncoder = JSONEncoder()
+        legacyEncoder.outputFormatting = .sortedKeys
+        let callerInstance = try #require(try await x.f.interaction.store.message(parentID)?.instance)
+
+        let reqLegacyCommit = UUID()
+        let legacyCommitBase: [String: JSONValue] = [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqLegacyCommit.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "parentMessageID": .string(parentID.uuidString),
+        ]
+        var legacyCommitRaw = legacyCommitBase
+        legacyCommitRaw["commit"] = .bool(true)
+        let legacyCommitHash = Data(SHA256.hash(data: try legacyEncoder.encode(legacyCommitRaw)))
+        _ = try await x.f.interaction.store.reserveWorkflow(
+            parentID: parentID,
+            caller: callerInstance,
+            request: .init(
+                requestID: reqLegacyCommit,
+                messageID: UUID(),
+                fingerprint: legacyCommitHash,
+                notify: false,
+                summarize: true,
+                workflowDefinitionID: feature.presetID
+            )
+        )
+        var retryLegacyCommitNested = legacyCommitBase
+        retryLegacyCommitNested["presetOptions"] = .object(["commit": .bool(true), "maximumRounds": .int(30)])
+        let resLegacyCommit1 = await x.call("workflows.start", retryLegacyCommitNested)
+        #expect(resLegacyCommit1.ok, "\(resLegacyCommit1.error?.message ?? "")")
+        var retryLegacyCommitTopDefault = legacyCommitBase
+        retryLegacyCommitTopDefault["commit"] = .bool(true)
+        retryLegacyCommitTopDefault["maximumRounds"] = .int(30)
+        #expect(await x.call("workflows.start", retryLegacyCommitTopDefault).ok)
+        var conflictLegacyCommit = legacyCommitBase
+        conflictLegacyCommit["commit"] = .bool(true)
+        conflictLegacyCommit["maximumRounds"] = .int(8)
+        #expect(await !x.call("workflows.start", conflictLegacyCommit).ok)
+        #expect(await !x.call("workflows.start", legacyCommitBase).ok)
+        _ = try await x.workflowStore.update(runID: reqLegacyCommit) { $0.end() }
+
+        let reqLegacyEmpty = UUID()
+        let legacyEmptyBase: [String: JSONValue] = [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqLegacyEmpty.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "parentMessageID": .string(parentID.uuidString),
+        ]
+        var legacyEmptyRaw = legacyEmptyBase
+        legacyEmptyRaw["presetOptions"] = .object([:])
+        let legacyEmptyHash = Data(SHA256.hash(data: try legacyEncoder.encode(legacyEmptyRaw)))
+        _ = try await x.f.interaction.store.reserveWorkflow(
+            parentID: parentID,
+            caller: callerInstance,
+            request: .init(
+                requestID: reqLegacyEmpty,
+                messageID: UUID(),
+                fingerprint: legacyEmptyHash,
+                notify: false,
+                summarize: true,
+                workflowDefinitionID: feature.presetID
+            )
+        )
+        var retryLegacyEmptyDefault = legacyEmptyBase
+        retryLegacyEmptyDefault["presetOptions"] = .object(["maximumRounds": .int(30)])
+        let resLegacyEmpty1 = await x.call("workflows.start", retryLegacyEmptyDefault)
+        #expect(resLegacyEmpty1.ok, "\(resLegacyEmpty1.error?.message ?? "")")
+        #expect(await x.call("workflows.start", legacyEmptyRaw).ok)
+        var conflictLegacyEmpty = legacyEmptyBase
+        conflictLegacyEmpty["commit"] = .bool(true)
+        #expect(await !x.call("workflows.start", conflictLegacyEmpty).ok)
+        _ = try await x.workflowStore.update(runID: reqLegacyEmpty) { $0.end() }
+
+        // 4c (#1b): Deterministic invalid preset max rounds under a valid parentMessageID MUST NOT consume delegation slots!
+        let delegationsBeforeInvalid = try await x.f.interaction.store.message(parentID)?.delegations?.count ?? 0
+        let invalidInvWithParent = await x.call("workflows.start", [
+            "id": .string(AgentWorkflowScenario.investigation.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": invBindings,
+            "parentMessageID": .string(parentID.uuidString),
+            "maximumRounds": .int(5),
+        ])
+        #expect(!invalidInvWithParent.ok)
+        let invalidZeroWithParent = await x.call("workflows.start", [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "parentMessageID": .string(parentID.uuidString),
+            "maximumRounds": .int(0),
+        ])
+        #expect(!invalidZeroWithParent.ok)
+        let customNode = AgentWorkflowNode(name: "Content", content: .init(text: "Task"))
+        let customSaved = try await x.workflow.save(
+            AgentWorkflowDefinition(name: "Custom No Preset", hostID: x.f.hostID, nodes: [customNode], edges: [], entryNodeID: customNode.id),
+            expectedRevision: nil
+        )
+        let invalidCustomWithParent = await x.call("workflows.start", [
+            "id": .string(customSaved.id.uuidString),
+            "revision": .int(customSaved.revision),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "parentMessageID": .string(parentID.uuidString),
+            "maximumRounds": .int(5),
+        ])
+        #expect(!invalidCustomWithParent.ok)
+        let delegationsAfterInvalid = try await x.f.interaction.store.message(parentID)?.delegations?.count ?? 0
+        #expect(delegationsAfterInvalid == delegationsBeforeInvalid)
+
+        // 5. Release with publish: true, requiresArtifacts: false, maximumRounds: 3 succeeds with roundLimit == 3.
+        let rel = AgentWorkflowScenario.release
+        let relBindings = try OrbieAPIParameters.encode([
+            rel.leadRoleID.uuidString: AgentWorkflowTarget(hostID: x.f.hostID, windowID: devPane.windowID, paneID: devPane.paneID),
+            rel.reviewerRoleID.uuidString: AgentWorkflowTarget(hostID: x.f.hostID, windowID: revPane.windowID, paneID: revPane.paneID),
+        ])
+        let relReq = UUID()
+        let relStart = await x.call("workflows.start", [
+            "id": .string(rel.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(relReq.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": relBindings,
+            "publish": .bool(true),
+            "requiresArtifacts": .bool(false),
+            "maximumRounds": .int(3),
+        ])
+        #expect(relStart.ok, "\(relStart.error?.message ?? "")")
+        let relRun = try #require(try await x.workflowStore.snapshot().runs.first { $0.id == relReq })
+        #expect(relRun.roundLimit == 3)
+        _ = try await x.workflowStore.update(runID: relReq) { $0.end() }
+
+        // Release default-rounds combined replay: top-level publish: true, requiresArtifacts: true <-> presetOptions: {publish: true, maximumRounds: 10}
+        let relDefaultReq = UUID()
+        let relDefaultBase: [String: JSONValue] = [
+            "id": .string(rel.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(relDefaultReq.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": relBindings,
+            "parentMessageID": .string(parentID.uuidString),
+        ]
+        var relTopDefault = relDefaultBase
+        relTopDefault["publish"] = .bool(true)
+        relTopDefault["requiresArtifacts"] = .bool(true)
+        let relDef1 = await x.call("workflows.start", relTopDefault)
+        #expect(relDef1.ok, "\(relDef1.error?.message ?? "")")
+        var relNestedDefault = relDefaultBase
+        relNestedDefault["presetOptions"] = .object(["publish": .bool(true), "maximumRounds": .int(10)])
+        let relDef2 = await x.call("workflows.start", relNestedDefault)
+        #expect(relDef2.ok, "\(relDef2.error?.message ?? "")")
+        _ = try await x.workflowStore.update(runID: relDefaultReq) { $0.end() }
+
+        // 6 (#1a round 3): Pre-change persisted delegations with explicit default booleans (top-level & nested)
+        // replay idempotently across upgraded presetOptions shapes while strictly rejecting option/round conflicts.
+        try await x.f.interaction.store.update(parentID) { $0.status = .succeeded }
+        let parentID2 = UUID()
+        try await x.main.send(text: "Verify legacy default boolean delegations", id: parentID2)
+        try await x.f.interaction.store.update(parentID2) {
+            $0.status = .running
+            $0.nativeEvent = .init(kind: .submitted, nativeTurnID: parentID2.uuidString, transcriptPath: "original", text: $0.prompt)
+        }
+
+        func seedLegacyDelegation(
+            requestID: UUID,
+            definitionID: UUID,
+            rawParams: [String: JSONValue]
+        ) async throws {
+            let fingerprint = Data(SHA256.hash(data: try legacyEncoder.encode(rawParams)))
+            _ = try await x.f.interaction.store.reserveWorkflow(
+                parentID: parentID2,
+                caller: callerInstance,
+                request: .init(
+                    requestID: requestID,
+                    messageID: UUID(),
+                    fingerprint: fingerprint,
+                    notify: false,
+                    summarize: true,
+                    workflowDefinitionID: definitionID
+                )
+            )
+        }
+
+        // (i) Legacy Feature top-level `commit: false` -> retry `presetOptions: {maximumRounds: 30}` & omitted.
+        let reqLegacyCommitFalse = UUID()
+        let legacyCommitFalseBase: [String: JSONValue] = [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqLegacyCommitFalse.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "parentMessageID": .string(parentID2.uuidString),
+        ]
+        var legacyCommitFalseRaw = legacyCommitFalseBase
+        legacyCommitFalseRaw["commit"] = .bool(false)
+        try await seedLegacyDelegation(requestID: reqLegacyCommitFalse, definitionID: feature.presetID, rawParams: legacyCommitFalseRaw)
+        var retryCommitFalseNestedDefault = legacyCommitFalseBase
+        retryCommitFalseNestedDefault["presetOptions"] = .object(["maximumRounds": .int(30)])
+        let resLegacyCommitFalse1 = await x.call("workflows.start", retryCommitFalseNestedDefault)
+        #expect(resLegacyCommitFalse1.ok, "\(resLegacyCommitFalse1.error?.message ?? "")")
+        #expect(await x.call("workflows.start", legacyCommitFalseBase).ok)
+        var conflictCommitFalseTrue = legacyCommitFalseBase
+        conflictCommitFalseTrue["commit"] = .bool(true)
+        #expect(await !x.call("workflows.start", conflictCommitFalseTrue).ok)
+        var conflictCommitFalseRounds = legacyCommitFalseBase
+        conflictCommitFalseRounds["maximumRounds"] = .int(8)
+        #expect(await !x.call("workflows.start", conflictCommitFalseRounds).ok)
+        _ = try await x.workflowStore.update(runID: reqLegacyCommitFalse) { $0.end() }
+
+        // (ii) Legacy Feature nested `presetOptions: {commit: false}` -> retry `presetOptions: {maximumRounds: 30}` & omitted.
+        let reqLegacyCommitFalseNested = UUID()
+        let legacyCommitFalseNestedBase: [String: JSONValue] = [
+            "id": .string(feature.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqLegacyCommitFalseNested.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": bindings,
+            "parentMessageID": .string(parentID2.uuidString),
+        ]
+        var legacyCommitFalseNestedRaw = legacyCommitFalseNestedBase
+        legacyCommitFalseNestedRaw["presetOptions"] = .object(["commit": .bool(false)])
+        try await seedLegacyDelegation(requestID: reqLegacyCommitFalseNested, definitionID: feature.presetID, rawParams: legacyCommitFalseNestedRaw)
+        var retryCommitFalseNested2 = legacyCommitFalseNestedBase
+        retryCommitFalseNested2["presetOptions"] = .object(["maximumRounds": .int(30)])
+        let resLegacyCommitFalseNested1 = await x.call("workflows.start", retryCommitFalseNested2)
+        #expect(resLegacyCommitFalseNested1.ok, "\(resLegacyCommitFalseNested1.error?.message ?? "")")
+        #expect(await x.call("workflows.start", legacyCommitFalseNestedBase).ok)
+        var conflictCommitFalseNested = legacyCommitFalseNestedBase
+        conflictCommitFalseNested["presetOptions"] = .object(["commit": .bool(true), "maximumRounds": .int(30)])
+        #expect(await !x.call("workflows.start", conflictCommitFalseNested).ok)
+        _ = try await x.workflowStore.update(runID: reqLegacyCommitFalseNested) { $0.end() }
+
+        // (iii) Legacy Release top-level `publish: true, requiresArtifacts: true` -> retry `presetOptions: {publish: true, maximumRounds: 10}` & `publish: true`.
+        let reqLegacyRelPubArt = UUID()
+        let legacyRelPubArtBase: [String: JSONValue] = [
+            "id": .string(rel.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqLegacyRelPubArt.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": relBindings,
+            "parentMessageID": .string(parentID2.uuidString),
+        ]
+        var legacyRelPubArtRaw = legacyRelPubArtBase
+        legacyRelPubArtRaw["publish"] = .bool(true)
+        legacyRelPubArtRaw["requiresArtifacts"] = .bool(true)
+        try await seedLegacyDelegation(requestID: reqLegacyRelPubArt, definitionID: rel.presetID, rawParams: legacyRelPubArtRaw)
+        var retryRelPubDefaultNested = legacyRelPubArtBase
+        retryRelPubDefaultNested["presetOptions"] = .object(["publish": .bool(true), "maximumRounds": .int(10)])
+        let resLegacyRelPubArt1 = await x.call("workflows.start", retryRelPubDefaultNested)
+        #expect(resLegacyRelPubArt1.ok, "\(resLegacyRelPubArt1.error?.message ?? "")")
+        var retryRelPubTopOnly = legacyRelPubArtBase
+        retryRelPubTopOnly["publish"] = .bool(true)
+        #expect(await x.call("workflows.start", retryRelPubTopOnly).ok)
+        var conflictRelNoArt = legacyRelPubArtBase
+        conflictRelNoArt["presetOptions"] = .object(["publish": .bool(true), "requiresArtifacts": .bool(false), "maximumRounds": .int(10)])
+        #expect(await !x.call("workflows.start", conflictRelNoArt).ok)
+        var conflictRelRounds = legacyRelPubArtBase
+        conflictRelRounds["presetOptions"] = .object(["publish": .bool(true), "maximumRounds": .int(3)])
+        #expect(await !x.call("workflows.start", conflictRelRounds).ok)
+        #expect(await !x.call("workflows.start", legacyRelPubArtBase).ok)
+        _ = try await x.workflowStore.update(runID: reqLegacyRelPubArt) { $0.end() }
+
+        // (iv) Legacy Release nested `presetOptions: {publish: true, requiresArtifacts: true}` -> retry `presetOptions: {publish: true, maximumRounds: 10}`.
+        let reqLegacyRelPubArtNested = UUID()
+        let legacyRelPubArtNestedBase: [String: JSONValue] = [
+            "id": .string(rel.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqLegacyRelPubArtNested.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": relBindings,
+            "parentMessageID": .string(parentID2.uuidString),
+        ]
+        var legacyRelPubArtNestedRaw = legacyRelPubArtNestedBase
+        legacyRelPubArtNestedRaw["presetOptions"] = .object(["publish": .bool(true), "requiresArtifacts": .bool(true)])
+        try await seedLegacyDelegation(requestID: reqLegacyRelPubArtNested, definitionID: rel.presetID, rawParams: legacyRelPubArtNestedRaw)
+        var retryRelPubNested2 = legacyRelPubArtNestedBase
+        retryRelPubNested2["presetOptions"] = .object(["publish": .bool(true), "maximumRounds": .int(10)])
+        let resLegacyRelPubArtNested1 = await x.call("workflows.start", retryRelPubNested2)
+        #expect(resLegacyRelPubArtNested1.ok, "\(resLegacyRelPubArtNested1.error?.message ?? "")")
+        var conflictRelPubNestedNoArt = legacyRelPubArtNestedBase
+        conflictRelPubNestedNoArt["presetOptions"] = .object(["publish": .bool(true), "requiresArtifacts": .bool(false)])
+        #expect(await !x.call("workflows.start", conflictRelPubNestedNoArt).ok)
+        _ = try await x.workflowStore.update(runID: reqLegacyRelPubArtNested) { $0.end() }
+
+        // (v) Legacy Release top-level `publish: false` -> retry omitted & `presetOptions: {}`; `publish: true` rejected.
+        let reqLegacyRelPubFalse = UUID()
+        let legacyRelPubFalseBase: [String: JSONValue] = [
+            "id": .string(rel.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqLegacyRelPubFalse.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": relBindings,
+            "parentMessageID": .string(parentID2.uuidString),
+        ]
+        var legacyRelPubFalseRaw = legacyRelPubFalseBase
+        legacyRelPubFalseRaw["publish"] = .bool(false)
+        try await seedLegacyDelegation(requestID: reqLegacyRelPubFalse, definitionID: rel.presetID, rawParams: legacyRelPubFalseRaw)
+        let resLegacyRelPubFalse1 = await x.call("workflows.start", legacyRelPubFalseBase)
+        #expect(resLegacyRelPubFalse1.ok, "\(resLegacyRelPubFalse1.error?.message ?? "")")
+        var conflictRelPubTrue = legacyRelPubFalseBase
+        conflictRelPubTrue["publish"] = .bool(true)
+        #expect(await !x.call("workflows.start", conflictRelPubTrue).ok)
+        _ = try await x.workflowStore.update(runID: reqLegacyRelPubFalse) { $0.end() }
+
+        // (vi) Legacy Release top-level `publish: true, requiresArtifacts: false` -> retry nested default max rounds; omitting requiresArtifacts rejected.
+        let reqLegacyRelNoArt = UUID()
+        let legacyRelNoArtBase: [String: JSONValue] = [
+            "id": .string(rel.presetID.uuidString),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(reqLegacyRelNoArt.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roomID": .string(roomID.uuidString),
+            "roleBindings": relBindings,
+            "parentMessageID": .string(parentID2.uuidString),
+        ]
+        var legacyRelNoArtRaw = legacyRelNoArtBase
+        legacyRelNoArtRaw["publish"] = .bool(true)
+        legacyRelNoArtRaw["requiresArtifacts"] = .bool(false)
+        try await seedLegacyDelegation(requestID: reqLegacyRelNoArt, definitionID: rel.presetID, rawParams: legacyRelNoArtRaw)
+        var retryRelNoArtNestedDefault = legacyRelNoArtBase
+        retryRelNoArtNestedDefault["presetOptions"] = .object(["publish": .bool(true), "requiresArtifacts": .bool(false), "maximumRounds": .int(10)])
+        let resLegacyRelNoArt1 = await x.call("workflows.start", retryRelNoArtNestedDefault)
+        #expect(resLegacyRelNoArt1.ok, "\(resLegacyRelNoArt1.error?.message ?? "")")
+        var conflictRelNoArtToTrue = legacyRelNoArtBase
+        conflictRelNoArtToTrue["presetOptions"] = .object(["publish": .bool(true), "maximumRounds": .int(10)])
+        #expect(await !x.call("workflows.start", conflictRelNoArtToTrue).ok)
+        _ = try await x.workflowStore.update(runID: reqLegacyRelNoArt) { $0.end() }
+    }
+
+    @Test
+    func orbieWorkflowShowAndStartRejectMixedPresetOptions() async throws {
+        let x = try await Fixture()
+        let featureID = AgentWorkflowScenario.feature.presetID.uuidString
+        let mixedShow = await x.call("workflows.show", [
+            "id": .string(featureID),
+            "presetOptions": .object(["commit": .bool(true)]),
+            "acceptance": .bool(true),
+        ])
+        #expect(!mixedShow.ok)
+        #expect(mixedShow.error?.message.contains("not both") == true)
+
+        let mixedStart = await x.call("workflows.start", [
+            "id": .string(featureID),
+            "revision": .int(AgentWorkflowScenario.currentVersion),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(ISO8601DateFormatter().string(from: .now.addingTimeInterval(3_600))),
+            "roomID": .string(UUID().uuidString),
+            "presetOptions": .object(["commit": .bool(true)]),
+            "acceptance": .bool(true),
+        ])
+        #expect(!mixedStart.ok)
+        #expect(mixedStart.error?.message.contains("not both") == true)
+
+        // Preserved path: standalone top-level acceptance succeeds cleanly on workflows.show.
+        let standaloneShow = await x.call("workflows.show", [
+            "id": .string(featureID),
+            "acceptance": .bool(true),
+        ])
+        #expect(standaloneShow.ok, "\(standaloneShow.error?.message ?? "")")
         try await x.f.cleanup()
     }
 }

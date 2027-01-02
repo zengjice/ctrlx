@@ -1,5 +1,6 @@
 import CoreTransferable
 import CtrlxCommon
+import CtrlxCore
 import CtrlxNetworking
 import Foundation
 import Testing
@@ -8,10 +9,10 @@ import Testing
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct IOSRoomTabDragTests {
-    @Test("A shared group confirmation preserves a later private group drop", arguments: [false, true])
+    @Test("A shared group confirmation preserves a later private Files group drop", arguments: [false, true])
     func groupConfirmationPreservesPrivateDrop(laterEdit: Bool) async throws {
         let fixture = Fixture(destination: .groupHeader)
-        let privateFile = FileBrowserTab(path: "/private", sourcePaneID: "%private")
+        let privateFile = FileBrowserTab(path: "/private")
         let privateID = RoomTabID.file(privateFile.id)
         let model = IOSPaneLinkedTabs(files: [privateFile], browsers: [], simulators: [], windows: fixture.drop.tabs.windows, storedOrder: [], ordersGroups: true)
         let workspace = IOSFileBrowserWorkspace()
@@ -21,14 +22,16 @@ struct IOSRoomTabDragTests {
         let drop = IOSRoomTabDrop(hostID: "host", sessionID: fixture.sessionID, tabs: model, layout: fixture.drop.layout, topLevelOrder: before, isConnected: true, destination: .row(fixture.source, members: nil))
         let provider = IOSRoomTabDrag.provider(hostID: "host", sessionID: fixture.sessionID, tab: members[0], group: members)
         let result = try await perform(drop, provider: provider, position: 4)
-        guard case let .success(.moveGroup(change?, order)) = result else { Issue.record("Expected a shared group move")
+        guard case let .success(.moveGroup(change?, order)) = result else {
+            Issue.record("Expected a shared group move")
             return
         }
         var expected = order
         if laterEdit {
             let local = IOSRoomTabDrag.provider(hostID: "host", sessionID: fixture.sessionID, tab: privateID, group: [privateID])
             let localResult = try await perform(drop, provider: local, position: 4)
-            guard case let .success(.moveGroup(nil, localOrder)) = localResult else { Issue.record("Expected a private group move")
+            guard case let .success(.moveGroup(nil, localOrder)) = localResult else {
+                Issue.record("Expected a private group move")
                 return
             }
             workspace.recordGroupOrder(localOrder)
@@ -39,31 +42,6 @@ struct IOSRoomTabDragTests {
         #expect(workspace.topLevelTabOrder == expected)
         let rows = model.sharedEntries(confirmed, topLevelOrder: workspace.topLevelTabOrder)
         #expect(rows.first?.tabs == (laterEdit ? [privateID] : members))
-    }
-
-    @Test("Moving a private group does not change shared row order", arguments: [false, true])
-    func privateGroupPreservesSharedRows(alreadyOrdered: Bool) async throws {
-        let session = UUID()
-        let automatic = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%0", initialDirectory: "/auto"))
-        let independent = FileBrowserTab(hostTab: .init(sessionName: "work", initialDirectory: "/independent"))
-        let file = FileBrowserTab(path: "/private", sourcePaneID: "%1")
-        var model = IOSPaneLinkedTabs(files: [automatic, independent, file], browsers: [], simulators: [], windows: [], storedOrder: [])
-        let privateID = RoomTabID.file(file.id)
-        let layout = RoomTabLayout(order: [.file(automatic.id), .file(independent.id)], revision: 2, ordersGroups: alreadyOrdered ? true : nil)
-        let before = model.sharedEntries(layout)
-        let first = try #require(before.first)
-        let destination: IOSRoomTabDrop.Destination = try first.sourcePaneID == nil ? .row(#require(first.tabs.first), members: nil) : .group(first.tabs)
-        let drop = IOSRoomTabDrop(hostID: "host", sessionID: session, tabs: model, layout: layout, topLevelOrder: [], isConnected: false, destination: destination)
-        let provider = IOSRoomTabDrag.provider(hostID: "host", sessionID: session, tab: privateID, group: [privateID])
-        IOSRoomTabDrag.active = nil
-        let result = try await perform(drop, provider: provider, position: 4)
-        guard case let .success(.moveGroup(nil, order)) = result else { Issue.record("Expected a local group move")
-            return
-        }
-        model.ordersGroups = true
-        let after = model.sharedEntries(layout, topLevelOrder: order)
-        #expect(after.first?.tabs == [privateID])
-        #expect(after.flatMap(\.tabs).filter(model.isShareable) == before.flatMap(\.tabs).filter(model.isShareable))
     }
 
     @Test("Group drags deliver one atomic move even without hover state", arguments: [false, true])
@@ -95,7 +73,73 @@ struct IOSRoomTabDragTests {
         #expect(entries.map(\.tabs) == (toEnd ? [[fixture.source], members] : [members, [fixture.source]]))
     }
 
-    @Test("A private Files source group moves locally without entering the Host catalog")
+    @Test("Dropping a terminal onto an automatic Browser header merges ONLY the displayed member, leaving others in Browser")
+    func singleMemberMergeOntoAutomaticBrowserGroup() async throws {
+        let fixture = Fixture()
+        let doc = RemoteBrowserTab(id: UUID(), sessionName: "work", title: "Doc", url: "https://doc.example", isLoading: false, isAgentOwned: false)
+        let admin = RemoteBrowserTab(id: UUID(), sessionName: "work", title: "Admin", url: "https://admin.example", isLoading: false, isAgentOwned: false)
+        let preview = RemoteBrowserTab(id: UUID(), sessionName: "work", title: "Preview", url: "https://preview.example", isLoading: false, isAgentOwned: false)
+        let tabs = IOSPaneLinkedTabs(files: [], browsers: [doc, admin, preview], simulators: [], windows: fixture.drop.tabs.windows, storedOrder: [])
+        let catalog = fixture.drop.layout.order + [.browser(doc.id), .browser(admin.id), .browser(preview.id)]
+        var layout = RoomTabLayout(order: catalog, revision: 1)
+        let browserEntry = try #require(tabs.sharedEntries(layout).first(where: { $0.resourceKind == .browser }))
+        let mergeTargets = RoomTabEntry.mergeTargets(for: browserEntry, selected: fixture.source, lastSelected: .browser(preview.id))
+        #expect(mergeTargets == [.browser(preview.id)])
+
+        let drop = IOSRoomTabDrop(
+            hostID: "host", sessionID: fixture.sessionID, tabs: tabs, layout: layout, topLevelOrder: [],
+            isConnected: true, destination: .group(browserEntry.tabs, mergeTargets: mergeTargets)
+        )
+        let drag = IOSRoomTabDrag.begin(hostID: "host", sessionID: fixture.sessionID, tab: fixture.source)
+        defer { IOSRoomTabDrag.active = nil }
+        let provider = NSItemProvider()
+        provider.register(drag)
+
+        let result = try await perform(drop, provider: provider, position: 22)
+        guard case let .success(.shared(edit)) = result else {
+            Issue.record("Expected single-member merge edit, got \(result)")
+            return
+        }
+        #expect(edit == .group(fixture.source, with: [.browser(preview.id)]))
+        let applied = layout.apply(edit, catalog: catalog, sourcePanes: tabs.sharedSourcePanes)
+        #expect(applied)
+        let after = tabs.sharedEntries(layout)
+        #expect(after.first(where: { $0.resourceKind == .browser })?.tabs == [.browser(doc.id), .browser(admin.id)])
+        let manual = try #require(after.first(where: { !$0.isAutomaticGroup && $0.tabs.count == 2 }))
+        #expect(manual.tabs == [.browser(preview.id), fixture.source])
+    }
+
+    @Test("Moving an automatic resource group requires supportsResourceKindGroups on the Host")
+    func resourceKindGroupMoveGatesOnHostCapability() throws {
+        let fixture = Fixture()
+        let web = RemoteBrowserTab(id: UUID(), sessionName: "work", title: "Preview", url: "https://preview.example", isLoading: false, isAgentOwned: false)
+        let tabs = IOSPaneLinkedTabs(files: [], browsers: [web], simulators: [], windows: fixture.drop.tabs.windows, storedOrder: [])
+        let catalog = fixture.drop.layout.order + [.browser(web.id)]
+        let drag = IOSRoomTabDrag.begin(hostID: "host", sessionID: fixture.sessionID, tab: .browser(web.id), group: [.browser(web.id)])
+        defer { IOSRoomTabDrag.active = nil }
+
+        // Older Host omitting supportsResourceKindGroups rejects cleanly
+        let legacyLayout = RoomTabLayout(order: catalog, supportsGroupReordering: true, supportsResourceKindGroups: nil)
+        let legacyDrop = IOSRoomTabDrop(
+            hostID: "host", sessionID: fixture.sessionID, tabs: tabs, layout: legacyLayout, topLevelOrder: [],
+            isConnected: true, destination: .row(fixture.source, members: nil)
+        )
+        #expect(legacyDrop.plan(drag, position: 4, height: 44) == .failure(.groupUnavailable))
+
+        // Updated Host advertising supportsResourceKindGroups accepts and sends resource:browser
+        let updatedLayout = RoomTabLayout(order: catalog, supportsGroupReordering: true, supportsResourceKindGroups: true)
+        let updatedDrop = IOSRoomTabDrop(
+            hostID: "host", sessionID: fixture.sessionID, tabs: tabs, layout: updatedLayout, topLevelOrder: [],
+            isConnected: true, destination: .row(fixture.source, members: nil)
+        )
+        guard case let .success(.moveGroup(edit?, _)) = updatedDrop.plan(drag, position: 4, height: 44) else {
+            Issue.record("Expected resource-kind moveGroup edit")
+            return
+        }
+        #expect(edit == .moveGroup([.browser(web.id)], before: fixture.source, groupID: nil, sourcePaneID: ResourceTabKind.browser.autoGroupKey))
+    }
+
+    @Test("A private Files group moves locally without entering the Host catalog")
     func movesPrivateGroup() {
         let fixture = Fixture()
         let file = FileBrowserTab(path: "/private", sourcePaneID: "%0")
@@ -111,32 +155,6 @@ struct IOSRoomTabDragTests {
         tabs.ordersGroups = true
         #expect(tabs.sharedEntries(fixture.drop.layout, topLevelOrder: order).first?.tabs == members)
         #expect(fixture.drop.layout.order.allSatisfy { !members.contains($0) })
-    }
-
-    @Test("Shared groups retain their slot beside private Files rows", arguments: [false, true])
-    func groupMoveAroundPrivateRow(before: Bool) {
-        let fixture = Fixture(destination: .groupHeader)
-        let file = FileBrowserTab(path: "/private")
-        var model = IOSPaneLinkedTabs(files: [file], browsers: [], simulators: [], windows: fixture.drop.tabs.windows, storedOrder: [])
-        let members = Array(fixture.drop.layout.order.dropFirst())
-        guard case let .window(windowID) = fixture.source else { return }
-        let stored: [IOSTopLevelTabID] = [.window(windowID), .resource(.file(file.id))]
-        let drop = IOSRoomTabDrop(hostID: "host", sessionID: fixture.sessionID, tabs: model, layout: fixture.drop.layout, topLevelOrder: stored, isConnected: true, destination: .row(.file(file.id), members: nil))
-        let drag = IOSRoomTabDrag.begin(hostID: "host", sessionID: fixture.sessionID, tab: members[0], group: members)
-        defer { IOSRoomTabDrag.active = nil }
-        let result = drop.plan(drag, position: before ? 4 : 40, height: 44)
-        if !before {
-            #expect(result == .success(nil))
-            return
-        }
-        guard case let .success(.moveGroup(edit?, order)) = result else { Issue.record("Expected a group move")
-            return
-        }
-        var layout = fixture.drop.layout
-        let applied = layout.apply(edit, catalog: fixture.drop.layout.order)
-        #expect(applied)
-        model.ordersGroups = true
-        #expect(model.sharedEntries(layout, topLevelOrder: order).map(\.tabs) == [[fixture.source], members, [.file(file.id)]])
     }
 
     @Test("A tab drop commits the expected edit with missing or replaced hover state", arguments: [false, true], [false, true])
@@ -208,13 +226,12 @@ struct IOSRoomTabDragTests {
     @Test("Groups containing private Files explain rejection on both the header and member rows", arguments: [false, true])
     func rejectsMixedGroup(header: Bool) async throws {
         let fixture = Fixture()
-        let paneID = "%1"
-        let sharedFile = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: paneID, initialDirectory: "/Shared"))
-        let privateFile = FileBrowserTab(path: "/Private", sourcePaneID: paneID)
+        let sharedFile = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/Shared"))
+        let privateFile = FileBrowserTab(path: "/Private", sourcePaneID: "%1")
         let tabs = IOSPaneLinkedTabs(
             files: [sharedFile, privateFile], browsers: [], simulators: [], windows: fixture.drop.tabs.windows, storedOrder: []
         )
-        let group = try #require(tabs.sharedEntries(fixture.drop.layout).first { $0.sourcePaneID == paneID })
+        let group = try #require(tabs.sharedEntries(fixture.drop.layout).first { $0.resourceKind == .files })
         let sharedID = RoomTabID.file(sharedFile.id)
         #expect(Set(group.tabs) == [sharedID, .file(privateFile.id)])
         let drop = IOSRoomTabDrop(
@@ -232,43 +249,15 @@ struct IOSRoomTabDragTests {
         #expect(IOSRoomTabDrop.Rejection.privateFiles.localizedDescription.contains("private Files tab"))
     }
 
-    @Test("The center of a private Files row explains grouping rejection while its edge allows sorting")
-    func dropsOnPrivateFilesRow() async throws {
+    @Test("Resource-group members report invalid sorting drops and preserve valid drops")
+    func resourceGroupDrops() async throws {
         let fixture = Fixture()
-        let file = FileBrowserTab(path: "/Private")
-        let privateID = RoomTabID.file(file.id)
-        let tabs = IOSPaneLinkedTabs(files: [file], browsers: [], simulators: [], windows: fixture.drop.tabs.windows, storedOrder: [])
-        let layout = fixture.drop.layout
-        let drop = IOSRoomTabDrop(
-            hostID: "host", sessionID: fixture.sessionID, tabs: tabs, layout: layout, topLevelOrder: [],
-            isConnected: true, destination: .row(privateID, members: nil)
-        )
-        let drag = IOSRoomTabDrag.begin(hostID: "host", sessionID: fixture.sessionID, tab: fixture.target)
-        defer { IOSRoomTabDrag.active = nil }
-        let provider = NSItemProvider()
-        provider.register(drag)
-
-        let center = try await perform(drop, provider: provider, position: 22)
-        #expect(center == .failure(.privateFiles))
-
-        let edge = try await perform(drop, provider: provider, position: 40)
-        guard case let .success(.moveTopLevel(order)) = edge else {
-            Issue.record("Expected an edge drop to reorder tabs, got \(edge)")
-            return
-        }
-        #expect(tabs.sharedEntries(layout, topLevelOrder: order).flatMap(\.tabs) == [fixture.source, privateID, fixture.target])
-    }
-
-    @Test("Pane-group members report invalid sorting drops and preserve valid drops")
-    func paneGroupDrops() async throws {
-        let fixture = Fixture()
-        let paneID = "%1"
-        let sharedFile = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: paneID, initialDirectory: "/Shared"))
-        let privateFile = FileBrowserTab(path: "/Private", sourcePaneID: paneID)
+        let sharedFile = FileBrowserTab(hostTab: .init(sessionName: "work", sourcePaneID: "%1", initialDirectory: "/Shared"))
+        let privateFile = FileBrowserTab(path: "/Private", sourcePaneID: "%1")
         let tabs = IOSPaneLinkedTabs(
             files: [sharedFile, privateFile], browsers: [], simulators: [], windows: fixture.drop.tabs.windows, storedOrder: []
         )
-        let group = try #require(tabs.sharedEntries(fixture.drop.layout).first { $0.sourcePaneID == paneID })
+        let group = try #require(tabs.sharedEntries(fixture.drop.layout).first { $0.resourceKind == .files })
         let sharedID = RoomTabID.file(sharedFile.id)
         let privateID = RoomTabID.file(privateFile.id)
         #expect(group.tabs == [sharedID, privateID])

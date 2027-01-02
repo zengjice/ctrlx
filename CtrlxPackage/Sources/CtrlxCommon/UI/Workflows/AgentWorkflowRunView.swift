@@ -30,6 +30,7 @@ struct AgentWorkflowRunView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.isWorkflowWorkspaceVisible) private var isWorkflowWorkspaceVisible
     @Environment(\.dismiss) private var dismiss
+    @Environment(WorkspaceRoomStore.self) private var roomStore: WorkspaceRoomStore?
     @State private var state: AgentWorkflowRunState?
     @State private var loadedDefinition: (runID: UUID, value: AgentWorkflowDefinition)?
     @State private var history: [AgentWorkflowInvocationSummary] = []
@@ -130,13 +131,14 @@ struct AgentWorkflowRunView: View {
                 Section("Steps · current round") {
                     ForEach(state.nodes) { node in
                         stepRow(node, state: state)
-                        if let call = node.invocation, state.summary.status == .paused {
-                            if backgroundResultIDs.contains(call.id) {
+                        if let call = node.invocation, state.summary.status == .paused, state.summary.isRestartRecovering != true {
+                            let missingAcceptanceDecision = node.requiresAcceptanceDecision == true && call.acceptanceDecision == nil
+                            if !missingAcceptanceDecision, backgroundResultIDs.contains(call.id) {
                                 Button("Review saved background reply…") { reviewingBackgroundResult = call }
                                     .disabled(changing || !endpoint.isReady)
                                     .accessibilityIdentifier("workflow-review-background-\(call.id)")
                             }
-                            if latestReplyIDs.contains(call.id) {
+                            if !missingAcceptanceDecision, latestReplyIDs.contains(call.id) {
                                 Button("Review latest reply…") { reviewingLatestReply = call }
                                     .disabled(changing || !endpoint.isReady)
                                     .accessibilityIdentifier("workflow-review-latest-\(call.id)")
@@ -168,6 +170,10 @@ struct AgentWorkflowRunView: View {
                     }
                 }
                 Section("Details") {
+                    if let roomName = resolvedRoomName(for: state.summary) {
+                        LabeledContent("Room", value: roomName)
+                            .accessibilityIdentifier("workflow-run-room")
+                    }
                     LabeledContent("Authorization expires", value: state.summary.authorizationExpiresAt.formatted(date: .abbreviated, time: .shortened))
                     if state.summary.status.isTerminal {
                         Button("Delete run", role: .destructive) { confirmingDelete = true }
@@ -194,7 +200,8 @@ struct AgentWorkflowRunView: View {
             #endif
             ToolbarItemGroup(placement: .primaryAction) {
                 if let state, !state.summary.status.isTerminal {
-                    let paused = state.summary.status == .paused
+                    let isRecovering = state.summary.isRestartRecovering == true
+                    let paused = state.summary.status == .paused && !isRecovering
                     let title = paused ? "Continue workflow" : "Pause workflow"
                     Button {
                         if paused {
@@ -207,7 +214,7 @@ struct AgentWorkflowRunView: View {
                     }
                     .disabled(changing || !endpoint.isReady || state.summary.requiresActionReview)
                     .help(title)
-                    .accessibilityValue(state.summary.status.title)
+                    .accessibilityValue(isRecovering ? "Recovering" : state.summary.status.title)
                     .accessibilityIdentifier("workflow-run-control")
                     Button(role: .destructive) { confirmingEnd = true } label: {
                         Label("Stop workflow", symbol: .stopFill).labelStyle(.iconOnly)
@@ -428,6 +435,16 @@ struct AgentWorkflowRunView: View {
         .accessibilityIdentifier("workflow-run")
     }
 
+    private func resolvedRoomName(for summary: AgentWorkflowRunSummary) -> String? {
+        if let roomID = summary.roomID {
+            return roomStore?.room(id: roomID)?.name ?? summary.roomName ?? "Room"
+        }
+        if let roomName = summary.roomName, !roomName.isEmpty {
+            return roomName
+        }
+        return nil
+    }
+
     @ViewBuilder
     private func statusSummarySection(_ state: AgentWorkflowRunState) -> some View {
         let appearance = statusAppearance(for: state)
@@ -439,6 +456,20 @@ struct AgentWorkflowRunView: View {
                         .foregroundStyle(appearance.color)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(appearance.color.opacity(0.14), in: .capsule)
+                    if let roomName = resolvedRoomName(for: state.summary) {
+                        HStack(spacing: 3) {
+                            Symbols.folderFill.image
+                                .font(.caption2)
+                            Text(roomName)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: .capsule)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("workflow-run-room-badge")
+                    }
                     Text("Round \(state.summary.round) / \(state.summary.roundLimit)")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -453,7 +484,10 @@ struct AgentWorkflowRunView: View {
                     AgentWorkflowRetryLabel(status: retry)
                 }
                 if let issue = state.summary.issue {
-                    Text(issue).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+                    Text(issue)
+                        .font(.callout)
+                        .foregroundStyle(state.summary.isRestartRecovering == true ? Color.secondary : Color.orange)
+                        .textSelection(.enabled)
                 }
                 if let recycles = state.autoRecycleOutcomes, !recycles.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
@@ -568,7 +602,11 @@ struct AgentWorkflowRunView: View {
                                     .disabled(changing || !endpoint.isReady)
                                     .accessibilityIdentifier("workflow-check-in-step-\(invocation.id)")
                                 }
-                                if let invocation = node.invocation, invocation.waitingForBackgroundWork == true, node.requiresApproval != true {
+                                if
+                                    let invocation = node.invocation,
+                                    invocation.waitingForBackgroundWork == true,
+                                    node.requiresApproval != true,
+                                    !(node.requiresAcceptanceDecision == true && invocation.acceptanceDecision == nil) {
                                     Button("Pause & review saved reply…") {
                                         pauseAndReviewBackground(invocation: invocation, expectedRevision: state.summary.revision)
                                     }
@@ -599,7 +637,10 @@ struct AgentWorkflowRunView: View {
                                         .buttonStyle(.bordered)
                                         .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
                                 }
-                                if let invocation = node.invocation, node.requiresApproval != true {
+                                if
+                                    let invocation = node.invocation,
+                                    node.requiresApproval != true,
+                                    !(node.requiresAcceptanceDecision == true && invocation.acceptanceDecision == nil) {
                                     Button("Pause & review saved reply…") {
                                         pauseAndReviewBackground(invocation: invocation, expectedRevision: state.summary.revision)
                                     }
@@ -612,7 +653,8 @@ struct AgentWorkflowRunView: View {
                     }
                 }
                 if !state.summary.status.isTerminal {
-                    if state.summary.status == .paused, !state.summary.requiresActionReview, state.summary.isLooping {
+                    let isRecovering = state.summary.isRestartRecovering == true
+                    if state.summary.status == .paused, !isRecovering, !state.summary.requiresActionReview, state.summary.isLooping {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 Text("Maximum rounds").font(.caption).foregroundStyle(.secondary)
@@ -639,7 +681,7 @@ struct AgentWorkflowRunView: View {
                         }
                     }
                     HStack(spacing: 12) {
-                        if state.summary.status == .paused {
+                        if state.summary.status == .paused, !isRecovering {
                             if !state.summary.requiresActionReview {
                                 Button(state.summary.authorizationExpiresAt <= now() ? "Renew & continue…" : "Continue", action: requestContinueRun)
                                     .buttonStyle(.borderedProminent)
@@ -652,6 +694,7 @@ struct AgentWorkflowRunView: View {
                         }
                         Button("End workflow", role: .destructive) { confirmingEnd = true }
                             .buttonStyle(.bordered)
+                            .accessibilityIdentifier("workflow-end")
                     }
                     .disabled(changing || !endpoint.isReady)
                 } else if navigation != nil {
@@ -687,6 +730,9 @@ struct AgentWorkflowRunView: View {
     }
 
     private func statusAppearance(for state: AgentWorkflowRunState) -> (symbol: Symbols, color: Color) {
+        if state.summary.isRestartRecovering == true {
+            return (.arrowClockwise, .blue)
+        }
         if state.summary.pendingApprovalID != nil {
             return (.shield, .orange)
         }
@@ -1119,6 +1165,7 @@ struct AgentWorkflowRunView: View {
             && !invocation.awaitingStepCompletion
             && node.requiresApproval != true
             && invocation.completionRequested != true
+            && invocation.acceptanceDecision == nil
             && state.finishRequest?.invocationID != invocation.id
             && state.loopExitRequest?.invocationID != invocation.id
     }

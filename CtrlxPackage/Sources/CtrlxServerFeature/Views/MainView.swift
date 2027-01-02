@@ -1,11 +1,11 @@
-import CtrlxServerCore
-import CtrlxServerWorkflows
-import CtrlxServerRuntime
 import AppKit
 import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxServerCore
+import CtrlxServerRuntime
+import CtrlxServerWorkflows
 import Dependencies
 import GitWorkbench
 import SwiftUI
@@ -313,11 +313,11 @@ public struct MainView: View {
         context.sharedTabLayout = sharedTabLayout(hostID: hostID, session: session)
         context.sourcePaneGroup = { drag in
             coordinator.detachedWindows.store(for: drag.workspaceID)?.existing(hostID: hostID, session: session)?
-                .groupID(for: drag.tab)?.paneID
+                .groupID(for: drag.tab)?.autoGroupKey
         }
         context.sourcePaneID = { drag in
             coordinator.detachedWindows.store(for: drag.workspaceID)?.existing(hostID: hostID, session: session)?
-                .sourcePaneID(for: drag.tab)
+                .resourceKind(for: drag.tab)?.autoGroupKey
         }
         context.incomingSharedTabID = workspaces.sharedResourceTabID(for:)
         return context
@@ -332,20 +332,19 @@ public struct MainView: View {
         let windows: [(String, WorkspacePaneIdentity)]
         let resources: [ResourceRoom]
         let sourcePanes: [RoomTabID: String]
-        let paneOrder: [String]
+        let paneOrder = ResourceTabKind.canonicalGroupKeys
         if let hostID {
             guard let store = coordinator.remoteRoomStore, let shared = store.roomTabLayoutsByHost[hostID] else { return nil }
             layouts = shared
             resources = store.resourceRoomsByHost[hostID] ?? []
             let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient
             sourcePanes = Dictionary(
-                (client?.fileTabs ?? []).compactMap { tab in tab.sourcePaneID.map { (RoomTabID.file(tab.id), $0) } }
-                    + (client?.browserTabs ?? []).compactMap { tab in tab.sourcePaneID.map { (RoomTabID.browser(tab.id), $0) } }
-                    + (client?.simulatorTabs ?? []).compactMap { tab in tab.sourcePaneID.map { (RoomTabID.browser(tab.id), $0) } },
+                (client?.fileTabs ?? []).map { (RoomTabID.file($0.id), ResourceTabKind.files.autoGroupKey) }
+                    + (client?.browserTabs ?? []).map { (RoomTabID.browser($0.id), ResourceTabKind.browser.autoGroupKey) }
+                    + (client?.simulatorTabs ?? []).map { (RoomTabID.browser($0.id), ResourceTabKind.simulator.autoGroupKey) },
                 uniquingKeysWith: { first, _ in first }
             )
             let sessionWindows = remoteRoomWindows(hostId: hostID, sessionName: session)
-            paneOrder = sessionWindows.flatMap(\.panes).map(\.paneId)
             windows = sessionWindows.compactMap { window in
                 window.panes.first?.workspaceIdentity.map { (window.stableId, $0) }
             }
@@ -354,13 +353,12 @@ public struct MainView: View {
             layouts = localSnapshot?.layouts ?? coordinator.sharedSessionTabLayouts
             resources = coordinator.resourceRooms.sessions
             sourcePanes = Dictionary(
-                coordinator.hostFileTabs.tabs.compactMap { tab in tab.sourcePaneID.map { (RoomTabID.file(tab.id), $0) } }
-                    + coordinator.agentBrowser.sharedBrowserTabs.compactMap { tab in tab.sourcePaneID.map { (RoomTabID.browser(tab.id), $0) } }
-                    + coordinator.agentSimulator.sharedSimulatorTabs.compactMap { tab in tab.sourcePaneID.map { (RoomTabID.browser(tab.id), $0) } },
+                coordinator.hostFileTabs.tabs.map { (RoomTabID.file($0.id), ResourceTabKind.files.autoGroupKey) }
+                    + coordinator.agentBrowser.sharedBrowserTabs.map { (RoomTabID.browser($0.id), ResourceTabKind.browser.autoGroupKey) }
+                    + coordinator.agentSimulator.sharedSimulatorTabs.map { (RoomTabID.browser($0.id), ResourceTabKind.simulator.autoGroupKey) },
                 uniquingKeysWith: { first, _ in first }
             )
             let sessionWindows = localSnapshot?.windows ?? self.windows(forSession: session)
-            paneOrder = sessionWindows.flatMap(\.panes).map(\.paneId)
             windows = sessionWindows.compactMap { window in
                 window.panes.first?.workspaceIdentity.map { (window.stableId, $0) }
             }
@@ -380,7 +378,11 @@ public struct MainView: View {
         if let incoming, let id = coordinator.detachedWindows.sharedResourceTabID(for: incoming) {
             ids[incoming.tab] = id
         }
-        return SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: layouts[sessionID] ?? .init(supportsGroupReordering: hostID == nil ? true : nil), sourcePanes: sourcePanes, paneOrder: paneOrder)) { edit, initialOrder, visibleWindows, affected, onSuccess in
+        let fallbackLayout = RoomTabLayout(
+            supportsGroupReordering: hostID == nil ? true : nil,
+            supportsResourceKindGroups: hostID == nil ? true : nil
+        )
+        return SharedWorkbenchTabLayout(snapshot: .init(ids: ids, layout: layouts[sessionID] ?? fallbackLayout, sourcePanes: sourcePanes, paneOrder: paneOrder)) { edit, initialOrder, visibleWindows, affected, onSuccess in
             let localGroups = tabs?.manualTabGroups.filter { affected.contains($0.key) } ?? [:]
             Task {
                 do {
@@ -438,6 +440,7 @@ public struct MainView: View {
     @State private var approvingHookPanes: Set<String> = []
     @State private var hookTrustMessage: String?
     @State private var pendingFileLink: TerminalFileLinkRequest?
+    @State private var pendingRoomFileLink: WorkspaceRoomPendingFileLink?
     @State private var artifactPreviewWindow: TerminalArtifactPreviewWindowController?
     @State private var browserOpenTask: Task<Void, Never>?
     @State private var filesOpenTask: Task<Void, Never>?
@@ -474,6 +477,7 @@ public struct MainView: View {
         guard quickForkTracking?.isInFlight == true else { return nil }
         return currentQuickForkInteractionSnapshot()
     }
+
     @State private var pendingTerminalRename: (@MainActor (String) -> Void)?
     @State private var terminalRenameName = ""
     @State private var renameSyncNotice: AgentSessionRenameNotice?
@@ -968,6 +972,14 @@ public struct MainView: View {
             .terminalFileLinkTask($pendingFileLink) { request in
                 await openTerminalFile(request)
             }
+            .task(id: pendingRoomFileLink?.id) {
+                guard let pending = pendingRoomFileLink else { return }
+                await openTerminalFile(pending.request, roomLink: pending)
+                if pendingRoomFileLink?.id == pending.id {
+                    pendingRoomFileLink = nil
+                }
+            }
+            .onChange(of: activeWorkspaceRoomID) { pendingRoomFileLink = nil }
             .task(id: coordinator.detachedWindows.mainRequest?.id) {
                 guard
                     let request = coordinator.detachedWindows.mainRequest,
@@ -1376,9 +1388,9 @@ public struct MainView: View {
                         }
                     }
                 ),
-                title: "Move to New Room",
+                title: "Move to New Folder Session",
                 message: pendingRoomMove?.options.explanation ?? "",
-                placeholder: "Room Name",
+                placeholder: "Folder Label",
                 text: $moveRoomName,
                 onSave: { name in
                     guard let pendingRoomMove else { return }
@@ -1880,21 +1892,27 @@ public struct MainView: View {
                     handleOpenContentSearch()
                 }
             },
-            tabCount: directorySessionActive ? navigableTabCount : 0,
-            canSelectAdjacentTab: directorySessionActive && canSelectAdjacentTab,
+            tabCount: directorySessionActive ? navigableTabCount : activeWorkspaceRoomNavigableTabCount,
+            canSelectAdjacentTab: directorySessionActive ? canSelectAdjacentTab : canSelectAdjacentWorkspaceRoomTab,
             onSelectTabAtIndex: { index in
                 if directorySessionActive {
                     selectTab(at: index)
+                } else {
+                    selectWorkspaceRoomTab(at: index)
                 }
             },
             onSelectPreviousTab: {
                 if directorySessionActive {
                     selectAdjacentTab(direction: -1)
+                } else {
+                    selectAdjacentWorkspaceRoomTab(direction: -1)
                 }
             },
             onSelectNextTab: {
                 if directorySessionActive {
                     selectAdjacentTab(direction: 1)
+                } else {
+                    selectAdjacentWorkspaceRoomTab(direction: 1)
                 }
             },
             onSelectPreviousRoom: {
@@ -2217,8 +2235,8 @@ public struct MainView: View {
                         canPhysicallyMoveDraggedTab(drag, to: selection, targetRoomID: targetRoomID)
                     }
                 )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityHidden(true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityHidden(true)
             }
             .scrollContentBackground(.hidden)
             .background(settings.theme.sidebarBackgroundColor)
@@ -2413,7 +2431,7 @@ public struct MainView: View {
                                 .font(.callout)
                                 .frame(width: 18)
                         } else {
-                            Symbols.folderFill.image
+                            Symbols.rectangleStackFill.image
                                 .font(.callout)
                                 .foregroundStyle(color?.swiftUIColor ?? Color.accentColor)
                                 .frame(width: 18)
@@ -2579,7 +2597,6 @@ public struct MainView: View {
         let isExpanded = settings.isSidebarHostExpanded("local")
         return Section {
             if isExpanded {
-                WorktreeStatusButton(repositories: windowManager.worktreeRepositories)
                 // Host's own cross-session usage rollup (issue #598), collapsed to
                 // the "Today" line until the disclosure chevron expands it.
                 if let overview = coordinator.usageOverview, !overview.isEmpty {
@@ -2588,7 +2605,7 @@ public struct MainView: View {
                         .accessibilityIdentifier("usage-overview-local")
                 }
                 if sessions.isEmpty && settings.hasRemoteHosts {
-                    Text("No local rooms")
+                    Text("No local folders")
                         .foregroundStyle(.secondary)
                         .font(.caption)
                 } else {
@@ -2959,10 +2976,6 @@ public struct MainView: View {
             }
         }
         .id(usesScrollID ? session.sessionName : renameKey)
-        .modifier(RoomWorktreeStatusModifier(
-            repositories: windowManager.worktreeRepositories,
-            paths: Set(session.windows.flatMap(\.panes).compactMap { paneStates[$0.paneId]?.gitWorktreePath })
-        ))
         .modifier(DescriptionEditingModifier(
             sessionName: session.sessionName,
             currentDescription: data.customDescription,
@@ -3014,7 +3027,7 @@ public struct MainView: View {
                     Button {
                         promoteLocalSessionToWorkspaceRoom(session, data: data)
                     } label: {
-                        Label("Promote to Room", symbol: .folderBadgePlus)
+                        Label("Promote to Room", symbol: .rectangleStackBadgePlus)
                     }
                 }
                 if let newNoteAction {
@@ -3026,7 +3039,7 @@ public struct MainView: View {
                     toggleLocalRoomPinned(session, pinned: !data.isPinned)
                 } label: {
                     Label(
-                        data.isPinned ? "Unpin Room" : "Pin Room",
+                        data.isPinned ? "Unpin Folder" : "Pin Folder",
                         symbol: data.isPinned ? .pinSlash : .pin
                     )
                 }
@@ -3057,7 +3070,7 @@ public struct MainView: View {
                     guard
                         let identity = session.windows.first?.panes.first?.workspaceIdentity,
                         windowManager.setCLISessionState(newState, forSession: session.sessionName, expectedWorkspacePane: identity) else {
-                        attachError = "The room changed. Select the restored room and try again."
+                        attachError = "The folder changed. Select the restored folder and try again."
                         return
                     }
                     // A pin that lowers the pending count has no notification;
@@ -3100,7 +3113,7 @@ public struct MainView: View {
                 Button(role: .destructive) {
                     requestCloseRoom(session.sessionName)
                 } label: {
-                    Label("Close Room", symbol: .rectangleStackBadgeMinus)
+                    Label("Close Folder", symbol: .folderBadgeMinus)
                 }
 
                 Divider()
@@ -3197,31 +3210,49 @@ public struct MainView: View {
                 onCreateRemoteAgent: { host, rid in
                     roomAgentCreationTarget = WorkspaceRoomAgentCreationTarget(roomID: rid, remoteHost: host)
                 },
-                onOpenLocalURL: { url, dirPath, session, window, paneID, behavior in
+                onOpenLocalURL: { url, dirPath, session, window, paneID, behavior, route in
                     handleTerminalURLClick(
                         url,
                         directoryPath: dirPath,
                         session: session,
                         window: window,
                         paneID: paneID,
-                        behaviorOverride: behavior
+                        behaviorOverride: behavior,
+                        sourceRoomID: roomID,
+                        sourceHostID: route.hostID,
+                        sourceSessionID: route.directorySessionID
                     )
                 },
-                onOpenRemoteURL: { url, hostId, sessionName, windowId, paneID, behavior in
+                onOpenRemoteURL: { url, hostId, sessionName, windowId, paneID, behavior, route in
                     handleRemoteTerminalURLClick(
                         url,
                         hostId: hostId,
                         sessionName: sessionName,
                         windowId: windowId,
                         paneID: paneID,
-                        behaviorOverride: behavior
+                        behaviorOverride: behavior,
+                        sourceRoomID: roomID,
+                        sourceHostID: route.hostID,
+                        sourceSessionID: route.directorySessionID
                     )
                 },
-                companionTabs: workspaceRoomCompanionTabs(for:),
-                onOpenCompanion: openWorkspaceRoomCompanion(for:kind:),
-                onCloseCompanion: closeWorkspaceRoomCompanion(for:selection:),
-                companionContent: workspaceRoomCompanionContent(for:selection:),
-                latestOpenedCompanion: latestWorkspaceRoomCompanion(for:),
+                onOpenTerminalFileLink: { request, route in
+                    guard let sessionName = route.sessionName else { return }
+                    pendingRoomFileLink = WorkspaceRoomPendingFileLink(
+                        request: request,
+                        roomID: roomID,
+                        hostID: route.hostID,
+                        agentPaneUUID: route.agentID.paneID,
+                        pairID: route.pairID,
+                        sessionName: sessionName,
+                        sessionID: route.directorySessionID,
+                        initialSelection: workspaceRoomSelectionSnapshot(for: roomID)
+                    )
+                },
+                roomResources: workspaceRoomResources(for:routes:),
+                onOpenResource: openWorkspaceRoomResource(kind:room:route:onOpened:),
+                onCloseResource: closeWorkspaceRoomResource(_:),
+                resourceContent: workspaceRoomResourceContent(for:room:routes:),
                 onUserNavigation: { noteQuickForkUserNavigation() }
             )
         } else if
@@ -3567,7 +3598,7 @@ public struct MainView: View {
             }
         } else if tmuxService.panes.isEmpty && !settings.hasRemoteHosts {
             NewRoomContent(
-                title: "New Room",
+                title: "Start in Folder",
                 projects: projects,
                 isLoadingProjects: isLoadingProjects,
                 creatingSelection: creatingSelection,
@@ -3586,9 +3617,9 @@ public struct MainView: View {
                 HStack {
                     Spacer()
                     ContentUnavailableView(
-                        "Select a Room",
+                        "Select a Room or Folder",
                         symbol: .terminal,
-                        description: "Choose a room from the sidebar to open its workspace."
+                        description: "Choose a room or folder from the sidebar to open its workspace."
                     )
                     Spacer()
                 }
@@ -5328,7 +5359,7 @@ public struct MainView: View {
         let resolvedSessionID = coordinator.resourceRooms.sessions.first(where: { $0.name == sessionName })?.id
             ?? tmuxService.panes.first(where: { $0.sessionName == sessionName })?.workspaceIdentity?.sessionID
         if sessionHasClaimedPanes(hostID: nil, sessionID: resolvedSessionID, sessionName: sessionName) {
-            attachError = "This directory still contains Agents belonging to a Room and cannot be closed as a whole. Close individual unassigned tabs instead."
+            attachError = "This folder still contains Agents belonging to a Room and cannot be closed as a whole. Close individual unassigned tabs instead."
             return
         }
         let confirmedPaneIDs: [String] = Array(
@@ -5363,7 +5394,7 @@ public struct MainView: View {
                 return
             }
             guard !sessionHasClaimedPanes(hostID: nil, sessionID: identity.sessionID, sessionName: sessionName) else {
-                attachError = "This directory now contains Agents belonging to a Room and cannot be closed as a whole."
+                attachError = "This folder now contains Agents belonging to a Room and cannot be closed as a whole."
                 return
             }
             if processes.isEmpty {
@@ -5385,10 +5416,11 @@ public struct MainView: View {
         expectedSourceToken: WorkspaceRoomSourceToken? = nil
     ) {
         let liveSourceToken = coordinator.workspaceRoomStore.captureSourceToken()
-        if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
-            expected: expectedSourceToken,
-            current: liveSourceToken
-        ) {
+        if
+            let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+                expected: expectedSourceToken,
+                current: liveSourceToken
+            ) {
             attachError = sourceError
             return
         }
@@ -5399,7 +5431,7 @@ public struct MainView: View {
             guard
                 let visible = visibleLocalRoomWindows(sessionName: window.sessionName).first(where: { $0.stableId == window.stableId }),
                 !visible.panes.isEmpty else {
-                attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
                 repairLocalLeftSelection(sessionName: window.sessionName)
                 return
             }
@@ -5429,7 +5461,7 @@ public struct MainView: View {
                 }
                 guard ownsTerminal(hostID: nil, windowID: effectiveWindow.stableId) else { return }
                 guard !isPaneClaimedByWorkspaceRoom(hostID: nil, paneID: paneIdentity.paneID) else {
-                    attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                    attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
                     return
                 }
                 if processes.isEmpty {
@@ -6310,7 +6342,7 @@ public struct MainView: View {
                         claimedAgentIDs: claimedWorkspaceAgentIDs,
                         promotedRoomIDs: promotedWorkspaceRoomIDs
                     ) else {
-                    attachError = "The target directory is no longer available."
+                    attachError = "The target folder is no longer available."
                     return
                 }
                 let data = RoomSidebarData(
@@ -6340,7 +6372,7 @@ public struct MainView: View {
                         claimedAgentIDs: claimedWorkspaceAgentIDs,
                         promotedRoomIDs: promotedWorkspaceRoomIDs
                     ) else {
-                    attachError = "The target directory is no longer available."
+                    attachError = "The target folder is no longer available."
                     return
                 }
                 let paneIDs = session.windows.flatMap(\.panes).compactMap { $0.workspaceIdentity?.paneID }
@@ -6765,11 +6797,12 @@ public struct MainView: View {
     private var forkShortcutAction: (@MainActor () -> Void)? {
         guard forkShortcutTarget != nil else { return nil }
         return AgentForkShortcut.action(resolve: { forkShortcutTarget }) { target, request in
-            guard let active = QuickForkProgressState.begin(
-                current: quickForkProgress,
-                sourceTabName: target.tabName,
-                opensInSplit: target.opensInSplit
-            ) else { return }
+            guard
+                let active = QuickForkProgressState.begin(
+                    current: quickForkProgress,
+                    sourceTabName: target.tabName,
+                    opensInSplit: target.opensInSplit
+                ) else { return }
             recordUserTabSelection()
             let origin = target.origin
             let scope = quickForkScope(hostID: origin.hostID, source: target.source)
@@ -7006,7 +7039,16 @@ public struct MainView: View {
 
     private func adjacentTab(to current: TabDragPayload, in order: [TabDragPayload], direction: Int) -> TabDragPayload? {
         let entries = currentRoomTabs?.tabStripEntries(order) ?? order.map(RoomTabEntry<TabDragPayload>.tab)
-        switch RoomTabEntry.navigationDestination(from: current, in: entries, direction: direction) {
+        switch RoomTabEntry.navigationDestination(
+            from: current,
+            in: entries,
+            direction: direction,
+            sourcePane: { tab in
+                currentRoomTabs?.sourcePaneID(for: tab).flatMap { id in
+                    navigationSourcePanes.contains(where: { $0.paneId == id }) ? id : nil
+                }
+            }
+        ) {
         case let .tab(tab): return tab
         case let .sourcePane(id):
             guard let pane = navigationSourcePanes.first(where: { $0.paneId == id }) else { return nil }
@@ -7416,10 +7458,11 @@ public struct MainView: View {
         expectedSourceToken: WorkspaceRoomSourceToken? = nil
     ) {
         let liveSourceToken = coordinator.workspaceRoomStore.captureSourceToken()
-        if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
-            expected: expectedSourceToken,
-            current: liveSourceToken
-        ) {
+        if
+            let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+                expected: expectedSourceToken,
+                current: liveSourceToken
+            ) {
             attachError = sourceError
             return
         }
@@ -7437,7 +7480,7 @@ public struct MainView: View {
                 return
             }
         } else if isPaneClaimedByWorkspaceRoom(hostID: hostID, paneID: expectedIdentity.paneID) {
-            attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+            attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
             return
         }
 
@@ -7673,10 +7716,11 @@ public struct MainView: View {
         }
         var closeItems: [ContextMenuItem] = []
         let closeClickedTarget: (Bool, String?, WorkspaceRoomSourceToken?) -> Void = { skipArchive, archiveNote, expectedSourceToken in
-            if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
-                expected: expectedSourceToken,
-                current: coordinator.workspaceRoomStore.captureSourceToken()
-            ) {
+            if
+                let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+                    expected: expectedSourceToken,
+                    current: coordinator.workspaceRoomStore.captureSourceToken()
+                ) {
                 attachError = sourceError
                 return
             }
@@ -7862,11 +7906,12 @@ public struct MainView: View {
         guard let memberPane = workspaceRoomMemberPane(for: route) else { return }
         let hostID: String? = route.host == .local ? nil : route.pairID
         let supportsHandoff = hostSupportsAgentHandoff(hostID: hostID)
-        guard !AgentForkConfiguration.orderedSources(
-            panes: [memberPane],
-            focusedPaneID: memberPane.paneId,
-            hostSupportsHandoff: supportsHandoff
-        ).isEmpty else {
+        guard
+            !AgentForkConfiguration.orderedSources(
+                panes: [memberPane],
+                focusedPaneID: memberPane.paneId,
+                hostSupportsHandoff: supportsHandoff
+            ).isEmpty else {
             return
         }
         pendingAgentFork = agentForkConfiguration(
@@ -7911,11 +7956,12 @@ public struct MainView: View {
     private func workspaceRoomForkShortcutAction(for roomID: UUID) -> (@MainActor () -> Void)? {
         guard workspaceRoomForkShortcutTarget(for: roomID) != nil else { return nil }
         return AgentForkShortcut.action(resolve: { workspaceRoomForkShortcutTarget(for: roomID) }) { target, request in
-            guard let active = QuickForkProgressState.begin(
-                current: quickForkProgress,
-                sourceTabName: target.tabName,
-                opensInSplit: target.opensInSplit
-            ) else { return }
+            guard
+                let active = QuickForkProgressState.begin(
+                    current: quickForkProgress,
+                    sourceTabName: target.tabName,
+                    opensInSplit: target.opensInSplit
+                ) else { return }
             recordUserTabSelection()
             let origin = target.origin
             let scope = quickForkScope(hostID: origin.hostID, source: target.source)
@@ -7985,124 +8031,578 @@ public struct MainView: View {
         return remoteRoomTabsStates[remoteTabsKey(hostId: pairID, sessionName: sessionName)]
     }
 
-    private func workspaceRoomCompanionTabs(for route: WorkspaceRoomPaneRoute) -> [WorkspaceRoomCompanionTabItem] {
-        guard let tabs = workspaceRoomTabsState(for: route) else { return [] }
-        var items: [WorkspaceRoomCompanionTabItem] = []
-        let matchesPane: (String?, String?) -> Bool = { sourcePaneID, originWindowID in
-            if let sourcePaneID, let routePane = route.tmuxPaneID {
-                return sourcePaneID == routePane
+    private func workspaceRoomResources(
+        for room: WorkspaceRoom,
+        routes: [WorkspaceRoomPaneRoute]
+    ) -> [WorkspaceRoomResourceEntry] {
+        var candidates: [WorkspaceRoomTabAggregator.Candidate] = []
+
+        // 1. Local Mac Host resources (Host-authoritative tabs first, then viewer-local tabs).
+        if
+            let localHostID = coordinator.workspaceRecovery?.hostID,
+            coordinator.workspaceRoomStore.allowsLocalHostForRooms() {
+            let localHostName = Host.current().localizedName ?? "This Mac"
+            var sessionIDByName: [String: UUID] = [:]
+            for resource in coordinator.resourceRooms.sessions {
+                sessionIDByName[resource.name] = resource.id
             }
-            if let originWindowID, let routeWindow = route.windowStableID {
-                return originWindowID == routeWindow
+            var paneUUIDBySessionAndPane: [String: UUID] = [:]
+            for pane in tmuxService.panes {
+                if let identity = pane.workspaceIdentity {
+                    sessionIDByName[pane.sessionName] = sessionIDByName[pane.sessionName] ?? identity.sessionID
+                    paneUUIDBySessionAndPane["\(pane.sessionName):\(pane.paneId)"] = identity.paneID
+                }
             }
-            return true
-        }
-        for (_, tab) in tabs.directoryTabs.sorted(by: { $0.key.uuidString < $1.key.uuidString })
-            where matchesPane(tab.sourcePaneID, nil) {
-            items.append(WorkspaceRoomCompanionTabItem(
-                selection: .file(tab.id),
-                title: tab.title.isEmpty ? "Files" : tab.title,
-                kind: .files
-            ))
-        }
-        for tab in tabs.openFileTabs {
-            let originWindowID: String? = switch tab.origin {
-            case let .terminalWindow(windowID),
-                 let .gitTab(windowId: windowID):
-                windowID
-            case nil:
-                nil
+            for pane in windowManager.paneStates.values {
+                if let identity = pane.workspaceIdentity {
+                    sessionIDByName[pane.sessionName] = sessionIDByName[pane.sessionName] ?? identity.sessionID
+                    paneUUIDBySessionAndPane["\(pane.sessionName):\(pane.paneId)"] = paneUUIDBySessionAndPane["\(pane.sessionName):\(pane.paneId)"] ?? identity.paneID
+                }
             }
-            guard matchesPane(nil, originWindowID) else { continue }
-            items.append(WorkspaceRoomCompanionTabItem(
-                selection: .file(tab.id),
-                title: tab.name.isEmpty ? "File" : tab.name,
-                kind: .files
-            ))
+            func localPaneUUID(sessionName: String, paneID: String?) -> UUID? {
+                guard let paneID, !paneID.isEmpty else { return nil }
+                return paneUUIDBySessionAndPane["\(sessionName):\(paneID)"]
+            }
+
+            for file in coordinator.hostFileTabs.tabs {
+                guard let sessionID = file.resourceSessionID ?? sessionIDByName[file.sessionName] else { continue }
+                let title = roomFileTabsStates[file.sessionName]?.directoryTabs[file.id]?.title
+                    ?? URL(fileURLWithPath: file.initialDirectory).lastPathComponent
+                candidates.append(.init(
+                    id: WorkspaceRoomResourceTabID(hostID: localHostID, sessionID: sessionID, kind: .files, tabID: file.id),
+                    pairID: nil,
+                    hostDisplayName: localHostName,
+                    sessionName: file.sessionName,
+                    title: title.isEmpty ? "Files" : title,
+                    sourcePaneID: file.sourcePaneID,
+                    sourcePaneUUID: localPaneUUID(sessionName: file.sessionName, paneID: file.sourcePaneID),
+                    sourceRoomID: file.sourceRoomID,
+                    isPrivate: false
+                ))
+            }
+            for browser in coordinator.agentBrowser.sharedBrowserTabs {
+                guard let sessionID = browser.resourceSessionID ?? sessionIDByName[browser.sessionName] else { continue }
+                candidates.append(.init(
+                    id: WorkspaceRoomResourceTabID(hostID: localHostID, sessionID: sessionID, kind: .browser, tabID: browser.id),
+                    pairID: nil,
+                    hostDisplayName: localHostName,
+                    sessionName: browser.sessionName,
+                    title: browser.title.isEmpty ? "Browser" : browser.title,
+                    sourcePaneID: browser.sourcePaneID,
+                    sourcePaneUUID: localPaneUUID(sessionName: browser.sessionName, paneID: browser.sourcePaneID),
+                    sourceRoomID: browser.sourceRoomID,
+                    isPrivate: false
+                ))
+            }
+            for simulator in coordinator.agentSimulator.sharedSimulatorTabs {
+                guard let sessionID = simulator.resourceSessionID ?? sessionIDByName[simulator.sessionName] else { continue }
+                candidates.append(.init(
+                    id: WorkspaceRoomResourceTabID(hostID: localHostID, sessionID: sessionID, kind: .simulator, tabID: simulator.id),
+                    pairID: nil,
+                    hostDisplayName: localHostName,
+                    sessionName: simulator.sessionName,
+                    title: simulator.title.isEmpty ? "Simulator" : simulator.title,
+                    sourcePaneID: simulator.sourcePaneID,
+                    sourcePaneUUID: localPaneUUID(sessionName: simulator.sessionName, paneID: simulator.sourcePaneID),
+                    sourceRoomID: simulator.sourceRoomID,
+                    isPrivate: false
+                ))
+            }
+            for (sessionName, tabs) in roomFileTabsStates.sorted(by: { $0.key < $1.key }) {
+                guard let sessionID = sessionIDByName[sessionName] else { continue }
+                for (_, dirTab) in tabs.directoryTabs.sorted(by: { $0.key.uuidString < $1.key.uuidString })
+                    where dirTab.hostTab == nil {
+                    candidates.append(.init(
+                        id: WorkspaceRoomResourceTabID(hostID: localHostID, sessionID: sessionID, kind: .files, tabID: dirTab.id),
+                        pairID: nil,
+                        hostDisplayName: localHostName,
+                        sessionName: sessionName,
+                        title: dirTab.title.isEmpty ? "Files" : dirTab.title,
+                        sourcePaneID: dirTab.sourcePaneID,
+                        sourcePaneUUID: localPaneUUID(sessionName: sessionName, paneID: dirTab.sourcePaneID),
+                        sourceRoomID: dirTab.sourceRoomID,
+                        isPrivate: true
+                    ))
+                }
+                for fileTab in tabs.openFileTabs where tabs.directoryTabs[fileTab.id] == nil {
+                    let frozenPaneUUID = fileTab.sourcePaneUUID ?? localPaneUUID(sessionName: sessionName, paneID: fileTab.sourcePaneID)
+                    candidates.append(.init(
+                        id: WorkspaceRoomResourceTabID(hostID: localHostID, sessionID: sessionID, kind: .files, tabID: fileTab.id),
+                        pairID: nil,
+                        hostDisplayName: localHostName,
+                        sessionName: sessionName,
+                        title: fileTab.name.isEmpty ? "File" : fileTab.name,
+                        sourcePaneID: fileTab.sourcePaneID,
+                        sourcePaneUUID: frozenPaneUUID,
+                        sourceRoomID: fileTab.sourceRoomID,
+                        isPrivate: true
+                    ))
+                }
+                for browserTab in tabs.openBrowserTabs where !browserTab.isTransient {
+                    let paneID = browserTab.sourcePaneID
+                    candidates.append(.init(
+                        id: WorkspaceRoomResourceTabID(hostID: localHostID, sessionID: sessionID, kind: .browser, tabID: browserTab.id),
+                        pairID: nil,
+                        hostDisplayName: localHostName,
+                        sessionName: sessionName,
+                        title: browserTab.tabLabel.isEmpty ? "Browser" : browserTab.tabLabel,
+                        sourcePaneID: paneID,
+                        sourcePaneUUID: localPaneUUID(sessionName: sessionName, paneID: paneID),
+                        sourceRoomID: browserTab.sourceRoomID,
+                        isPrivate: true
+                    ))
+                }
+            }
         }
-        for tab in tabs.openBrowserTabs where matchesPane(tab.sourcePaneID, tab.originWindowId) {
-            let isSim = tab.isSimulator || tabs.simulatorStates[tab.id] != nil || tabs.remoteSimulatorTabs[tab.id] != nil
-            items.append(WorkspaceRoomCompanionTabItem(
-                selection: isSim ? .simulator(tab.id) : .browser(tab.id),
-                title: tab.tabLabel.isEmpty ? (isSim ? "Simulator" : "Browser") : tab.tabLabel,
-                kind: isSim ? .simulator : .browser
-            ))
+
+        // 2. Paired Remote Hosts (only allowed & connected Hosts).
+        for host in settings.pairedHosts where coordinator.workspaceRoomStore.allowsRemoteHost(pairID: host.id) {
+            guard
+                let connection = coordinator.viewerConnectionManager?.connection(for: host.id),
+                connection.isHostConnected,
+                let remoteHostID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[host.id]?.scope.hostID else {
+                continue
+            }
+            let client = connection.relayClient
+            var sessionIDByName: [String: UUID] = [:]
+            for resource in coordinator.remoteRoomStore?.resourceRoomsByHost[host.id] ?? [] {
+                sessionIDByName[resource.name] = resource.id
+            }
+            var paneUUIDBySessionAndPane: [String: UUID] = [:]
+            for window in coordinator.remoteRoomStore?.windows(for: host.id) ?? [] {
+                for pane in window.panes {
+                    if let identity = pane.workspaceIdentity {
+                        sessionIDByName[pane.sessionName] = sessionIDByName[pane.sessionName] ?? identity.sessionID
+                        paneUUIDBySessionAndPane["\(pane.sessionName):\(pane.paneId)"] = identity.paneID
+                    }
+                }
+            }
+            func remotePaneUUID(sessionName: String, paneID: String?) -> UUID? {
+                guard let paneID, !paneID.isEmpty else { return nil }
+                return paneUUIDBySessionAndPane["\(sessionName):\(paneID)"]
+            }
+
+            for file in client.fileTabs {
+                guard let sessionID = file.resourceSessionID ?? sessionIDByName[file.sessionName] else { continue }
+                let key = remoteTabsKey(hostId: host.id, sessionName: file.sessionName)
+                let title = remoteRoomTabsStates[key]?.directoryTabs[file.id]?.title
+                    ?? URL(fileURLWithPath: file.initialDirectory).lastPathComponent
+                candidates.append(.init(
+                    id: WorkspaceRoomResourceTabID(hostID: remoteHostID, sessionID: sessionID, kind: .files, tabID: file.id),
+                    pairID: host.id,
+                    hostDisplayName: host.displayName,
+                    sessionName: file.sessionName,
+                    title: title.isEmpty ? "Files" : title,
+                    sourcePaneID: file.sourcePaneID,
+                    sourcePaneUUID: remotePaneUUID(sessionName: file.sessionName, paneID: file.sourcePaneID),
+                    sourceRoomID: file.sourceRoomID,
+                    isPrivate: false
+                ))
+            }
+            for browser in client.browserTabs {
+                guard let sessionID = browser.resourceSessionID ?? sessionIDByName[browser.sessionName] else { continue }
+                candidates.append(.init(
+                    id: WorkspaceRoomResourceTabID(hostID: remoteHostID, sessionID: sessionID, kind: .browser, tabID: browser.id),
+                    pairID: host.id,
+                    hostDisplayName: host.displayName,
+                    sessionName: browser.sessionName,
+                    title: browser.title.isEmpty ? "Browser" : browser.title,
+                    sourcePaneID: browser.sourcePaneID,
+                    sourcePaneUUID: remotePaneUUID(sessionName: browser.sessionName, paneID: browser.sourcePaneID),
+                    sourceRoomID: browser.sourceRoomID,
+                    isPrivate: false
+                ))
+            }
+            for simulator in client.simulatorTabs {
+                guard let sessionID = simulator.resourceSessionID ?? sessionIDByName[simulator.sessionName] else { continue }
+                candidates.append(.init(
+                    id: WorkspaceRoomResourceTabID(hostID: remoteHostID, sessionID: sessionID, kind: .simulator, tabID: simulator.id),
+                    pairID: host.id,
+                    hostDisplayName: host.displayName,
+                    sessionName: simulator.sessionName,
+                    title: simulator.title.isEmpty ? "Simulator" : simulator.title,
+                    sourcePaneID: simulator.sourcePaneID,
+                    sourcePaneUUID: remotePaneUUID(sessionName: simulator.sessionName, paneID: simulator.sourcePaneID),
+                    sourceRoomID: simulator.sourceRoomID,
+                    isPrivate: false
+                ))
+            }
+            for (key, tabs) in remoteRoomTabsStates
+                .filter({ $0.key.hostId == host.id })
+                .sorted(by: { $0.key.sessionName < $1.key.sessionName }) {
+                let sessionName = key.sessionName
+                guard let sessionID = sessionIDByName[sessionName] else { continue }
+                for browserTab in tabs.openBrowserTabs where !browserTab.isTransient {
+                    let paneID = browserTab.sourcePaneID
+                    candidates.append(.init(
+                        id: WorkspaceRoomResourceTabID(hostID: remoteHostID, sessionID: sessionID, kind: .browser, tabID: browserTab.id),
+                        pairID: host.id,
+                        hostDisplayName: host.displayName,
+                        sessionName: sessionName,
+                        title: browserTab.tabLabel.isEmpty ? "Browser" : browserTab.tabLabel,
+                        sourcePaneID: paneID,
+                        sourcePaneUUID: remotePaneUUID(sessionName: sessionName, paneID: paneID),
+                        sourceRoomID: browserTab.sourceRoomID,
+                        isPrivate: true
+                    ))
+                }
+            }
         }
-        return items
+
+        return WorkspaceRoomTabAggregator.aggregate(room: room, routes: routes, candidates: candidates)
     }
 
-    private func latestWorkspaceRoomCompanion(for route: WorkspaceRoomPaneRoute) -> WorkspaceRoomCompanionSelection? {
-        guard let tabs = workspaceRoomTabsState(for: route) else { return nil }
-        if let fileID = tabs.selectedFileTabId {
-            return .file(fileID)
+    private func workspaceRoomResourceTabActions(for entry: WorkspaceRoomResourceEntry) -> ResourceTabActions? {
+        if let pairID = entry.pairID {
+            guard
+                let client = coordinator.viewerConnectionManager?.connection(for: pairID)?.relayClient,
+                client.hostSupportsIndependentResources else { return nil }
+            return .init { try await ResourceTabClient.request($0, client: client) }
         }
-        if let browserID = tabs.selectedBrowserTabId {
-            let isSim = tabs.simulatorStates[browserID] != nil || tabs.remoteSimulatorTabs[browserID] != nil
-            return isSim ? .simulator(browserID) : .browser(browserID)
-        }
-        return nil
+        return .init { try await coordinator.handleResourceTab($0) }
     }
 
-    private func openWorkspaceRoomCompanion(
-        for route: WorkspaceRoomPaneRoute,
-        kind: WorkspaceRoomCompanionTabKind
-    ) -> WorkspaceRoomCompanionSelection? {
-        guard let sessionName = route.sessionName else { return nil }
-        let resourceKind: ResourceTabKind = switch kind {
-        case .files: .files
-        case .browser: .browser
-        case .simulator: .simulator
+    private func workspaceRoomBrowserAnnotationContext(
+        for entry: WorkspaceRoomResourceEntry,
+        room: WorkspaceRoom,
+        routes: [WorkspaceRoomPaneRoute]
+    ) -> BrowserAnnotationContext? {
+        if let pairID = entry.pairID {
+            guard let client = coordinator.viewerConnectionManager?.connection(for: pairID)?.relayClient else { return nil }
+            let targets = coordinator.remoteRoomStore?.agentImageTargets(forHost: pairID, sessionName: entry.sessionName) ?? []
+            return .remote(targets: targets, client: client) { target in
+                if let match = routes.first(where: { $0.pairID == pairID && $0.tmuxPaneID == target.paneID }) {
+                    roomWorkbenchRegistry.state(for: room.id).selectTab(.agent(match.agentID))
+                }
+            }
         }
-        openIndependentResource(
-            resourceKind,
-            hostID: route.pairID,
-            sessionName: sessionName,
-            expectedSessionID: route.directorySessionID
+        let targets = windowManager.agentImageTargets(forSession: entry.sessionName)
+        return BrowserAnnotationContext(targets: targets) { image, target in
+            try await coordinator.insertBrowserImage(image, target: target)
+        } didSend: { target in
+            if let match = routes.first(where: { $0.pairID == nil && $0.tmuxPaneID == target.paneID }) {
+                roomWorkbenchRegistry.state(for: room.id).selectTab(.agent(match.agentID))
+            }
+        }
+    }
+
+    private func activeWorkspaceRoomNavigationContext() -> (
+        room: WorkspaceRoom,
+        routes: [WorkspaceRoomPaneRoute],
+        resources: [WorkspaceRoomResourceEntry],
+        strip: WorkspaceRoomTabStrip,
+        state: WorkspaceRoomWorkbenchState
+    )? {
+        guard
+            !isPresentingRoomPicker,
+            let roomID = activeWorkspaceRoomID,
+            let room = coordinator.workspaceRoomStore.room(id: roomID) else { return nil }
+        let routes = MacWorkspaceRoomRouteResolver.routes(
+            for: room,
+            coordinator: coordinator,
+            tmuxService: tmuxService,
+            windowManager: windowManager,
+            settings: settings
         )
-        return latestWorkspaceRoomCompanion(for: route)
+        let resources = workspaceRoomResources(for: room, routes: routes)
+        let strip = WorkspaceRoomTabStrip(routes: routes, resources: resources, layout: room.tabLayout)
+        return (room, routes, resources, strip, roomWorkbenchRegistry.state(for: roomID))
     }
 
-    private func closeWorkspaceRoomCompanion(
-        for route: WorkspaceRoomPaneRoute,
-        selection: WorkspaceRoomCompanionSelection
+    private var activeWorkspaceRoomNavigableTabCount: Int {
+        activeWorkspaceRoomNavigationContext()?.strip.entries.count ?? 0
+    }
+
+    private var canSelectAdjacentWorkspaceRoomTab: Bool {
+        guard let ctx = activeWorkspaceRoomNavigationContext() else { return false }
+        return ctx.strip.entries.flatMap(\.tabs).count > 1
+    }
+
+    private func selectWorkspaceRoomTab(at index: Int) {
+        guard let ctx = activeWorkspaceRoomNavigationContext(), ctx.strip.entries.indices.contains(index) else { return }
+        let entry = ctx.strip.entries[index]
+        let activeTab = ctx.state.activeTab(in: ctx.routes, resources: ctx.resources)
+        let target: WorkspaceRoomTabID? = switch entry {
+        case let .tab(tab): tab
+        case let .group(groupID, members):
+            RoomTabEntry.titleMember(
+                in: members,
+                selected: activeTab,
+                lastSelected: ctx.state.lastSelectedGroupTabs[groupID]
+            ) ?? members.first
+        }
+        guard let target else { return }
+        ctx.state.selectTab(target)
+    }
+
+    private func selectAdjacentWorkspaceRoomTab(direction: Int) {
+        guard
+            let ctx = activeWorkspaceRoomNavigationContext(),
+            let activeTab = ctx.state.activeTab(in: ctx.routes, resources: ctx.resources) else { return }
+        let resourcesByID = Dictionary(uniqueKeysWithValues: ctx.resources.map { ($0.id, $0) })
+        let liveRouteIDs = Set(ctx.routes.filter(\.isOnline).map(\.agentID))
+        let destination = RoomTabEntry.navigationDestination(
+            from: activeTab,
+            in: ctx.strip.entries,
+            direction: direction,
+            sourcePane: { tab in
+                guard
+                    case let .resource(ref) = tab,
+                    let sourceAgentID = resourcesByID[ref]?.sourceAgentID,
+                    liveRouteIDs.contains(sourceAgentID) else { return nil }
+                return "\(sourceAgentID.hostID.uuidString):\(sourceAgentID.paneID.uuidString)"
+            }
+        )
+        switch destination {
+        case let .tab(next):
+            ctx.state.selectTab(next)
+        case let .sourcePane(encoded):
+            let parts = encoded.split(separator: ":", maxSplits: 1)
+            if
+                parts.count == 2,
+                let hostID = UUID(uuidString: String(parts[0])),
+                let paneID = UUID(uuidString: String(parts[1])) {
+                ctx.state.selectTab(.agent(AgentID(hostID: hostID, paneID: paneID)))
+            }
+        case nil:
+            break
+        }
+    }
+
+    private struct WorkspaceRoomSelectionSnapshot: Equatable {
+        let activeRoomID: UUID?
+        let selectedLeftTab: WorkspaceRoomTabID?
+        let selectedRightTab: WorkspaceRoomTabID?
+        let focusedSide: WorkspaceRoomWorkbenchState.SplitSide
+    }
+
+    private struct WorkspaceRoomPendingFileLink: Equatable {
+        let id = UUID()
+        let request: TerminalFileLinkRequest
+        let roomID: UUID
+        let hostID: UUID
+        let agentPaneUUID: UUID
+        let pairID: String?
+        let sessionName: String
+        let sessionID: UUID?
+        let initialSelection: WorkspaceRoomSelectionSnapshot
+    }
+
+    private func workspaceRoomSelectionSnapshot(for roomID: UUID) -> WorkspaceRoomSelectionSnapshot {
+        let state = roomWorkbenchRegistry.state(for: roomID)
+        return WorkspaceRoomSelectionSnapshot(
+            activeRoomID: activeWorkspaceRoomID,
+            selectedLeftTab: state.selectedLeftTab,
+            selectedRightTab: state.selectedRightTab,
+            focusedSide: state.focusedSide
+        )
+    }
+
+    private func openWorkspaceRoomResource(
+        kind: ResourceTabKind,
+        room: WorkspaceRoom,
+        route: WorkspaceRoomPaneRoute,
+        onOpened: @escaping (WorkspaceRoomTabID) -> Void
     ) {
         guard let sessionName = route.sessionName else { return }
-        switch selection {
-        case .terminal:
-            return
-        case let .file(id):
-            if let pairID = route.pairID {
-                closeRemoteFileTab(id, hostID: pairID, sessionName: sessionName)
-            } else {
-                closeOpenFileTab(id, sessionName: sessionName)
+        let resolvedSessionID: UUID? = {
+            if let existing = route.directorySessionID {
+                return existing
             }
-        case let .browser(id),
-             let .simulator(id):
             if let pairID = route.pairID {
-                closeRemoteBrowserTab(id, hostId: pairID, sessionName: sessionName)
+                return coordinator.remoteRoomStore?.resourceRoomsByHost[pairID]?.first(where: { $0.name == sessionName })?.id
+            }
+            return coordinator.resourceRooms.sessions.first(where: { $0.name == sessionName })?.id
+        }()
+        openIndependentResource(
+            kind,
+            hostID: route.pairID,
+            sessionName: sessionName,
+            expectedSessionID: resolvedSessionID,
+            sourceRoomID: room.id
+        ) { openedID, returnedSessionID in
+            let fallbackSessionID: UUID? = if let pairID = route.pairID {
+                coordinator.remoteRoomStore?.resourceRoomsByHost[pairID]?.first(where: { $0.name == sessionName })?.id
             } else {
-                closeBrowserTab(id, sessionName: sessionName)
+                coordinator.resourceRooms.sessions.first(where: { $0.name == sessionName })?.id
+            }
+            guard let sessionID = returnedSessionID ?? resolvedSessionID ?? fallbackSessionID else {
+                return
+            }
+            onOpened(.resource(.init(hostID: route.hostID, sessionID: sessionID, kind: kind, tabID: openedID)))
+        }
+    }
+
+    private func closeWorkspaceRoomResource(_ entry: WorkspaceRoomResourceEntry) {
+        if let pairID = entry.pairID {
+            let key = remoteTabsKey(hostId: pairID, sessionName: entry.sessionName)
+            switch entry.kind {
+            case .files:
+                if remoteRoomTabsStates[key]?.directoryTabs[entry.tabID] != nil {
+                    closeRemoteFileTab(entry.tabID, hostID: pairID, sessionName: entry.sessionName)
+                } else {
+                    Task {
+                        do {
+                            try await HostFileTabClient.close(
+                                connection: coordinator.viewerConnectionManager?.connection(for: pairID),
+                                id: entry.tabID
+                            )
+                            if let values = coordinator.viewerConnectionManager?.connection(for: pairID)?.relayClient.fileTabs {
+                                syncHostFiles(hostID: pairID, descriptors: values)
+                            }
+                        } catch {
+                            attachError = "Cannot close Host Files: \(error.localizedDescription)"
+                        }
+                    }
+                }
+            case .browser:
+                if remoteRoomTabsStates[key]?.openBrowserTabs.contains(where: { $0.id == entry.tabID }) == true {
+                    closeRemoteBrowserTab(entry.tabID, hostId: pairID, sessionName: entry.sessionName)
+                } else if
+                    let client = coordinator.viewerConnectionManager?.connection(for: pairID)?.relayClient,
+                    let tab = client.browserTabs.first(where: { $0.id == entry.tabID }) {
+                    Task {
+                        do {
+                            try await RemoteBrowserSession.close(tab: tab, client: client)
+                        } catch {
+                            attachError = error.localizedDescription
+                        }
+                    }
+                }
+            case .simulator:
+                break
+            }
+        } else {
+            switch entry.kind {
+            case .files:
+                if roomFileTabsStates[entry.sessionName]?.openFileTabs.contains(where: { $0.id == entry.tabID }) == true {
+                    closeOpenFileTab(entry.tabID, sessionName: entry.sessionName)
+                } else {
+                    coordinator.hostFileTabs.close(entry.tabID)
+                }
+            case .browser:
+                if roomFileTabsStates[entry.sessionName]?.openBrowserTabs.contains(where: { $0.id == entry.tabID }) == true {
+                    closeBrowserTab(entry.tabID, sessionName: entry.sessionName)
+                } else if let state = coordinator.agentBrowser.tabs.values.first(where: { $0.id == entry.tabID }) {
+                    coordinator.agentBrowser.close(state)
+                }
+            case .simulator:
+                if roomFileTabsStates[entry.sessionName]?.openBrowserTabs.contains(where: { $0.id == entry.tabID }) == true {
+                    closeBrowserTab(entry.tabID, sessionName: entry.sessionName)
+                }
             }
         }
     }
 
-    private func workspaceRoomCompanionContent(
-        for route: WorkspaceRoomPaneRoute,
-        selection: WorkspaceRoomCompanionSelection
+    private func workspaceRoomResourceContent(
+        for entry: WorkspaceRoomResourceEntry,
+        room: WorkspaceRoom,
+        routes: [WorkspaceRoomPaneRoute]
     ) -> AnyView {
-        guard let sessionName = route.sessionName, let tabs = workspaceRoomTabsState(for: route) else {
-            return AnyView(EmptyView())
-        }
-        if route.host == .local {
-            let window = route.tmuxPaneID.flatMap { paneID in
+        let annotationContext = workspaceRoomBrowserAnnotationContext(for: entry, room: room, routes: routes)
+        let actions = workspaceRoomResourceTabActions(for: entry)
+        let content: AnyView
+        if let pairID = entry.pairID {
+            guard let connection = coordinator.viewerConnectionManager?.connection(for: pairID) else {
+                return AnyView(ContentUnavailableView("Host Disconnected", symbol: .wifiSlash, description: "\(entry.hostDisplayName) is currently offline."))
+            }
+            let key = remoteTabsKey(hostId: pairID, sessionName: entry.sessionName)
+            let remote = RemoteRoomSelection(hostId: pairID, hostName: entry.hostDisplayName, sessionName: entry.sessionName)
+            switch entry.kind {
+            case .files:
+                if let tab = remoteRoomTabsStates[key]?.directoryTabs[entry.tabID] {
+                    content = AnyView(remoteFilesContent(tab, remote: remote, connection: connection).id(entry.id))
+                } else if let descriptor = connection.relayClient.fileTabs.first(where: { $0.id == entry.tabID }) {
+                    let tabs = tabStore.tabs(hostID: pairID, session: entry.sessionName)
+                    let tab = tabs.directoryTabs[descriptor.id] ?? FileBrowserTab(hostTab: descriptor)
+                    if tabs.directoryTabs[descriptor.id] == nil {
+                        tabs.directoryTabs[descriptor.id] = tab
+                        tabs.openFileTabs.append(.init(id: descriptor.id, path: descriptor.initialDirectory, directoryPath: descriptor.initialDirectory, isDirectory: true))
+                    }
+                    content = AnyView(remoteFilesContent(tab, remote: remote, connection: connection).id(entry.id))
+                } else {
+                    content = AnyView(ContentUnavailableView("Resource Unavailable", symbol: .exclamationmarkTriangle, description: "This linked resource is no longer open."))
+                }
+            case .simulator:
+                if let tab = remoteRoomTabsStates[key]?.remoteSimulatorTabs[entry.tabID]
+                    ?? connection.relayClient.simulatorTabs.first(where: { $0.id == entry.tabID }) {
+                    content = AnyView(RemoteSimulatorView(tab: tab, client: connection.relayClient).id(entry.id))
+                } else {
+                    content = AnyView(ContentUnavailableView("Resource Unavailable", symbol: .exclamationmarkTriangle, description: "This linked resource is no longer open."))
+                }
+            case .browser:
+                if let tab = remoteRoomTabsStates[key]?.remoteBrowserTabs[entry.tabID]
+                    ?? connection.relayClient.browserTabs.first(where: { $0.id == entry.tabID }) {
+                    content = AnyView(
+                        RemoteBrowserView(tab: tab, client: connection.relayClient, onOpenFile: { path in
+                            openIndependentResource(
+                                .files,
+                                hostID: pairID,
+                                sessionName: entry.sessionName,
+                                location: (path as NSString).deletingLastPathComponent,
+                                selectedFile: path,
+                                expectedSessionID: entry.id.sessionID,
+                                sourceRoomID: room.id,
+                                onOpened: { openedID, returnedSessionID in
+                                    let sessionID = returnedSessionID ?? entry.id.sessionID
+                                    roomWorkbenchRegistry.state(for: room.id).selectTab(
+                                        .resource(.init(hostID: entry.id.hostID, sessionID: sessionID, kind: .files, tabID: openedID))
+                                    )
+                                }
+                            )
+                        }) { opened in
+                            claimBrowser(opened.id, hostID: pairID, session: entry.sessionName, windowID: opened.windowID)
+                            syncHostBrowserTabs(hostId: pairID, sessionName: entry.sessionName, client: connection.relayClient)
+                            let sessionID = opened.resourceSessionID ?? entry.id.sessionID
+                            roomWorkbenchRegistry.state(for: room.id).selectTab(
+                                .resource(.init(hostID: entry.id.hostID, sessionID: sessionID, kind: .browser, tabID: opened.id))
+                            )
+                        }
+                        .id(entry.id)
+                    )
+                } else if let state = remoteRoomTabsStates[key]?.agentBrowserStates[entry.tabID] {
+                    content = AnyView(AgentBrowserTabContentView(state: state, workspaceID: agentBrowserWorkspace.id).id(entry.id))
+                } else if
+                    let tabs = remoteRoomTabsStates[key],
+                    let tab = tabs.openBrowserTabs.first(where: { $0.id == entry.tabID }),
+                    let browserState = tabs.browserStates[entry.tabID] {
+                    content = AnyView(
+                        BrowserTabContentView(
+                            state: browserState,
+                            onTitleChange: { updateRemoteBrowserTabTitle(tabId: entry.tabID, hostId: pairID, sessionName: entry.sessionName, title: $0) },
+                            onURLChange: { updateRemoteBrowserTabURL(tabId: entry.tabID, hostId: pairID, sessionName: entry.sessionName, url: $0) },
+                            onRequestNewTab: { newURL in
+                                openRemoteBrowserTab(
+                                    url: newURL,
+                                    hostId: pairID,
+                                    sessionName: entry.sessionName,
+                                    originWindowId: tab.originWindowId,
+                                    parentTabId: tab.id,
+                                    sourceRoomID: tab.sourceRoomID ?? room.id
+                                )
+                                if let newID = remoteRoomTabsStates[key]?.selectedBrowserTabId {
+                                    roomWorkbenchRegistry.state(for: room.id).selectTab(
+                                        .resource(.init(hostID: entry.id.hostID, sessionID: entry.id.sessionID, kind: .browser, tabID: newID))
+                                    )
+                                }
+                            },
+                            onRequestClose: { closeRemoteBrowserTab(entry.tabID, hostId: pairID, sessionName: entry.sessionName) }
+                        )
+                        .id(entry.id)
+                    )
+                } else {
+                    content = AnyView(ContentUnavailableView("Resource Unavailable", symbol: .exclamationmarkTriangle, description: "This linked resource is no longer open."))
+                }
+            }
+        } else {
+            let tabs = roomFileTabsStates[entry.sessionName]
+            let sourceWindow = entry.sourcePaneID.flatMap { paneID in
                 tmuxService.windows.first { $0.panes.contains { $0.paneId == paneID } }
             }
-            switch selection {
-            case .terminal:
-                return AnyView(EmptyView())
-            case let .file(id):
-                if let tab = tabs.directoryTabs[id] {
-                    return AnyView(
+            switch entry.kind {
+            case .files:
+                if let tab = tabs?.directoryTabs[entry.tabID] {
+                    content = AnyView(
                         WorkspaceFileBrowserView(
                             tab: tab,
                             source: .local(paneID: tab.sourcePaneID, tmux: tmuxService, windows: windowManager) { operation in
@@ -8113,99 +8613,81 @@ public struct MainView: View {
                                 )
                             }
                         )
-                        .id(tab.id)
+                        .id(entry.id)
                     )
+                } else if let descriptor = coordinator.hostFileTabs.tabs.first(where: { $0.id == entry.tabID }) {
+                    let targetTabs = tabStore.tabs(hostID: nil, session: entry.sessionName)
+                    let tab = targetTabs.directoryTabs[descriptor.id] ?? FileBrowserTab(hostTab: descriptor)
+                    if targetTabs.directoryTabs[descriptor.id] == nil {
+                        targetTabs.directoryTabs[descriptor.id] = tab
+                        targetTabs.openFileTabs.append(.init(id: descriptor.id, path: descriptor.initialDirectory, directoryPath: descriptor.initialDirectory, isDirectory: true))
+                    }
+                    content = AnyView(
+                        WorkspaceFileBrowserView(
+                            tab: tab,
+                            source: .local(paneID: tab.sourcePaneID, tmux: tmuxService, windows: windowManager) { operation in
+                                guard AppCoordinator.isFileBrowserUserInteraction(operation) else { return }
+                                coordinator.recordFileBrowserUserInteraction(
+                                    paneID: tab.sourcePaneID,
+                                    resourceSessionID: tab.hostTab?.resourceSessionID
+                                )
+                            }
+                        )
+                        .id(entry.id)
+                    )
+                } else if let tabs, let tab = tabs.openFileTabs.first(where: { $0.id == entry.tabID }) {
+                    content = AnyView(OpenFileTabContentView(tab: tab, sessionTabs: tabs).id(entry.id))
+                } else {
+                    content = AnyView(ContentUnavailableView("Resource Unavailable", symbol: .exclamationmarkTriangle, description: "This linked resource is no longer open."))
                 }
-                if let tab = tabs.openFileTabs.first(where: { $0.id == id }) {
-                    return AnyView(OpenFileTabContentView(tab: tab, sessionTabs: tabs).id(tab.id))
+            case .simulator:
+                if let state = tabs?.simulatorStates[entry.tabID] {
+                    content = AnyView(SimulatorTabContentView(state: state, workspaceID: simulatorWorkspace.id).id(entry.id))
+                } else {
+                    content = AnyView(ContentUnavailableView("Resource Unavailable", symbol: .exclamationmarkTriangle, description: "This linked resource is no longer open."))
                 }
-            case let .simulator(id):
-                if let state = tabs.simulatorStates[id] {
-                    return AnyView(SimulatorTabContentView(state: state, workspaceID: simulatorWorkspace.id).id(id))
-                }
-            case let .browser(id):
-                if let state = tabs.agentBrowserStates[id] {
-                    return AnyView(AgentBrowserTabContentView(state: state, workspaceID: agentBrowserWorkspace.id).id(id))
-                }
-                if
-                    let tab = tabs.openBrowserTabs.first(where: { $0.id == id }),
-                    let browserState = tabs.browserStates[id] {
-                    return AnyView(
+            case .browser:
+                if let state = tabs?.agentBrowserStates[entry.tabID]
+                    ?? coordinator.agentBrowser.tabs.values.first(where: { $0.id == entry.tabID }) {
+                    content = AnyView(AgentBrowserTabContentView(state: state, workspaceID: agentBrowserWorkspace.id).id(entry.id))
+                } else if
+                    let tabs,
+                    let tab = tabs.openBrowserTabs.first(where: { $0.id == entry.tabID }),
+                    let browserState = tabs.browserStates[entry.tabID] {
+                    content = AnyView(
                         BrowserTabContentView(
                             state: browserState,
-                            onTitleChange: { updateBrowserTabTitle(tabId: id, sessionName: sessionName, title: $0) },
-                            onURLChange: { updateBrowserTabURL(tabId: id, sessionName: sessionName, url: $0) },
+                            onTitleChange: { updateBrowserTabTitle(tabId: entry.tabID, sessionName: entry.sessionName, title: $0) },
+                            onURLChange: { updateBrowserTabURL(tabId: entry.tabID, sessionName: entry.sessionName, url: $0) },
                             onRequestNewTab: { newURL in
                                 openBrowserTab(
                                     url: newURL,
-                                    sessionName: sessionName,
-                                    windowId: window?.id ?? "",
+                                    sessionName: entry.sessionName,
+                                    windowId: sourceWindow?.id ?? "",
                                     originWindowId: tab.originWindowId,
-                                    parentTabId: tab.id
+                                    parentTabId: tab.id,
+                                    sourceRoomID: tab.sourceRoomID ?? room.id
                                 )
+                                if let newID = roomFileTabsStates[entry.sessionName]?.selectedBrowserTabId {
+                                    roomWorkbenchRegistry.state(for: room.id).selectTab(
+                                        .resource(.init(hostID: entry.id.hostID, sessionID: entry.id.sessionID, kind: .browser, tabID: newID))
+                                    )
+                                }
                             },
-                            onRequestClose: { closeBrowserTab(id, sessionName: sessionName) }
+                            onRequestClose: { closeBrowserTab(entry.tabID, sessionName: entry.sessionName) }
                         )
-                        .id(id)
+                        .id(entry.id)
                     )
-                }
-            }
-        } else if
-            let pairID = route.pairID,
-            let connection = coordinator.viewerConnectionManager?.connection(for: pairID) {
-            let remote = RemoteRoomSelection(hostId: pairID, hostName: route.hostDisplayName, sessionName: sessionName)
-            switch selection {
-            case .terminal:
-                return AnyView(EmptyView())
-            case let .file(id):
-                if let tab = tabs.directoryTabs[id] {
-                    return AnyView(remoteFilesContent(tab, remote: remote, connection: connection).id(tab.id))
-                }
-            case let .simulator(id):
-                if let tab = tabs.remoteSimulatorTabs[id] {
-                    return AnyView(RemoteSimulatorView(tab: tab, client: connection.relayClient).id("\(tab.id):\(tab.sessionName)"))
-                }
-            case let .browser(id):
-                if let tab = tabs.remoteBrowserTabs[id] {
-                    return AnyView(
-                        RemoteBrowserView(tab: tab, client: connection.relayClient, onOpenFile: { path in
-                            openIndependentResource(.files, hostID: pairID, sessionName: sessionName, location: (path as NSString).deletingLastPathComponent, selectedFile: path)
-                        }) { opened in
-                            claimBrowser(opened.id, hostID: pairID, session: sessionName, windowID: opened.windowID)
-                            syncHostBrowserTabs(hostId: pairID, sessionName: sessionName, client: connection.relayClient)
-                            selectRemoteBrowserTab(opened.id, hostId: pairID, sessionName: sessionName)
-                        }
-                        .id("\(tab.id):\(tab.sessionName)")
-                    )
-                }
-                if let state = tabs.agentBrowserStates[id] {
-                    return AnyView(AgentBrowserTabContentView(state: state, workspaceID: agentBrowserWorkspace.id).id(id))
-                }
-                if
-                    let tab = tabs.openBrowserTabs.first(where: { $0.id == id }),
-                    let browserState = tabs.browserStates[id] {
-                    return AnyView(
-                        BrowserTabContentView(
-                            state: browserState,
-                            onTitleChange: { updateRemoteBrowserTabTitle(tabId: id, hostId: pairID, sessionName: sessionName, title: $0) },
-                            onURLChange: { updateRemoteBrowserTabURL(tabId: id, hostId: pairID, sessionName: sessionName, url: $0) },
-                            onRequestNewTab: { newURL in
-                                openRemoteBrowserTab(
-                                    url: newURL,
-                                    hostId: pairID,
-                                    sessionName: sessionName,
-                                    originWindowId: tab.originWindowId,
-                                    parentTabId: tab.id
-                                )
-                            },
-                            onRequestClose: { closeRemoteBrowserTab(id, hostId: pairID, sessionName: sessionName) }
-                        )
-                        .id("room-remote-\(id)")
-                    )
+                } else {
+                    content = AnyView(ContentUnavailableView("Resource Unavailable", symbol: .exclamationmarkTriangle, description: "This linked resource is no longer open."))
                 }
             }
         }
-        return AnyView(ContentUnavailableView("Resource Unavailable", symbol: .exclamationmarkTriangle, description: "This linked resource is no longer open."))
+        return AnyView(
+            content
+                .environment(\.browserAnnotationContext, annotationContext)
+                .environment(\.resourceTabActions, actions)
+        )
     }
 
     @ViewBuilder
@@ -8303,7 +8785,9 @@ public struct MainView: View {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .flatMap { $0.isEmpty ? nil : HostDirectoryPath.canonicalize($0) }
             eligibleRooms = options.rooms.filter { room in
-                if room.id == options.source.sessionID { return true }
+                if room.id == options.source.sessionID {
+                    return true
+                }
                 guard let sourceCanonical else { return false }
                 let trimmed = room.directory.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return false }
@@ -8316,7 +8800,9 @@ public struct MainView: View {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let normalizedSource = rawSourceDir.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).standardizedFileURL.path }
             eligibleRooms = options.rooms.filter { room in
-                if room.id == options.source.sessionID { return true }
+                if room.id == options.source.sessionID {
+                    return true
+                }
                 guard let normalizedSource else { return false }
                 let trimmed = room.directory.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return false }
@@ -8332,12 +8818,12 @@ public struct MainView: View {
             }
         }
         items.append(.divider)
-        items.append(.button(title: "New Room…", symbol: .plus) {
+        items.append(.button(title: "New Folder Session…", symbol: .folderBadgePlus) {
             moveAgentTabToRoom(options, pairID: pairID, roomID: nil)
         })
         items.append(.divider)
         items.append(.button(title: options.explanation, isEnabled: false) { })
-        return .submenu(title: "Move to Room…", isEnabled: !movingAgentTab, items: items)
+        return .submenu(title: "Move to Folder…", isEnabled: !movingAgentTab, items: items)
     }
 
     private func moveAgentTab(_ request: MoveAgentTab, pairID: String?) {
@@ -8356,7 +8842,7 @@ public struct MainView: View {
                 guard
                     let pane, let identity = pane.workspaceIdentity,
                     request.matchesDestination(identity, name: pane.sessionName) else {
-                    throw TmuxError.commandFailed(message: "The Agent moved again. Check its current room.")
+                    throw TmuxError.commandFailed(message: "The Agent moved again. Check its current folder.")
                 }
                 let windows = coordinator.detachedWindows
                 if let target = DetachedTerminalTarget(hostID: pairID, windowID: pane.stableWindowId) {
@@ -8579,7 +9065,7 @@ public struct MainView: View {
                                 pane.paneId == paneID
                                     && (expectedRoutedServerID == nil || pane.workspaceIdentity?.serverID == expectedRoutedServerID)
                             }) else {
-                            throw ViewerRelayClientError.commandFailed("The directory changed while creating the terminal. Select the restored directory.")
+                            throw ViewerRelayClientError.commandFailed("The folder changed while creating the terminal. Select the restored folder.")
                         }
                     } else {
                         guard
@@ -8589,7 +9075,7 @@ public struct MainView: View {
                                 }
                                 return pane.workspaceIdentity?.sessionID == resourceID
                             }) else {
-                            throw ViewerRelayClientError.commandFailed("The room changed while creating the terminal. Select the restored room.")
+                            throw ViewerRelayClientError.commandFailed("The folder changed while creating the terminal. Select the restored folder.")
                         }
                     }
                     newWindowID = window.stableId
@@ -8664,7 +9150,16 @@ public struct MainView: View {
         guard let selected else { return false }
         let entries = tabs.tabStripEntries(order)
         return [-1, 1].contains { direction in
-            switch RoomTabEntry.navigationDestination(from: selected, in: entries, direction: direction) {
+            switch RoomTabEntry.navigationDestination(
+                from: selected,
+                in: entries,
+                direction: direction,
+                sourcePane: { tab in
+                    tabs.sourcePaneID(for: tab).flatMap { id in
+                        navigationSourcePanes.contains(where: { $0.paneId == id }) ? id : nil
+                    }
+                }
+            ) {
             case .tab: true
             case let .sourcePane(id): navigationSourcePanes.contains { $0.paneId == id }
             case nil: false
@@ -8820,7 +9315,14 @@ public struct MainView: View {
         coordinator.agentSimulator.register(simulatorWorkspace)
     }
 
-    private func fileLinkIsCurrent(_ request: TerminalFileLinkRequest, detachedRequestID: UUID?) -> Bool {
+    private func fileLinkIsCurrent(
+        _ request: TerminalFileLinkRequest,
+        detachedRequestID: UUID?,
+        roomLinkID: UUID? = nil
+    ) -> Bool {
+        if let roomLinkID {
+            return pendingRoomFileLink?.id == roomLinkID
+        }
         if let detachedRequestID {
             return coordinator.detachedWindows.mainRequest?.id == detachedRequestID
         }
@@ -9678,20 +10180,34 @@ public struct MainView: View {
     /// non-nil incoming origin overwrites the stored value — a tree/context-menu
     /// re-open carries no origin and must not silently clear the
     /// previously-recorded return target.
+    @discardableResult
     private func openFileInNewTab(
         path: String,
         directoryPath: String,
         sessionName: String,
         windowId: String,
-        origin: FileTabOrigin? = nil
-    ) {
+        origin: FileTabOrigin? = nil,
+        sourcePaneID: String? = nil,
+        sourcePaneUUID: UUID? = nil,
+        sourceRoomID: UUID? = nil
+    ) -> UUID {
         fileBrowserActiveWindowIds.insert(windowId)
         if fileBrowserStates[sessionName] == nil {
             fileBrowserStates[sessionName] = FileBrowserState()
         }
         let tabs = tabStore.tabs(hostID: nil, session: sessionName)
         tabs.isGitSelected = false
-        let existingIndex = tabs.openFileTabs.firstIndex { $0.path == path }
+        // Keep return-on-close navigation (`origin`) strictly separate from Agent/Room ownership.
+        // Only explicit terminal/Room callers pass `sourcePaneID` / `sourcePaneUUID` / `sourceRoomID`.
+        let resolvedPaneID = sourcePaneID
+        let resolvedPaneUUID = sourcePaneUUID ?? resolvedPaneID.flatMap { paneID in
+            windowManager.paneStates[paneID]?.workspaceIdentity?.paneID
+                ?? tmuxService.windows.first(where: { $0.sessionName == sessionName })?.panes.first(where: { $0.paneId == paneID })?.workspaceIdentity?.paneID
+        }
+        let existingIndex = tabs.openFileTabs.firstIndex { existing in
+            guard existing.path == path else { return false }
+            return existing.sourceRoomID == sourceRoomID && existing.sourcePaneUUID == resolvedPaneUUID
+        }
         let onRight = existingIndex.map { tabs.rightSide.contains(.file(tabs.openFileTabs[$0].id)) }
             ?? settings.alwaysOpenFilesInSplit
         tabStore.userDidSelectTab(hostID: nil, session: sessionName, onRight: onRight)
@@ -9705,7 +10221,14 @@ public struct MainView: View {
             id = tabs.openFileTabs[existingIndex].id
             selectionChanged = onRight ? tabs.selectedRight != .file(id) : tabs.selectedFileTabId != id
         } else {
-            let newTab = OpenFileTab(path: path, directoryPath: directoryPath, origin: origin)
+            let newTab = OpenFileTab(
+                path: path,
+                directoryPath: directoryPath,
+                origin: origin,
+                sourcePaneID: resolvedPaneID,
+                sourcePaneUUID: resolvedPaneUUID,
+                sourceRoomID: sourceRoomID
+            )
             tabs.openFileTabs.append(newTab)
             id = newTab.id
             selectionChanged = true
@@ -9720,14 +10243,21 @@ public struct MainView: View {
         }
         rememberFolderForOpenFile(.file(id), sessionName: sessionName, tabs: tabs, layoutChanged: selectionChanged)
         if let folder = resolveFolder(forSession: sessionName) {
-            mainTabStore.closedEditorPaths[sessionName]?[folder]?.remove(path)
+            let reopenedKey = LayoutSnapshotMapper.FileAttributionKey(
+                path: path,
+                sourceRoomID: sourceRoomID,
+                sourcePaneUUID: resolvedPaneUUID
+            )
+            mainTabStore.closedEditorPaths[sessionName]?[folder]?.remove(reopenedKey)
         }
+        return id
     }
 
     /// Bind resolution to the clicked pane, not whichever pane becomes focused later.
     private func openTerminalFile(
         _ request: TerminalFileLinkRequest, detachedRequestID: UUID? = nil,
-        requiredContext: RepositoryFileContext? = nil, requiredWorkspacePane: WorkspacePaneIdentity? = nil
+        requiredContext: RepositoryFileContext? = nil, requiredWorkspacePane: WorkspacePaneIdentity? = nil,
+        roomLink: WorkspaceRoomPendingFileLink? = nil
     ) async {
         let source: FileBrowserSource
         let sessionName: String
@@ -9736,7 +10266,51 @@ public struct MainView: View {
         let fileContext: RepositoryFileContext?
         let inputBinding: ViewerWorkspaceInputBinding?
         let expectedWorkspacePane: WorkspacePaneIdentity?
-        if let hostID = request.hostID {
+        if let roomLink {
+            guard request.hostID == roomLink.pairID else { return }
+            if let hostID = roomLink.pairID {
+                guard
+                    let roomStore = coordinator.remoteRoomStore,
+                    roomStore.workspaceCatalogsByHost[hostID]?.scope.hostID == roomLink.hostID else { return }
+                // Use the unfiltered remote window catalog matching MacWorkspaceRoomWorkbenchView;
+                // `remoteRoomWindows` excludes panes claimed by unified Rooms.
+                let windows = roomStore.windows(for: hostID).filter { $0.sessionName == roomLink.sessionName }
+                guard
+                    let window = windows.first(where: {
+                        $0.panes.contains {
+                            $0.paneId == request.paneID && $0.workspaceIdentity?.paneID == roomLink.agentPaneUUID
+                        }
+                    }),
+                    let pane = window.panes.first(where: {
+                        $0.paneId == request.paneID && $0.workspaceIdentity?.paneID == roomLink.agentPaneUUID
+                    }) else { return }
+                sessionName = roomLink.sessionName
+                windowID = window.id
+                stableWindowID = window.stableId
+                fileContext = RepositoryFileContext(pane: pane)
+                inputBinding = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient.workspaceInputState.binding(paneID: request.paneID) ?? .unavailable
+                expectedWorkspacePane = nil
+                source = .remote(
+                    hostID: hostID,
+                    paneID: request.paneID,
+                    connection: coordinator.viewerConnectionManager?.connection(for: hostID)
+                )
+            } else {
+                guard
+                    let window = tmuxService.windows.first(where: {
+                        $0.sessionName == roomLink.sessionName && $0.panes.contains { $0.paneId == request.paneID }
+                    }),
+                    let pane = windowManager.paneStates[request.paneID],
+                    pane.workspaceIdentity?.paneID == roomLink.agentPaneUUID else { return }
+                sessionName = roomLink.sessionName
+                windowID = window.id
+                stableWindowID = window.stableId
+                fileContext = RepositoryFileContext(pane: pane)
+                inputBinding = nil
+                expectedWorkspacePane = pane.workspaceIdentity
+                source = .local(paneID: request.paneID, tmux: tmuxService, windows: windowManager, expectedWorkspacePane: requiredWorkspacePane)
+            }
+        } else if let hostID = request.hostID {
             guard
                 let remote = selectedRemoteRoom, remote.hostId == hostID,
                 let window = selectedRemoteRoomWindows.first(where: { $0.panes.contains { $0.paneId == request.paneID } }),
@@ -9779,9 +10353,67 @@ public struct MainView: View {
             }
             let destination = try await TerminalFileDestination.resolve(path: request.path, context: fileContext, source: source)
             let shouldPreview = request.prefersPreview && TerminalArtifactPreview.supports(path: destination.file)
-            let descriptor = shouldPreview ? nil : try await requestHostFileTab(hostID: request.hostID, sessionName: sessionName, paneID: request.paneID, new: request.opensNewTab, inputBinding: inputBinding, expectedWorkspacePane: expectedWorkspacePane)
+            let descriptor = shouldPreview ? nil : try await requestHostFileTab(
+                hostID: request.hostID,
+                sessionName: sessionName,
+                paneID: request.paneID,
+                new: request.opensNewTab,
+                inputBinding: inputBinding,
+                expectedWorkspacePane: expectedWorkspacePane,
+                expectedSessionID: roomLink?.sessionID,
+                sourceRoomID: roomLink?.roomID
+            )
             try Task.checkCancellation()
-            guard fileLinkIsCurrent(request, detachedRequestID: detachedRequestID) else { return }
+            guard fileLinkIsCurrent(request, detachedRequestID: detachedRequestID, roomLinkID: roomLink?.id) else { return }
+            if let roomLink {
+                if let hostID = roomLink.pairID {
+                    guard
+                        let roomStore = coordinator.remoteRoomStore,
+                        roomStore.workspaceCatalogsByHost[hostID]?.scope.hostID == roomLink.hostID,
+                        roomStore.windows(for: hostID).contains(where: {
+                            $0.sessionName == sessionName && $0.id == windowID && $0.panes.contains {
+                                $0.paneId == request.paneID
+                                    && $0.workspaceIdentity?.paneID == roomLink.agentPaneUUID
+                                    && RepositoryFileContext(pane: $0) == fileContext
+                            }
+                        }) else { return }
+                } else {
+                    guard
+                        tmuxService.windows.contains(where: { $0.id == windowID && $0.panes.contains { $0.paneId == request.paneID } }),
+                        let pane = windowManager.paneStates[request.paneID],
+                        pane.workspaceIdentity?.paneID == roomLink.agentPaneUUID,
+                        RepositoryFileContext(pane: pane) == fileContext else { return }
+                }
+                if shouldPreview, let path = destination.file, let fileContext {
+                    guard workspaceRoomSelectionSnapshot(for: roomLink.roomID) == roomLink.initialSelection else { return }
+                    if let hostID = roomLink.pairID, let inputBinding {
+                        let manager = coordinator.viewerConnectionManager
+                        presentArtifactPreview(.init(
+                            link: request, context: fileContext, path: path,
+                            inputBinding: inputBinding, initialConnectionID: source.connectionID
+                        ) {
+                            manager?.connection(for: hostID)
+                        }, roomLink: roomLink)
+                    } else {
+                        presentArtifactPreview(.init(link: request, context: fileContext, source: source, path: path), roomLink: roomLink)
+                    }
+                } else if let descriptor {
+                    let tab = try claimHostFileTab(descriptor, hostID: roomLink.pairID)
+                    guard workspaceRoomSelectionSnapshot(for: roomLink.roomID) == roomLink.initialSelection else { return }
+                    tab.openTerminalFile(destination, paneID: request.paneID)
+                    let fallbackSessionID: UUID? = if let pairID = roomLink.pairID {
+                        coordinator.remoteRoomStore?.resourceRoomsByHost[pairID]?.first(where: { $0.name == sessionName })?.id
+                    } else {
+                        coordinator.resourceRooms.sessions.first(where: { $0.name == sessionName })?.id
+                    }
+                    if let resolvedSessionID = descriptor.resourceSessionID ?? roomLink.sessionID ?? fallbackSessionID {
+                        roomWorkbenchRegistry.state(for: roomLink.roomID).selectTab(
+                            .resource(.init(hostID: roomLink.hostID, sessionID: resolvedSessionID, kind: .files, tabID: tab.id))
+                        )
+                    }
+                }
+                return
+            }
             if let hostID = request.hostID {
                 guard
                     selectedRemoteRoom?.hostId == hostID, selectedRemoteRoom?.sessionName == sessionName,
@@ -9813,13 +10445,16 @@ public struct MainView: View {
             }
         } catch is CancellationError { }
         catch {
-            if fileLinkIsCurrent(request, detachedRequestID: detachedRequestID) {
+            if fileLinkIsCurrent(request, detachedRequestID: detachedRequestID, roomLinkID: roomLink?.id) {
                 attachError = "Cannot open Host path: \(error.localizedDescription)"
             }
         }
     }
 
-    private func presentArtifactPreview(_ preview: TerminalArtifactPreview) {
+    private func presentArtifactPreview(
+        _ preview: TerminalArtifactPreview,
+        roomLink: WorkspaceRoomPendingFileLink? = nil
+    ) {
         artifactPreviewWindow?.close()
         artifactPreviewWindow = nil
         let controller = TerminalArtifactPreviewWindowController(
@@ -9828,7 +10463,20 @@ public struct MainView: View {
             onOpenFiles: { request in
                 artifactPreviewWindow?.close()
                 artifactPreviewWindow = nil
-                pendingFileLink = request
+                if let roomLink {
+                    pendingRoomFileLink = WorkspaceRoomPendingFileLink(
+                        request: request,
+                        roomID: roomLink.roomID,
+                        hostID: roomLink.hostID,
+                        agentPaneUUID: roomLink.agentPaneUUID,
+                        pairID: roomLink.pairID,
+                        sessionName: roomLink.sessionName,
+                        sessionID: roomLink.sessionID,
+                        initialSelection: workspaceRoomSelectionSnapshot(for: roomLink.roomID)
+                    )
+                } else {
+                    pendingFileLink = request
+                }
             }
         )
         controller.onWindowClosed = { [weak controller] in
@@ -9885,13 +10533,32 @@ public struct MainView: View {
         }
     }
 
-    private func requestHostFileTab(hostID: String?, sessionName: String, paneID: String, new: Bool = false, inputBinding: ViewerWorkspaceInputBinding?, expectedWorkspacePane: WorkspacePaneIdentity?) async throws -> HostFileTab {
+    private func requestHostFileTab(
+        hostID: String?,
+        sessionName: String,
+        paneID: String,
+        new: Bool = false,
+        inputBinding: ViewerWorkspaceInputBinding?,
+        expectedWorkspacePane: WorkspacePaneIdentity?,
+        expectedSessionID: UUID? = nil,
+        sourceRoomID: UUID? = nil
+    ) async throws -> HostFileTab {
         if supportsIndependentResources(hostID: hostID) {
             let tabs = manualBrowserTabs(for: .init(hostID: hostID, sessionName: sessionName))
-            if !new, let reusable = tabs?.directoryTabs.values.filter({ $0.hostTab?.resourceSessionID != nil }).max(by: { $0.lastSelectedAt < $1.lastSelectedAt })?.hostTab {
+            if !new, let reusable = tabs?.directoryTabs.values.filter({
+                $0.hostTab?.resourceSessionID != nil
+                    && (expectedSessionID == nil || $0.hostTab?.resourceSessionID == expectedSessionID)
+                    && $0.hostTab?.sourceRoomID == sourceRoomID
+            }).max(by: { $0.lastSelectedAt < $1.lastSelectedAt })?.hostTab {
                 return reusable
             }
-            let result = try await requestIndependentResource(.files, hostID: hostID, sessionName: sessionName)
+            let result = try await requestIndependentResource(
+                .files,
+                hostID: hostID,
+                sessionName: sessionName,
+                expectedSessionID: expectedSessionID,
+                sourceRoomID: sourceRoomID
+            )
             guard let file = result.file else { throw FileBrowserError.message("No Files tab was returned.") }
             _ = try claimHostFileTab(file, hostID: hostID)
             return file
@@ -10231,19 +10898,35 @@ public struct MainView: View {
         session: LocalRoom?,
         window: LocalTmuxWindow,
         paneID: String,
-        behaviorOverride: BrowserLinkBehavior?
+        behaviorOverride: BrowserLinkBehavior?,
+        sourceRoomID: UUID? = nil,
+        sourceHostID: UUID? = nil,
+        sourceSessionID: UUID? = nil
     ) -> Bool {
         if url.isFileURL {
             guard settings.openClickedFileInNewTab, let session else {
                 return false
             }
-            openFileInNewTab(
+            let paneUUID = windowManager.paneStates[paneID]?.workspaceIdentity?.paneID
+                ?? window.panes.first(where: { $0.paneId == paneID })?.workspaceIdentity?.paneID
+            let openedID = openFileInNewTab(
                 path: url.path,
                 directoryPath: directoryPath,
                 sessionName: session.sessionName,
                 windowId: window.id,
-                origin: .terminalWindow(window.id)
+                origin: .terminalWindow(window.id),
+                sourcePaneID: paneID,
+                sourcePaneUUID: paneUUID,
+                sourceRoomID: sourceRoomID
             )
+            if
+                let sourceRoomID,
+                let hostID = sourceHostID ?? coordinator.workspaceRecovery?.hostID,
+                let sessionID = sourceSessionID ?? coordinator.resourceRooms.sessions.first(where: { $0.name == session.sessionName })?.id {
+                roomWorkbenchRegistry.state(for: sourceRoomID).selectTab(
+                    .resource(.init(hostID: hostID, sessionID: sessionID, kind: .files, tabID: openedID))
+                )
+            }
             return true
         }
 
@@ -10255,7 +10938,25 @@ public struct MainView: View {
 
         switch effective {
         case .alwaysInApp:
-            openPaneBrowser(hostID: nil, sessionName: session.sessionName, paneID: paneID, url: url)
+            let onOpened: ((UUID, UUID?) -> Void)? = sourceRoomID.map { roomID in
+                { openedID, returnedSessionID in
+                    guard
+                        let hostID = sourceHostID ?? coordinator.workspaceRecovery?.hostID,
+                        let sessionID = returnedSessionID ?? sourceSessionID ?? coordinator.resourceRooms.sessions.first(where: { $0.name == session.sessionName })?.id else { return }
+                    roomWorkbenchRegistry.state(for: roomID).selectTab(
+                        .resource(.init(hostID: hostID, sessionID: sessionID, kind: .browser, tabID: openedID))
+                    )
+                }
+            }
+            openPaneBrowser(
+                hostID: nil,
+                sessionName: session.sessionName,
+                paneID: paneID,
+                url: url,
+                expectedSessionID: sourceSessionID,
+                sourceRoomID: sourceRoomID,
+                onOpened: onOpened
+            )
             return true
         case .alwaysInDefaultBrowser:
             return false
@@ -10265,7 +10966,10 @@ public struct MainView: View {
                 sessionName: session.sessionName,
                 windowId: window.id,
                 hostId: nil,
-                paneID: paneID
+                paneID: paneID,
+                sourceRoomID: sourceRoomID,
+                sourceHostID: sourceHostID,
+                sourceSessionID: sourceSessionID
             )
             return true
         }
@@ -10285,7 +10989,10 @@ public struct MainView: View {
         sessionName: String,
         windowId: String,
         paneID: String,
-        behaviorOverride: BrowserLinkBehavior?
+        behaviorOverride: BrowserLinkBehavior?,
+        sourceRoomID: UUID? = nil,
+        sourceHostID: UUID? = nil,
+        sourceSessionID: UUID? = nil
     ) -> Bool {
         if RemoteTerminalURLPolicy.shouldConsumeWithoutOpening(url) {
             return true
@@ -10295,7 +11002,25 @@ public struct MainView: View {
 
         switch effective {
         case .alwaysInApp:
-            openPaneBrowser(hostID: hostId, sessionName: sessionName, paneID: paneID, url: url)
+            let onOpened: ((UUID, UUID?) -> Void)? = sourceRoomID.map { roomID in
+                { openedID, returnedSessionID in
+                    guard
+                        let hostID = sourceHostID ?? coordinator.remoteRoomStore?.workspaceCatalogsByHost[hostId]?.scope.hostID,
+                        let sessionID = returnedSessionID ?? sourceSessionID ?? coordinator.remoteRoomStore?.resourceRoomsByHost[hostId]?.first(where: { $0.name == sessionName })?.id else { return }
+                    roomWorkbenchRegistry.state(for: roomID).selectTab(
+                        .resource(.init(hostID: hostID, sessionID: sessionID, kind: .browser, tabID: openedID))
+                    )
+                }
+            }
+            openPaneBrowser(
+                hostID: hostId,
+                sessionName: sessionName,
+                paneID: paneID,
+                url: url,
+                expectedSessionID: sourceSessionID,
+                sourceRoomID: sourceRoomID,
+                onOpened: onOpened
+            )
             return true
         case .alwaysInDefaultBrowser:
             return false
@@ -10305,7 +11030,10 @@ public struct MainView: View {
                 sessionName: sessionName,
                 windowId: windowId,
                 hostId: hostId,
-                paneID: paneID
+                paneID: paneID,
+                sourceRoomID: sourceRoomID,
+                sourceHostID: sourceHostID,
+                sourceSessionID: sourceSessionID
             )
             return true
         }
@@ -10318,7 +11046,8 @@ public struct MainView: View {
         sessionName: String,
         windowId: String,
         originWindowId: String? = nil,
-        parentTabId: UUID? = nil
+        parentTabId: UUID? = nil,
+        sourceRoomID: UUID? = nil
     ) {
         let tabs = tabStore.tabs(hostID: nil, session: sessionName)
         // Match on the tab's live `currentURL` (driven by the WKWebView) rather
@@ -10328,8 +11057,13 @@ public struct MainView: View {
         // duplicate tab. Re-focusing is the intended behaviour.
         let sourcePaneID = parentTabId.flatMap { tabs.sourcePaneID(for: .browser($0)) }
             ?? browserSourcePane(sessionName: sessionName, hostID: nil, windowID: originWindowId ?? windowId)
+        let resolvedSourceRoomID = parentTabId.flatMap { parent in
+            tabs.openBrowserTabs.first(where: { $0.id == parent })?.sourceRoomID
+        } ?? sourceRoomID
         let existingIndex = tabs.openBrowserTabs.firstIndex { tab in
-            tabs.browserStates[tab.id]?.currentURL == url && tab.sourcePaneID == sourcePaneID
+            tabs.browserStates[tab.id]?.currentURL == url
+                && tab.sourcePaneID == sourcePaneID
+                && tab.sourceRoomID == resolvedSourceRoomID
         }
         let onRight = existingIndex.map { tabs.rightSide.contains(.browser(tabs.openBrowserTabs[$0].id)) }
             ?? settings.alwaysOpenLinksInSplit
@@ -10342,7 +11076,13 @@ public struct MainView: View {
             }
             id = tabs.openBrowserTabs[existingIndex].id
         } else {
-            let newTab = BrowserTab(url: url, originWindowId: originWindowId, sourcePaneID: sourcePaneID, parentTabId: parentTabId)
+            let newTab = BrowserTab(
+                url: url,
+                originWindowId: originWindowId,
+                sourcePaneID: sourcePaneID,
+                parentTabId: parentTabId,
+                sourceRoomID: resolvedSourceRoomID
+            )
             id = newTab.id
             tabs.openBrowserTabs.append(newTab)
             tabs.browserStates[newTab.id] = BrowserTabState(initialURL: url)
@@ -10406,7 +11146,7 @@ public struct MainView: View {
         guard let identity = tmuxService.panes.first(where: { $0.sessionName == sessionName })?.workspaceIdentity else {
             tabs.tabOrder = rollbackOrder
             tabs.isWindowReorderPending = false
-            attachError = "The room is still being discovered. Try reordering again."
+            attachError = "The folder is still being discovered. Try reordering again."
             return
         }
         let fullOrder = tmuxService.windows.filter { $0.sessionName == sessionName }.map(\.stableId)
@@ -10645,31 +11385,68 @@ public struct MainView: View {
         hostID == nil || hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.hostSupportsIndependentResources } == true
     }
 
-    private func requestIndependentResource(_ kind: ResourceTabKind, hostID: String?, sessionName: String, location: String? = nil, expectedSessionID: UUID? = nil) async throws -> ResourceTabResponse {
+    private func requestIndependentResource(
+        _ kind: ResourceTabKind,
+        hostID: String?,
+        sessionName: String,
+        location: String? = nil,
+        expectedSessionID: UUID? = nil,
+        sourceRoomID: UUID? = nil
+    ) async throws -> ResourceTabResponse {
         if let hostID {
             guard
                 let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient,
                 let session = client.resourceRooms.first(where: { $0.name == sessionName }) else {
                 throw FileBrowserError.message("Refresh the Host room list before opening a tab.")
             }
-            guard expectedSessionID == nil || session.id == expectedSessionID else { throw FileBrowserError.message("The room changed. Reopen its terminal menu.") }
-            return try await ResourceTabClient.request(.init(sessionID: session.id, operation: .open(kind: kind, location: location)), client: client)
+            guard expectedSessionID == nil || session.id == expectedSessionID else { throw FileBrowserError.message("The folder changed. Reopen its terminal menu.") }
+            return try await ResourceTabClient.request(
+                .init(sessionID: session.id, operation: .open(kind: kind, location: location), sourceRoomID: sourceRoomID),
+                client: client
+            )
         }
         guard let session = coordinator.resourceRooms.sessions.first(where: { $0.name == sessionName }) else {
             throw FileBrowserError.message("The room is still being discovered. Try again shortly.")
         }
-        guard expectedSessionID == nil || session.id == expectedSessionID else { throw FileBrowserError.message("The room changed. Reopen its terminal menu.") }
-        return try await coordinator.handleResourceTab(.init(sessionID: session.id, operation: .open(kind: kind, location: location)))
+        guard expectedSessionID == nil || session.id == expectedSessionID else { throw FileBrowserError.message("The folder changed. Reopen its terminal menu.") }
+        return try await coordinator.handleResourceTab(
+            .init(sessionID: session.id, operation: .open(kind: kind, location: location), sourceRoomID: sourceRoomID)
+        )
     }
 
-    private func openIndependentResource(_ kind: ResourceTabKind, hostID: String?, sessionName: String, location: String? = nil, selectedFile: String? = nil, focusSearch: Bool = false, expectedSessionID: UUID? = nil) {
+    private func openIndependentResource(
+        _ kind: ResourceTabKind,
+        hostID: String?,
+        sessionName: String,
+        location: String? = nil,
+        selectedFile: String? = nil,
+        focusSearch: Bool = false,
+        expectedSessionID: UUID? = nil,
+        sourceRoomID: UUID? = nil,
+        onOpened: ((UUID, UUID?) -> Void)? = nil
+    ) {
         let target = ManualBrowserTarget(hostID: hostID, sessionName: sessionName)
         let selection = browserOpenSelection(for: target)
+        let roomSelection = sourceRoomID.map(workspaceRoomSelectionSnapshot(for:))
         Task {
             do {
-                let result = try await requestIndependentResource(kind, hostID: hostID, sessionName: sessionName, location: location, expectedSessionID: expectedSessionID)
+                let result = try await requestIndependentResource(
+                    kind,
+                    hostID: hostID,
+                    sessionName: sessionName,
+                    location: location,
+                    expectedSessionID: expectedSessionID,
+                    sourceRoomID: sourceRoomID
+                )
                 if let file = result.file {
-                    _ = try claimHostFileTab(file, hostID: hostID)
+                    let claimedTab = try claimHostFileTab(file, hostID: hostID)
+                    claimedTab.selectedFile = selectedFile
+                    if let onOpened {
+                        if roomSelection == nil || sourceRoomID.map(workspaceRoomSelectionSnapshot(for:)) == roomSelection {
+                            onOpened(file.id, file.resourceSessionID)
+                        }
+                        return
+                    }
                     guard browserOpenSelection(for: target) == selection else { return }
                     let tab = try presentHostFileTab(file, hostID: hostID, windowID: nil, placeAtFront: true)
                     tab.selectedFile = selectedFile
@@ -10679,10 +11456,12 @@ public struct MainView: View {
                     }
                 }
                 if let id = result.browser?.id ?? result.simulator?.id {
+                    let returnedSessionID = result.browser?.resourceSessionID ?? result.simulator?.resourceSessionID
                     var tab = BrowserTab(
                         id: id,
                         url: result.browser.flatMap { URL(string: $0.url) } ?? URL(staticString: "about:blank"),
-                        displayTitle: result.browser?.title ?? result.simulator?.title
+                        displayTitle: result.browser?.title ?? result.simulator?.title,
+                        sourceRoomID: result.browser?.sourceRoomID ?? result.simulator?.sourceRoomID ?? sourceRoomID
                     )
                     tab.isAgentBrowser = result.browser != nil
                     tab.isSimulator = result.simulator != nil
@@ -10692,11 +11471,23 @@ public struct MainView: View {
                         ) else { return }
                     if let hostID, let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient {
                         syncHostBrowserTabs(hostId: hostID, sessionName: sessionName, client: client)
+                        if let onOpened {
+                            if roomSelection == nil || sourceRoomID.map(workspaceRoomSelectionSnapshot(for:)) == roomSelection {
+                                onOpened(id, returnedSessionID)
+                            }
+                            return
+                        }
                         guard browserOpenSelection(for: target) == selection else { return }
                         selectRemoteBrowserTab(id, hostId: hostID, sessionName: sessionName)
                     } else {
                         coordinator.agentBrowser.register(agentBrowserWorkspace)
                         coordinator.agentSimulator.register(simulatorWorkspace)
+                        if let onOpened {
+                            if roomSelection == nil || sourceRoomID.map(workspaceRoomSelectionSnapshot(for:)) == roomSelection {
+                                onOpened(id, returnedSessionID)
+                            }
+                            return
+                        }
                         guard browserOpenSelection(for: target) == selection else { return }
                         if location == nil {
                             manualBrowserTabs(for: target)?.agentBrowserStates[id]?.requestsInitialAddressFocus = true
@@ -10839,9 +11630,25 @@ public struct MainView: View {
 
     // MARK: - Embedded Agent Browser
 
-    private func openPaneBrowser(hostID: String?, sessionName: String, paneID: String?, url: URL? = nil) {
+    private func openPaneBrowser(
+        hostID: String?,
+        sessionName: String,
+        paneID: String?,
+        url: URL? = nil,
+        expectedSessionID: UUID? = nil,
+        sourceRoomID: UUID? = nil,
+        onOpened: ((UUID, UUID?) -> Void)? = nil
+    ) {
         if supportsIndependentResources(hostID: hostID) {
-            openIndependentResource(.browser, hostID: hostID, sessionName: sessionName, location: url?.absoluteString)
+            openIndependentResource(
+                .browser,
+                hostID: hostID,
+                sessionName: sessionName,
+                location: url?.absoluteString,
+                expectedSessionID: expectedSessionID,
+                sourceRoomID: sourceRoomID,
+                onOpened: onOpened
+            )
             return
         }
         guard let paneID else {
@@ -10854,6 +11661,7 @@ public struct MainView: View {
         let tabs = manualBrowserTabs(for: target)
         let existingIDs = Set(tabs?.openBrowserTabs.map(\.id) ?? [])
         let selection = browserOpenSelection(for: target)
+        let roomSelection = sourceRoomID.map(workspaceRoomSelectionSnapshot(for:))
         let isCurrent = { browserOpenSelection(for: target) == selection }
         let openInSplit = opensLinkedPage && settings.alwaysOpenLinksInSplit
         browserOpenTask?.cancel()
@@ -10867,9 +11675,15 @@ public struct MainView: View {
                     }
                     let tab = try await RemoteBrowserSession.open(sessionName: sessionName, sourcePaneID: paneID, url: destination, client: client)
                     try Task.checkCancellation()
-                    guard isCurrent() else { return }
                     claimBrowser(tab.id, hostID: hostID, session: sessionName, windowID: tab.windowID)
                     syncHostBrowserTabs(hostId: hostID, sessionName: sessionName, client: client)
+                    if let onOpened {
+                        if roomSelection == nil || sourceRoomID.map(workspaceRoomSelectionSnapshot(for:)) == roomSelection {
+                            onOpened(tab.id, tab.resourceSessionID)
+                        }
+                        return
+                    }
+                    guard isCurrent() else { return }
                     let sourceWindow = remoteRoomWindows(hostId: hostID, sessionName: sessionName)
                         .first { $0.panes.contains { $0.paneId == paneID } }
                     let sourceOnRight = sourceWindow.map {
@@ -10882,20 +11696,26 @@ public struct MainView: View {
                 } else {
                     let tab = try await coordinator.agentBrowser.openPaneBrowser(sessionName: sessionName, paneID: paneID, url: destination)
                     try Task.checkCancellation()
-                    guard isCurrent() else { return }
                     claimBrowser(
                         tab.id,
                         hostID: nil,
                         session: sessionName,
                         windowID: tmuxService.windows.first { $0.panes.contains { $0.paneId == paneID } }?.stableId
                     )
+                    if let onOpened {
+                        if roomSelection == nil || sourceRoomID.map(workspaceRoomSelectionSnapshot(for:)) == roomSelection {
+                            onOpened(tab.id, tab.resourceSessionID)
+                        }
+                        return
+                    }
+                    guard isCurrent() else { return }
                     if openInSplit, !existingIDs.contains(tab.id) {
                         manualBrowserTabs(for: target)?.rightSide.insert(.browser(tab.id))
                     }
                     selectManualBrowserTab(tab, target: target)
                 }
-            } catch is CancellationError { }
-            catch {
+            } catch is CancellationError {
+            } catch {
                 if !Task.isCancelled, isCurrent() {
                     attachError = "Cannot open Host browser: \(error.localizedDescription)"
                 }
@@ -11159,7 +11979,8 @@ public struct MainView: View {
         hostId: String,
         sessionName: String,
         originWindowId: String? = nil,
-        parentTabId: UUID? = nil
+        parentTabId: UUID? = nil,
+        sourceRoomID: UUID? = nil
     ) {
         tabStore.userDidSelectTab(hostID: hostId, session: sessionName)
         let key = remoteTabsKey(hostId: hostId, sessionName: sessionName)
@@ -11176,8 +11997,13 @@ public struct MainView: View {
         // it would let a re-click of the original URL spawn a duplicate tab.
         let sourcePaneID = parentTabId.flatMap { tabs.sourcePaneID(for: .browser($0)) }
             ?? browserSourcePane(sessionName: sessionName, hostID: hostId, windowID: originWindowId)
+        let resolvedSourceRoomID = parentTabId.flatMap { parent in
+            tabs.openBrowserTabs.first(where: { $0.id == parent })?.sourceRoomID
+        } ?? sourceRoomID
         let existingIndex = tabs.openBrowserTabs.firstIndex { tab in
-            tabs.browserStates[tab.id]?.currentURL == url && tab.sourcePaneID == sourcePaneID
+            tabs.browserStates[tab.id]?.currentURL == url
+                && tab.sourcePaneID == sourcePaneID
+                && tab.sourceRoomID == resolvedSourceRoomID
         }
         if let existingIndex {
             if let originWindowId {
@@ -11185,7 +12011,13 @@ public struct MainView: View {
             }
             tabs.selectedBrowserTabId = tabs.openBrowserTabs[existingIndex].id
         } else {
-            let newTab = BrowserTab(url: url, originWindowId: originWindowId, sourcePaneID: sourcePaneID, parentTabId: parentTabId)
+            let newTab = BrowserTab(
+                url: url,
+                originWindowId: originWindowId,
+                sourcePaneID: sourcePaneID,
+                parentTabId: parentTabId,
+                sourceRoomID: resolvedSourceRoomID
+            )
             tabs.openBrowserTabs.append(newTab)
             tabs.browserStates[newTab.id] = BrowserTabState(initialURL: url)
             tabs.browserStates[newTab.id]?.sourceAgent = parentTabId.flatMap { tabs.browserStates[$0]?.sourceAgent }
@@ -11787,7 +12619,37 @@ public struct MainView: View {
         let resolved: BrowserLinkBehavior
         switch choice {
         case .inApp:
-            openPaneBrowser(hostID: prompt.hostId, sessionName: prompt.sessionName, paneID: prompt.paneID, url: prompt.url)
+            let onOpened: ((UUID, UUID?) -> Void)? = prompt.sourceRoomID.map { roomID in
+                { openedID, returnedSessionID in
+                    let resolvedHostID: UUID? = if let hostID = prompt.sourceHostID {
+                        hostID
+                    } else if let pairID = prompt.hostId {
+                        coordinator.remoteRoomStore?.workspaceCatalogsByHost[pairID]?.scope.hostID
+                    } else {
+                        coordinator.workspaceRecovery?.hostID
+                    }
+                    let resolvedSessionID: UUID? = if let sessionID = returnedSessionID ?? prompt.sourceSessionID {
+                        sessionID
+                    } else if let pairID = prompt.hostId {
+                        coordinator.remoteRoomStore?.resourceRoomsByHost[pairID]?.first(where: { $0.name == prompt.sessionName })?.id
+                    } else {
+                        coordinator.resourceRooms.sessions.first(where: { $0.name == prompt.sessionName })?.id
+                    }
+                    guard let resolvedHostID, let resolvedSessionID else { return }
+                    roomWorkbenchRegistry.state(for: roomID).selectTab(
+                        .resource(.init(hostID: resolvedHostID, sessionID: resolvedSessionID, kind: .browser, tabID: openedID))
+                    )
+                }
+            }
+            openPaneBrowser(
+                hostID: prompt.hostId,
+                sessionName: prompt.sessionName,
+                paneID: prompt.paneID,
+                url: prompt.url,
+                expectedSessionID: prompt.sourceSessionID,
+                sourceRoomID: prompt.sourceRoomID,
+                onOpened: onOpened
+            )
             resolved = .alwaysInApp
         case .defaultBrowser:
             @Dependency(URLOpener.self) var urlOpener
@@ -11834,16 +12696,17 @@ public struct MainView: View {
         }
         let folder = resolveFolder(forSession: sessionName)
         let folders = tabs.tabFolders[.file(tabId)]
-        let editorPath = tabs.openFileTabs.first { $0.id == tabId && !$0.isDirectory }?.path
+        let editorKey = tabs.openFileTabs.first { $0.id == tabId && !$0.isDirectory }
+            .map(LayoutSnapshotMapper.FileAttributionKey.init)
         if let result = tabs.removeFileTab(tabId) {
             finishLocalFileTabClose(result, sessionName: sessionName)
             if let folder, folders?.contains(folder) != false {
                 markFolderLayoutPending(sessionName: sessionName, folder: folder, tabs: tabs)
             }
-            if let editorPath {
+            if let editorKey {
                 for owner in folders ?? Set([folder].compactMap { $0 })
-                    where !coordinator.detachedWindows.hasOpenEditor(at: editorPath, session: sessionName, folder: owner) {
-                    mainTabStore.closedEditorPaths[sessionName, default: [:]][owner, default: []].insert(editorPath)
+                    where !coordinator.detachedWindows.hasOpenEditor(matching: editorKey, session: sessionName, folder: owner) {
+                    mainTabStore.closedEditorPaths[sessionName, default: [:]][owner, default: []].insert(editorKey)
                     if pendingFolderLayouts[sessionName]?[owner] == nil {
                         pendingFolderLayouts[sessionName, default: [:]][owner] = .init(snapshot: .init(), needsSavedLayout: true)
                     }
@@ -11912,10 +12775,11 @@ public struct MainView: View {
         expectedSourceToken: WorkspaceRoomSourceToken? = nil
     ) {
         let liveSourceToken = coordinator.workspaceRoomStore.captureSourceToken()
-        if let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
-            expected: expectedSourceToken,
-            current: liveSourceToken
-        ) {
+        if
+            let sourceError = WorkspaceRoomCloseGuard.validateSourceToken(
+                expected: expectedSourceToken,
+                current: liveSourceToken
+            ) {
             attachError = sourceError
             return
         }
@@ -11927,7 +12791,7 @@ public struct MainView: View {
             guard
                 let visible = remoteRoomWindows(hostId: hostId, sessionName: window.sessionName).first(where: { $0.stableId == window.stableId }),
                 !visible.panes.isEmpty else {
-                attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
                 return
             }
             effectiveWindow = visible
@@ -11963,7 +12827,7 @@ public struct MainView: View {
                 }
                 guard ownsTerminal(hostID: hostId, windowID: effectiveWindow.stableId) else { return }
                 guard !isPaneClaimedByWorkspaceRoom(hostID: hostId, paneID: onlyPane.workspaceIdentity?.paneID) else {
-                    attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                    attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
                     return
                 }
                 switch result {
@@ -12038,7 +12902,7 @@ public struct MainView: View {
         let resolvedResource = coordinator.viewerConnectionManager?.connection(for: hostId)?.relayClient.resourceRooms.first(where: { $0.name == sessionName })
         let resolvedSessionID = resolvedResource?.id ?? binding.workspaceIdentity?.sessionID
         if sessionHasClaimedPanes(hostID: hostId, sessionID: resolvedSessionID, sessionName: sessionName) {
-            attachError = "This directory still contains Agents belonging to a Room and cannot be closed as a whole. Close individual unassigned tabs instead."
+            attachError = "This folder still contains Agents belonging to a Room and cannot be closed as a whole. Close individual unassigned tabs instead."
             return
         }
         let confirmedPaneIDs: [String] = {
@@ -12073,7 +12937,7 @@ public struct MainView: View {
                 return
             }
             guard !sessionHasClaimedPanes(hostID: hostId, sessionID: binding.workspaceIdentity?.sessionID, sessionName: sessionName) else {
-                attachError = "This directory now contains Agents belonging to a Room and cannot be closed as a whole."
+                attachError = "This folder now contains Agents belonging to a Room and cannot be closed as a whole."
                 return
             }
             switch result {
@@ -12111,7 +12975,7 @@ public struct MainView: View {
                 switch target {
                 case let .resourceRoom(session, hostID, confirmedPaneIDs):
                     guard !sessionHasClaimedPanes(hostID: hostID, sessionID: session.id, sessionName: session.name) else {
-                        attachError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                        attachError = "This folder contains Agents belonging to a Room and cannot be closed as a whole."
                         return
                     }
                     if let hostID, let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient {
@@ -12138,7 +13002,7 @@ public struct MainView: View {
                     }
                 case let .session(sessionName, identity, confirmedPaneIDs):
                     guard !sessionHasClaimedPanes(hostID: nil, sessionID: identity.sessionID, sessionName: sessionName) else {
-                        attachError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                        attachError = "This folder contains Agents belonging to a Room and cannot be closed as a whole."
                         return
                     }
                     let guards = coordinator.makeCloseMembershipGuards(
@@ -12226,7 +13090,7 @@ public struct MainView: View {
                     } else {
                         guard ownsTerminal(hostID: nil, windowID: window.stableId) else { return }
                         guard !isPaneClaimedByWorkspaceRoom(hostID: nil, paneID: identity.paneID) else {
-                            attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                            attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
                             repairLocalLeftSelection(sessionName: window.sessionName)
                             return
                         }
@@ -12326,7 +13190,7 @@ public struct MainView: View {
                     } else {
                         guard ownsTerminal(hostID: hostId, windowID: window.stableId) else { return }
                         if case let .pane(_, _, identity) = binding, isPaneClaimedByWorkspaceRoom(hostID: hostId, paneID: identity.paneID) {
-                            attachError = "This Agent now belongs to a Room and cannot be closed from this directory."
+                            attachError = "This Agent now belongs to a Room and cannot be closed from this folder."
                             return
                         }
                     }
@@ -12369,7 +13233,7 @@ public struct MainView: View {
                     }
                 case let .remoteSession(sessionName, hostId, binding, confirmedPaneIDs):
                     guard !sessionHasClaimedPanes(hostID: hostId, sessionID: binding.workspaceIdentity?.sessionID, sessionName: sessionName) else {
-                        attachError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                        attachError = "This folder contains Agents belonging to a Room and cannot be closed as a whole."
                         return
                     }
                     guard let manager = coordinator.viewerConnectionManager else { return }
@@ -12434,7 +13298,7 @@ public struct MainView: View {
 
     private var localNewRoomPopover: some View {
         NewRoomContent(
-            title: "New Room",
+            title: "Start in Folder",
             projects: projects,
             isLoadingProjects: isLoadingProjects,
             creatingSelection: creatingSelection,
@@ -12840,7 +13704,7 @@ public struct MainView: View {
                     if let bindToWorkspaceRoomID {
                         if
                             let hostUUID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[hostID]?.scope.hostID
-                                ?? response.createdPaneScope?.hostID,
+                            ?? response.createdPaneScope?.hostID,
                             let paneState = window.panes.first(where: { $0.paneId == paneID }),
                             let identity = paneState.workspaceIdentity,
                             {
@@ -12909,7 +13773,7 @@ public struct MainView: View {
                 )
             }
             guard let identity = request.source.workspaceIdentity else {
-                throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
+                throw AgentForkError("The folder changed while creating the Fork. Select the restored folder.")
             }
             let routedToDirectorySession = forkReceipt?.routedToDirectorySession == true
                 || (forkReceipt != nil && forkReceipt?.sessionName != request.source.sessionName)
@@ -12964,13 +13828,13 @@ public struct MainView: View {
                     existingPaneID: existingPaneForPresentation
                 )
             case .sessionChanged:
-                throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
+                throw AgentForkError("The folder changed while creating the Fork. Select the restored folder.")
             case .identityMissing:
                 if bindToWorkspaceRoomID != nil {
                     attachError = "Fork created on this Mac, but its pane identity was not received in time. Move it into this Room."
                     return .notVisibleYet
                 }
-                throw AgentForkError("The room changed while creating the Fork. Select the restored room.")
+                throw AgentForkError("The folder changed while creating the Fork. Select the restored folder.")
             case .windowNotFound:
                 break
             }
@@ -13197,7 +14061,7 @@ public struct MainView: View {
                             }
                             return pane.workspaceIdentity?.sessionID == resourceID
                         }) else {
-                        throw NewAgentTabConfiguration.LaunchError("The room changed while creating the Agent. Select the restored room.")
+                        throw NewAgentTabConfiguration.LaunchError("The folder changed while creating the Agent. Select the restored folder.")
                     }
                 }
                 adoptCreatedWindow(hostID: nil, windowID: window.stableId)
@@ -14032,11 +14896,11 @@ public struct MainView: View {
                     } else {
                         // The pane never surfaced within the retry budget — surface it
                         // rather than leaving the user on a silent "Select a Window".
-                        attachError = "Room created but its window didn't appear in time. Try selecting it from the sidebar."
+                        attachError = "Folder opened, but its window didn't appear in time. Try selecting it from the sidebar."
                     }
                 }
             } catch {
-                attachError = "Failed to create room: \(preparation?.failureDescription(error) ?? error.localizedDescription)"
+                attachError = "Failed to open folder: \(preparation?.failureDescription(error) ?? error.localizedDescription)"
             }
         }
     }
@@ -14063,7 +14927,7 @@ public struct MainView: View {
                 // renames initiated on another Viewer or directly on the Host.
                 await manager.requestSessionState(for: host.id)
             case let .failure(error):
-                attachError = "Failed to rename room on \(host.displayName): \(error.localizedDescription)"
+                attachError = "Failed to rename folder label on \(host.displayName): \(error.localizedDescription)"
             }
         }
     }
@@ -14179,7 +15043,7 @@ public struct MainView: View {
                     if let bindToWorkspaceRoomID {
                         if
                             let hostUUID = coordinator.remoteRoomStore?.workspaceCatalogsByHost[host.id]?.scope.hostID
-                                ?? response.createdPaneScope?.hostID,
+                            ?? response.createdPaneScope?.hostID,
                             let paneUUID = paneState.workspaceIdentity?.paneID {
                             await bindCreatedAgentToWorkspaceRoom(
                                 hostID: hostUUID,
@@ -14204,7 +15068,7 @@ public struct MainView: View {
                     attachError = "Agent created on \(host.displayName), but its pane identity was not received in time. Move it into this Room."
                 }
             } else {
-                attachError = "Room created but its current window is unavailable. Select it from the sidebar after reconnecting."
+                attachError = "Folder opened, but its current window is unavailable. Select it from the sidebar after reconnecting."
             }
         case let .failure(error):
             let projectContext = project?.name ?? "terminal"
@@ -14398,7 +15262,7 @@ private extension MainView {
                         updatesTabOrder: pending.updatesTabOrder, terminalSelectionSides: pending.terminalSelectionSides
                     )
                 }
-                snapshot = LayoutSnapshotMapper.excludingEditors(at: closedEditorPaths, from: snapshot)
+                snapshot = LayoutSnapshotMapper.excludingEditors(matching: closedEditorPaths, from: snapshot)
                 snapshot = LayoutSnapshotMapper.applyingBrowserEdits(pending.browserEdits, to: snapshot)
                 if let order = pending.privateTabOrder {
                     let matchingOrder = LayoutSnapshotMapper.preservingAliasedWindowIndices(in: order, from: snapshot, windowIndices: windowIndices)
@@ -14520,10 +15384,10 @@ private extension MainView {
             let closedEditorPaths = mainTabStore.closedEditorPaths[sessionName]?[folder] ?? []
             let hasEarlyEdits = pendingFolderLayouts[sessionName]?[folder]?.needsSavedLayout == true || !closedEditorPaths.isEmpty
             guard let chosen, !chosen.isEmpty, tabs.isPrivateWorkbenchEmpty || !foreignTabs.isEmpty || hasEarlyEdits else { return }
-            let unavailablePaths = detachedEditorPaths(sessionName: sessionName).union(closedEditorPaths)
+            let unavailableKeys = detachedEditorKeys(sessionName: sessionName).union(closedEditorPaths)
             let browserEdits = pendingFolderLayouts[sessionName]?[folder]?.browserEdits ?? [:]
             LayoutSnapshotMapper.apply(
-                LayoutSnapshotMapper.excludingEditors(at: unavailablePaths, from: LayoutSnapshotMapper.applyingBrowserEdits(browserEdits, to: chosen)),
+                LayoutSnapshotMapper.excludingEditors(matching: unavailableKeys, from: LayoutSnapshotMapper.applyingBrowserEdits(browserEdits, to: chosen)),
                 to: tabs,
                 fileBrowser: fileBrowserStates[sessionName],
                 includeGit: false,
@@ -14557,9 +15421,11 @@ private extension MainView {
         }
     }
 
-    private func detachedEditorPaths(sessionName: String) -> Set<String> {
+    private func detachedEditorKeys(sessionName: String) -> Set<LayoutSnapshotMapper.FileAttributionKey> {
         Set(coordinator.detachedWindows.workspaces.values.flatMap { workspace in
-            workspace.tabs.local[sessionName]?.openFileTabs.filter { !$0.isDirectory && !$0.isDeleted }.map(\.path) ?? []
+            workspace.tabs.local[sessionName]?.openFileTabs
+                .filter { !$0.isDirectory && !$0.isDeleted }
+                .map(LayoutSnapshotMapper.FileAttributionKey.init) ?? []
         })
     }
 

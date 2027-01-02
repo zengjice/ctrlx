@@ -16,15 +16,21 @@ final package class HostFileTabService {
 
     package init() { }
 
-    package func open(session: ResourceRoom, directory: String? = nil) throws -> HostFileTab {
+    package func open(session: ResourceRoom, directory: String? = nil, sourceRoomID: UUID? = nil) throws -> HostFileTab {
         guard tabs.filter({ $0.sessionName == session.name }).count < 30 else {
             throw FileBrowserError.message("Close a Files tab before opening another folder.")
         }
         let path = directory ?? session.directory
         guard path.hasPrefix("/"), !path.contains("\0") else {
-            throw FileBrowserError.message("Choose an absolute directory on the Host.")
+            throw FileBrowserError.message("Choose an absolute folder on the Host.")
         }
-        let tab = HostFileTab(sessionName: session.name, isPrimary: false, initialDirectory: path, resourceSessionID: session.id)
+        let tab = HostFileTab(
+            sessionName: session.name,
+            isPrimary: false,
+            initialDirectory: path,
+            resourceSessionID: session.id,
+            sourceRoomID: sourceRoomID
+        )
         tabs.append(tab)
         onChange?()
         return tab
@@ -78,7 +84,7 @@ final package class HostFileTabService {
             let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: standardized, isDirectory: &isDir), isDir.boolValue else {
-                throw FileBrowserError.message("Directory does not exist on Host: \(rawDir)")
+                throw FileBrowserError.message("Folder does not exist on Host: \(rawDir)")
             }
             explicitDirectory = standardized
         } else {

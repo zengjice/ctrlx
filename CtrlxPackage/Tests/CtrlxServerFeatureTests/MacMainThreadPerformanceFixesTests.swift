@@ -10,9 +10,9 @@ import Testing
 @testable import CtrlxCommon
 @testable import CtrlxCore
 @testable import CtrlxServerCore
-@testable import CtrlxServerWorkflows
-@testable import CtrlxServerRuntime
 @testable import CtrlxServerFeature
+@testable import CtrlxServerRuntime
+@testable import CtrlxServerWorkflows
 
 @MainActor
 @Suite(.serialized)
@@ -126,7 +126,7 @@ struct MacMainThreadPerformanceFixesTests {
             #expect(titles.contains("Dashboard…"))
             #expect(titles.contains("Orbie…"))
             #expect(titles.contains("Workflows…"))
-            #expect(titles.contains("All Rooms"))
+            #expect(titles.contains("All Folders"))
             #expect(titles.contains("Show Rooms"))
             #expect(titles.contains("Settings..."))
             #expect(titles.contains("Quit CtrlX"))

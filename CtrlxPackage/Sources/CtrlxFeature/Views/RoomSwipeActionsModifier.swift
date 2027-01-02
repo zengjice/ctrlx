@@ -57,7 +57,7 @@
                             Label(session.isPinned ? "Unpin" : "Pin", symbol: session.isPinned ? .pinSlash : .pin)
                         }
                         .tint(.orange)
-                        .accessibilityLabel(session.isPinned ? "Unpin Room" : "Pin Room")
+                        .accessibilityLabel(session.isPinned ? "Unpin Folder" : "Pin Folder")
                         .accessibilityIdentifier("toggle-pin-session")
                     }
                 }
@@ -67,11 +67,11 @@
                     Button {
                         onClose(session.sessionName)
                     } label: {
-                        Label("Close", symbol: .rectangleStackBadgeMinus)
+                        Label("Close", symbol: .folderBadgeMinus)
                     }
                     .tint(.red)
                     .disabled(isDisabled || isClosingRoom)
-                    .accessibilityLabel("Close Room")
+                    .accessibilityLabel("Close Folder")
                     .accessibilityIdentifier("close-session")
 
                     Button {
@@ -95,7 +95,7 @@
                     }
                     .tint(.blue)
                     .disabled(isDisabled)
-                    .accessibilityLabel("Rename Room")
+                    .accessibilityLabel("Rename Folder Label")
                     .accessibilityIdentifier("rename-session")
                 }
                 .sheet(isPresented: $isShowingMore, onDismiss: performPendingAction) {
@@ -104,9 +104,9 @@
                 }
                 .modifier(TextEntryPresentation(
                     isPresented: $isEditingName,
-                    title: "Rename Room",
-                    message: "Enter a new name for this room",
-                    placeholder: "Room Name",
+                    title: "Rename Folder Label",
+                    message: "Enter a new label for this folder session",
+                    placeholder: "Folder Label",
                     text: $editedName,
                     onSave: { raw in
                         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -116,8 +116,8 @@
                 ))
                 .modifier(TextEntryPresentation(
                     isPresented: $isEditingDescription,
-                    title: "Room Description",
-                    message: "Enter a custom description for this room",
+                    title: "Folder Description",
+                    message: "Enter a custom description for this folder",
                     placeholder: "Description",
                     text: $editedDescription,
                     onSave: { raw in
@@ -152,7 +152,7 @@
                             Button {
                                 select(.promoteToRoom)
                             } label: {
-                                Label("Promote to Room", symbol: .folderBadgePlus)
+                                Label("Promote to Room", symbol: .rectangleStackBadgePlus)
                             }
                             .disabled(isDisabled)
                             .accessibilityIdentifier("more-promote-to-room")
@@ -164,7 +164,7 @@
                                 select(.setPinned(!session.isPinned))
                             } label: {
                                 Label(
-                                    session.isPinned ? "Unpin Room" : "Pin Room",
+                                    session.isPinned ? "Unpin Folder" : "Pin Folder",
                                     symbol: session.isPinned ? .pinSlash : .pin
                                 )
                             }

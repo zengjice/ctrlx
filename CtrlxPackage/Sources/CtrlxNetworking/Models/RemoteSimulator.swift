@@ -8,6 +8,8 @@ public struct RemoteSimulatorTab: Codable, Sendable, Equatable, Identifiable {
     public let sessionName: String
     public let windowID: String?
     public let sourcePaneID: String?
+    /// Optional unified `WorkspaceRoom.id` attribution when opened manually from a Room.
+    public let sourceRoomID: UUID?
     public let title: String
     public let runtime: String
     public let isPrimary: Bool
@@ -21,7 +23,8 @@ public struct RemoteSimulatorTab: Codable, Sendable, Equatable, Identifiable {
         runtime: String,
         isPrimary: Bool,
         resourceSessionID: UUID? = nil,
-        grant: ResourceTabGrant? = nil
+        grant: ResourceTabGrant? = nil,
+        sourceRoomID: UUID? = nil
     ) {
         self.id = id
         self.resourceSessionID = resourceSessionID
@@ -29,6 +32,7 @@ public struct RemoteSimulatorTab: Codable, Sendable, Equatable, Identifiable {
         self.sessionName = sessionName
         self.windowID = windowID
         self.sourcePaneID = sourcePaneID
+        self.sourceRoomID = sourceRoomID
         self.title = title
         self.runtime = runtime
         self.isPrimary = isPrimary

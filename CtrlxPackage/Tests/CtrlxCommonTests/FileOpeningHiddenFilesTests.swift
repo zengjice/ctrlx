@@ -315,9 +315,9 @@
                     let root = try #require(window.contentView)
 
                     try await wait("Choose Directory disclosure rendered") {
-                        findNode(id: "new-agent-choose-directory-codex", label: "Choose Directory…", in: root) != nil
+                        findNode(id: "new-agent-choose-directory-codex", label: "Choose Folder…", in: root) != nil
                     }
-                    #expect(pressControl(id: "new-agent-choose-directory-codex", label: "Choose Directory…", in: root))
+                    #expect(pressControl(id: "new-agent-choose-directory-codex", label: "Choose Folder…", in: root))
 
                     try await wait("initial directory listing loaded") { !requests.isEmpty }
                     #expect(requests.last?.includeHidden == expectedInitial)
@@ -336,13 +336,13 @@
                     let countAfterToggle = requests.count
 
                     // Collapse disclosure, then re-expand and trigger Refresh to verify the temporary choice survives.
-                    #expect(pressControl(id: "new-agent-choose-directory-codex", label: "Choose Directory…", in: root))
+                    #expect(pressControl(id: "new-agent-choose-directory-codex", label: "Choose Folder…", in: root))
                     try await wait("browser collapsed") {
-                        isDisclosureExpanded(id: "new-agent-choose-directory-codex", label: "Choose Directory…", in: root) == false
+                        isDisclosureExpanded(id: "new-agent-choose-directory-codex", label: "Choose Folder…", in: root) == false
                     }
-                    #expect(pressControl(id: "new-agent-choose-directory-codex", label: "Choose Directory…", in: root))
+                    #expect(pressControl(id: "new-agent-choose-directory-codex", label: "Choose Folder…", in: root))
                     try await wait("browser re-expanded with preserved toggle state") {
-                        isDisclosureExpanded(id: "new-agent-choose-directory-codex", label: "Choose Directory…", in: root) == true
+                        isDisclosureExpanded(id: "new-agent-choose-directory-codex", label: "Choose Folder…", in: root) == true
                             && checkboxValue(id: "directory-browser-show-hidden", label: "Show hidden folders", in: root) == !expectedInitial
                     }
                     if requests.count == countAfterToggle {
@@ -453,9 +453,9 @@
                 )
 
                 try await wait("Orbiter Choose Directory disclosure rendered") {
-                    findNode(id: "orbiter-bot-choose-directory-toggle", label: "Choose Directory…", in: root) != nil
+                    findNode(id: "orbiter-bot-choose-directory-toggle", label: "Choose Folder…", in: root) != nil
                 }
-                #expect(pressDisclosure(id: "orbiter-bot-choose-directory-toggle", label: "Choose Directory…", in: root))
+                #expect(pressDisclosure(id: "orbiter-bot-choose-directory-toggle", label: "Choose Folder…", in: root))
 
                 // 1. Default listing requests includeHidden == true.
                 try await wait("initial orbiter directory listing loaded") { !listRequests.isEmpty }
@@ -486,13 +486,13 @@
                     listRequests.last?.includeHidden == false
                 }
                 let countBeforeCollapse = listRequests.count
-                #expect(pressDisclosure(id: "orbiter-bot-choose-directory-toggle", label: "Choose Directory…", in: root))
+                #expect(pressDisclosure(id: "orbiter-bot-choose-directory-toggle", label: "Choose Folder…", in: root))
                 try await wait("orbiter browser collapsed") {
-                    isDisclosureExpanded(id: "orbiter-bot-choose-directory-toggle", label: "Choose Directory…", in: root) == false
+                    isDisclosureExpanded(id: "orbiter-bot-choose-directory-toggle", label: "Choose Folder…", in: root) == false
                 }
-                #expect(pressDisclosure(id: "orbiter-bot-choose-directory-toggle", label: "Choose Directory…", in: root))
+                #expect(pressDisclosure(id: "orbiter-bot-choose-directory-toggle", label: "Choose Folder…", in: root))
                 try await wait("orbiter browser re-expanded with preserved toggle state") {
-                    isDisclosureExpanded(id: "orbiter-bot-choose-directory-toggle", label: "Choose Directory…", in: root) == true
+                    isDisclosureExpanded(id: "orbiter-bot-choose-directory-toggle", label: "Choose Folder…", in: root) == true
                         && checkboxValue(id: "directory-browser-show-hidden", label: "Show hidden folders", in: root) == false
                 }
                 if listRequests.count == countBeforeCollapse {
@@ -505,9 +505,9 @@
 
                 // 4. Confirming "Use This Directory" explicitly writes the chosen directory into bot.directory.
                 try await wait("Use This Directory button rendered") {
-                    findNode(id: "orbiter-bot-confirm-directory", label: "Use This Directory", in: root) != nil
+                    findNode(id: "orbiter-bot-confirm-directory", label: "Use This Folder", in: root) != nil
                 }
-                #expect(pressControl(id: "orbiter-bot-confirm-directory", label: "Use This Directory", in: root))
+                #expect(pressControl(id: "orbiter-bot-confirm-directory", label: "Use This Folder", in: root))
                 try await wait("working directory updated after explicit confirmation") {
                     (attribute("accessibilityValue", workingDirField) as? String) == "~/Projects/"
                 }
@@ -578,9 +578,9 @@
                 try await wait("AgentForkPanel preparation loaded") { prepared }
                 try await Task.sleep(for: .milliseconds(50))
                 try await wait("AgentFork Choose Other Directory disclosure rendered") {
-                    findNode(id: "agentFork.chooseDirectory", label: "Choose Other Directory", in: root) != nil
+                    findNode(id: "agentFork.chooseDirectory", label: "Choose Other Folder", in: root) != nil
                 }
-                #expect(pressDisclosure(id: "agentFork.chooseDirectory", label: "Choose Other Directory", in: root))
+                #expect(pressDisclosure(id: "agentFork.chooseDirectory", label: "Choose Other Folder", in: root))
                 try await wait("initial fork listing loaded with Mac opt-out false") { !requests.isEmpty }
                 #expect(requests.last?.includeHidden == false)
 
@@ -595,13 +595,13 @@
                 let countAfterToggle = requests.count
 
                 // Collapse and re-expand -> temporary toggle true survives across collapse/re-expand.
-                #expect(pressDisclosure(id: "agentFork.chooseDirectory", label: "Choose Other Directory", in: root))
+                #expect(pressDisclosure(id: "agentFork.chooseDirectory", label: "Choose Other Folder", in: root))
                 try await wait("fork browser collapsed") {
-                    isDisclosureExpanded(id: "agentFork.chooseDirectory", label: "Choose Other Directory", in: root) == false
+                    isDisclosureExpanded(id: "agentFork.chooseDirectory", label: "Choose Other Folder", in: root) == false
                 }
-                #expect(pressDisclosure(id: "agentFork.chooseDirectory", label: "Choose Other Directory", in: root))
+                #expect(pressDisclosure(id: "agentFork.chooseDirectory", label: "Choose Other Folder", in: root))
                 try await wait("fork browser re-expanded with preserved toggle state") {
-                    isDisclosureExpanded(id: "agentFork.chooseDirectory", label: "Choose Other Directory", in: root) == true
+                    isDisclosureExpanded(id: "agentFork.chooseDirectory", label: "Choose Other Folder", in: root) == true
                         && checkboxValue(id: "directory-browser-show-hidden", label: "Show hidden folders", in: root) == true
                 }
                 if requests.count == countAfterToggle {

@@ -1,12 +1,12 @@
-import CtrlxServerCore
-import CtrlxServerWorkflows
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxServerCore
+import CtrlxServerWorkflows
 import Dependencies
 import Logging
 
-extension AppCoordinator {
-    package func makeAgentRestartService(
+package extension AppCoordinator {
+    func makeAgentRestartService(
         inputClaim: AgentWorkflowInputGate.Claim? = nil,
         manualFolderTrust: Bool = false,
         extraEnvironment: [String: String] = [:],
@@ -92,7 +92,7 @@ extension AppCoordinator {
         )
     }
 
-    package func restartAgentSession(_ request: RestartAgentSession, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
+    func restartAgentSession(_ request: RestartAgentSession, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
         try await agentRestartService.restart(request, expectedWorkspacePane: expectedWorkspacePane)
     }
 
@@ -100,7 +100,7 @@ extension AppCoordinator {
         try await captureAgentCommandIdentity(request.source, workspace: workspace) { request.matches($0, runtimeID: $1) }
     }
 
-    package func captureAgentForkIdentity(
+    func captureAgentForkIdentity(
         _ source: AgentForkSource,
         runtimeID: String? = nil,
         scanMode: AgentCommandScanMode = .fresh
@@ -145,14 +145,14 @@ extension AppCoordinator {
             captured.binding.matches(native), captured.info.currentPath == native.source.workingDirectory,
             identities.runtimeID(native.processID) == native.runtimeID,
             windowManager.paneStates[native.source.paneID].flatMap(AgentForkSource.init(pane:)) == native.source else {
-            throw AgentRestartError("The Agent process or directory changed before restart.")
+            throw AgentRestartError("The Agent process or folder changed before restart.")
         }
         try await verifyLiveNativeConversation(
             pluginID: process.pluginID,
             native: native,
             registry: registry,
             identities: identities,
-            postAwaitMismatchError: { AgentRestartError("The Agent process or directory changed before restart.") }
+            postAwaitMismatchError: { AgentRestartError("The Agent process or folder changed before restart.") }
         )
         return native
     }

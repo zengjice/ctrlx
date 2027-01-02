@@ -10,6 +10,7 @@ struct WorkflowCommand: ParsableCommand {
             WorkflowStatusCommand.self,
             WorkflowFinishCommand.self,
             WorkflowExitLoopCommand.self,
+            WorkflowReturnToLoopCommand.self,
             WorkflowCompleteStepCommand.self,
             WorkflowAttachmentsCommand.self,
             // Tier 0 operator read & Tier 3A/3B operator management commands
@@ -123,6 +124,24 @@ struct WorkflowExitLoopCommand: ParsableCommand {
 
     func run() throws {
         try request.request("workflow.exitLoop")
+    }
+}
+
+struct WorkflowReturnToLoopCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "return-to-loop",
+        abstract: "Return from acceptance verification to same-round triage in the loop",
+        discussion: "Call from the authorized Verify test cases step when any mandatory test case fails (including P3), then provide the structured failure report. The Host verifies that report before returning to same-round Judge findings."
+    )
+
+    @OptionGroup var request: WorkflowTerminationOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        try request.parameters()
+    }
+
+    func run() throws {
+        try request.request("workflow.returnToLoop")
     }
 }
 
@@ -283,11 +302,37 @@ struct WorkflowListCommand: ParsableCommand {
 struct WorkflowShowCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "show", abstract: "Show one workflow definition by UUID")
     @Argument(help: "Workflow definition UUID") var id: String
+    @Flag(help: "Preview with local commit step enabled (built-in development presets only)") var commit = false
+    @Flag(help: "Preview with acceptance testing (Design & Verify test cases + QA role) enabled (built-in development presets only)") var acceptance = false
+    @Flag(help: "Preview with human approval & publication steps enabled (built-in Release preset only)") var publish = false
+    @Flag(name: .customLong("no-artifacts"), help: "Preview without artifact verification (requires --publish on built-in Release preset)") var noArtifacts = false
     @OptionGroup var options: GlobalOptions
 
+    func parameters() throws -> [String: JSONValue] {
+        guard !((commit || acceptance) && publish) else {
+            throw ValidationError("Choose development options (--commit / --acceptance) or --publish, not both.")
+        }
+        guard !noArtifacts || publish else {
+            throw ValidationError("--no-artifacts requires --publish.")
+        }
+        var params: [String: JSONValue] = try ["id": .string(requireWorkflowUUID(id, label: "id"))]
+        if commit {
+            params["commit"] = .bool(true)
+        }
+        if acceptance {
+            params["acceptance"] = .bool(true)
+        }
+        if publish {
+            params["publish"] = .bool(true)
+        }
+        if noArtifacts {
+            params["requires_artifacts"] = .bool(false)
+        }
+        return params
+    }
+
     func run() throws {
-        let uuid = try requireWorkflowUUID(id, label: "id")
-        let response = try executeRequest(method: "workflow.show", params: ["id": .string(uuid)], options: options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024)
+        let response = try executeRequest(method: "workflow.show", params: parameters(), options: options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024)
         printResponse(response, json: options.json, method: "workflow.show")
     }
 }
@@ -296,6 +341,7 @@ struct WorkflowRunsCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "runs", abstract: "List workflow runs")
     @Argument(help: "Optional workflow definition UUID filter") var workflowID: String?
     @Option(name: .customLong("definition-id"), help: "Filter runs by workflow definition UUID") var definitionID: String?
+    @Option(name: .customLong("room-id"), help: "Filter runs by Room UUID") var roomID: String?
     @Option(name: .long, help: "Maximum runs to return") var limit: Int?
     @Option(name: .long, help: "Pagination offset") var offset = 0
     @OptionGroup var options: GlobalOptions
@@ -311,6 +357,9 @@ struct WorkflowRunsCommand: ParsableCommand {
         var params: [String: JSONValue] = ["offset": .int(offset)]
         if let filter = workflowID ?? definitionID {
             params["definition_id"] = try .string(requireWorkflowUUID(filter, label: "workflow_id"))
+        }
+        if let roomID {
+            params["room_id"] = try .string(requireWorkflowUUID(roomID, label: "--room-id"))
         }
         if let limit {
             params["limit"] = .int(limit)
@@ -509,20 +558,24 @@ struct WorkflowStartCommand: ParsableCommand {
     @Option(name: .customLong("attachment"), parsing: .singleValue, help: "Uploaded attachment UUID from `workflow attachment upload` (repeatable)") var attachments: [String] = []
     @Option(name: .long, help: "JSON file mapping role UUIDs to AgentWorkflowTarget objects") var bindings: String?
     @Option(name: .customLong("launch-specs"), help: "JSON file mapping role UUIDs to AgentWorkflowAgentLaunchSpec auto-create configs") var launchSpecs: String?
-    @Option(name: .customLong("room-id"), help: "Optional Room UUID for running a built-in preset across Hosts in that Room") var roomID: String?
+    @Option(name: .customLong("room-id"), help: "Room UUID that owns this workflow run (required)") var roomID: String?
     @Flag(help: "Include a local commit step after review (built-in development presets only)") var commit = false
+    @Flag(help: "Include Design test cases and Verify test cases QA stages (built-in development presets only)") var acceptance = false
     @Flag(help: "Include human approval & publication steps (built-in Release preset only)") var publish = false
     @Flag(name: .customLong("no-artifacts"), help: "Skip local Git HEAD and artifact SHA-256 verification (requires --publish on built-in Release preset)") var noArtifacts = false
+    @Option(name: .customLong("max-rounds"), help: "Override maximum loop rounds for this run (looping built-in presets only, 1...2147483647)") var maxRounds: Int?
     @Flag(name: .long, help: "Enable completion notifications for this workflow run") var notify = false
-    @Flag(name: .customLong("allow-directory-mismatch"), help: "Confirm running this workflow across differing role or target directories") var allowDirectoryMismatch = false
     @OptionGroup var options: GlobalOptions
 
     func parameters() throws -> [String: JSONValue] {
         guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
         guard ISO8601DateFormatter().date(from: expiresAt) != nil else { throw ValidationError("--expires-at must be an ISO-8601 timestamp.") }
         guard task == nil || taskFile == nil else { throw ValidationError("Specify at most one of --task or --task-file.") }
-        guard !(commit && publish) else { throw ValidationError("Choose at most one of --commit or --publish.") }
+        guard !((commit || acceptance) && publish) else { throw ValidationError("Choose development options (--commit / --acceptance) or --publish, not both.") }
         guard !noArtifacts || publish else { throw ValidationError("--no-artifacts requires --publish.") }
+        guard roomID != nil || requestID != nil else {
+            throw ValidationError("--room-id is required when starting a new workflow run (omit it only with an existing --request-id for legacy replay).")
+        }
         let attachmentUUIDs = try attachments.map { try requireWorkflowUUID($0, label: "--attachment") }
         var params: [String: JSONValue] = try [
             "id": .string(requireWorkflowUUID(id, label: "id")),
@@ -536,11 +589,21 @@ struct WorkflowStartCommand: ParsableCommand {
         if commit {
             params["commit"] = .bool(true)
         }
+        if acceptance {
+            params["acceptance"] = .bool(true)
+        }
         if publish {
             params["publish"] = .bool(true)
         }
         if noArtifacts {
             params["requires_artifacts"] = .bool(false)
+        }
+        if let maxRounds {
+            let maxAllowed = Int(Int32.max)
+            guard (1...maxAllowed).contains(maxRounds) else {
+                throw ValidationError("--max-rounds must be between 1 and \(maxAllowed).")
+            }
+            params["max_rounds"] = .int(maxRounds)
         }
         if let taskFile {
             let data = try Data(contentsOf: URL(fileURLWithPath: localCLIPath(taskFile)))
@@ -569,9 +632,6 @@ struct WorkflowStartCommand: ParsableCommand {
         }
         if notify {
             params["notify"] = .bool(true)
-        }
-        if allowDirectoryMismatch {
-            params["allow_directory_mismatch"] = .bool(true)
         }
         return params
     }

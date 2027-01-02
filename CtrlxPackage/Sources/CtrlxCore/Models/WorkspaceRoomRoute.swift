@@ -100,11 +100,12 @@ public struct WorkspaceRoomLiveSummary: Equatable, Sendable {
 }
 
 /// Per-Room workbench selection and mixed-Host split state.
-/// Each split side resolves its own independent `WorkspaceRoomPaneRoute` so Local + Remote
-/// or Remote A + Remote B panes operate side-by-side without sharing tmux session state.
+/// Each split side resolves its own independent `WorkspaceRoomTabID` (an Agent pane or a
+/// cross-Host Files / Browser / Simulator resource) so Local + Remote or Remote A + Remote B
+/// tabs operate side-by-side without sharing tmux session state.
 @MainActor
 @Observable
-public final class WorkspaceRoomWorkbenchState {
+final public class WorkspaceRoomWorkbenchState {
     public enum SplitSide: Equatable, Hashable, Sendable {
         case left
         case right
@@ -112,6 +113,9 @@ public final class WorkspaceRoomWorkbenchState {
 
     public var selectedLeftAgentID: AgentID?
     public var selectedRightAgentID: AgentID?
+    public var selectedLeftTab: WorkspaceRoomTabID?
+    public var selectedRightTab: WorkspaceRoomTabID?
+    public var lastSelectedGroupTabs: [RoomTabGroup: WorkspaceRoomTabID] = [:]
     public var isSplit = false
     public var splitRatio: CGFloat = 0.5
     public var focusedSide: SplitSide = .left
@@ -119,116 +123,172 @@ public final class WorkspaceRoomWorkbenchState {
     public init() { }
 
     public func reconcile(routes: [WorkspaceRoomPaneRoute]) {
-        let validIDs = Set(routes.map(\.agentID))
+        reconcile(routes: routes, resources: [])
+    }
 
-        if let left = selectedLeftAgentID, !validIDs.contains(left) {
+    public func reconcile(
+        routes: [WorkspaceRoomPaneRoute],
+        resources: [WorkspaceRoomResourceEntry]
+    ) {
+        let validAgentIDs = Set(routes.map(\.agentID))
+        let catalog = routes.map { WorkspaceRoomTabID.agent($0.agentID) } + resources.map(\.tabRef)
+        let validTabs = Set(catalog)
+
+        if let left = selectedLeftAgentID, !validAgentIDs.contains(left) {
             selectedLeftAgentID = nil
         }
-        if let right = selectedRightAgentID, !validIDs.contains(right) {
+        if let right = selectedRightAgentID, !validAgentIDs.contains(right) {
             selectedRightAgentID = nil
         }
+        if let leftTab = selectedLeftTab, !validTabs.contains(leftTab) {
+            selectedLeftTab = nil
+        }
+        if let rightTab = selectedRightTab, !validTabs.contains(rightTab) {
+            selectedRightTab = nil
+        }
+        lastSelectedGroupTabs = lastSelectedGroupTabs.filter { validTabs.contains($0.value) }
 
         if selectedLeftAgentID == nil {
             selectedLeftAgentID = routes.first(where: { $0.isOnline && $0.agentID != selectedRightAgentID })?.agentID
                 ?? routes.first(where: { $0.agentID != selectedRightAgentID })?.agentID
                 ?? selectedRightAgentID
         }
-
         if selectedRightAgentID == selectedLeftAgentID {
             selectedRightAgentID = nil
         }
 
+        if selectedLeftTab == nil {
+            selectedLeftTab = selectedLeftAgentID.map(WorkspaceRoomTabID.agent)
+                ?? catalog.first(where: { $0 != selectedRightTab })
+                ?? selectedRightTab
+        }
+        if selectedRightTab == selectedLeftTab {
+            selectedRightTab = nil
+        }
+
         if isSplit {
-            if selectedRightAgentID == nil {
-                selectedRightAgentID = routes.first(where: { $0.isOnline && $0.agentID != selectedLeftAgentID })?.agentID
-                    ?? routes.first(where: { $0.agentID != selectedLeftAgentID })?.agentID
+            if selectedRightTab == nil {
+                if let rightAgent = selectedRightAgentID, WorkspaceRoomTabID.agent(rightAgent) != selectedLeftTab {
+                    selectedRightTab = .agent(rightAgent)
+                } else {
+                    selectedRightTab = routes.first(where: { $0.isOnline && WorkspaceRoomTabID.agent($0.agentID) != selectedLeftTab })
+                        .map { .agent($0.agentID) }
+                        ?? catalog.first(where: { $0 != selectedLeftTab })
+                }
             }
-            if selectedRightAgentID == nil {
+            if let rightAgent = selectedRightTab?.agentID {
+                selectedRightAgentID = rightAgent
+            } else {
+                selectedRightAgentID = nil
+            }
+            if selectedRightTab == nil {
                 isSplit = false
                 focusedSide = .left
             }
         } else {
+            selectedRightTab = nil
             selectedRightAgentID = nil
             focusedSide = .left
         }
     }
 
     public func select(_ agentID: AgentID, on explicitSide: SplitSide? = nil) {
+        selectTab(.agent(agentID), on: explicitSide)
+    }
+
+    public func selectTab(_ tab: WorkspaceRoomTabID, on explicitSide: SplitSide? = nil) {
+        let currentLeft = selectedLeftTab ?? selectedLeftAgentID.map(WorkspaceRoomTabID.agent)
+        let currentRight = selectedRightTab ?? selectedRightAgentID.map(WorkspaceRoomTabID.agent)
         if let explicitSide {
             switch explicitSide {
             case .left:
-                if isSplit, selectedRightAgentID == agentID {
-                    selectedRightAgentID = selectedLeftAgentID
+                if isSplit, currentRight == tab {
+                    setRightTab(currentLeft)
                 }
-                selectedLeftAgentID = agentID
+                setLeftTab(tab)
                 focusedSide = .left
             case .right:
-                if selectedLeftAgentID == agentID {
+                if currentLeft == tab {
                     focusedSide = .left
                     return
                 }
                 isSplit = true
-                selectedRightAgentID = agentID
+                setRightTab(tab)
                 focusedSide = .right
             }
             return
         }
 
         if isSplit {
-            if selectedRightAgentID == agentID {
+            if currentRight == tab {
                 focusedSide = .right
                 return
             }
-            if selectedLeftAgentID == agentID {
+            if currentLeft == tab {
                 focusedSide = .left
                 return
             }
             switch focusedSide {
             case .left:
-                selectedLeftAgentID = agentID
+                setLeftTab(tab)
             case .right:
-                selectedRightAgentID = agentID
+                setRightTab(tab)
             }
         } else {
-            selectedLeftAgentID = agentID
+            setLeftTab(tab)
             focusedSide = .left
         }
     }
 
     public func toggleSplit(for agentID: AgentID, in routes: [WorkspaceRoomPaneRoute]) {
+        toggleSplit(for: .agent(agentID), in: routes, resources: [])
+    }
+
+    public func toggleSplit(
+        for tab: WorkspaceRoomTabID,
+        in routes: [WorkspaceRoomPaneRoute],
+        resources: [WorkspaceRoomResourceEntry]
+    ) {
+        let catalog = routes.map { WorkspaceRoomTabID.agent($0.agentID) } + resources.map(\.tabRef)
+        let currentLeft = selectedLeftTab ?? selectedLeftAgentID.map(WorkspaceRoomTabID.agent)
+        let currentRight = selectedRightTab ?? selectedRightAgentID.map(WorkspaceRoomTabID.agent)
         if isSplit {
-            if selectedRightAgentID == agentID {
+            if currentRight == tab {
                 closeSplit()
                 return
             }
-            if selectedLeftAgentID == agentID {
-                if let right = selectedRightAgentID {
-                    selectedLeftAgentID = right
-                    selectedRightAgentID = agentID
+            if currentLeft == tab {
+                if let right = currentRight {
+                    setLeftTab(right)
+                    setRightTab(tab)
                     focusedSide = .right
                 } else {
                     closeSplit()
                 }
                 return
             }
-            selectedRightAgentID = agentID
+            setRightTab(tab)
             focusedSide = .right
             return
         }
 
-        guard routes.count >= 2 else { return }
-        if selectedLeftAgentID == nil {
-            selectedLeftAgentID = routes.first(where: { $0.agentID != agentID })?.agentID
+        guard catalog.count >= 2 else { return }
+        if currentLeft == nil {
+            if let fallback = catalog.first(where: { $0 != tab }) {
+                setLeftTab(fallback)
+            }
         }
-        if selectedLeftAgentID == agentID {
-            let other = routes.first(where: { $0.isOnline && $0.agentID != agentID })?.agentID
-                ?? routes.first(where: { $0.agentID != agentID })?.agentID
+        let resolvedLeft = selectedLeftTab ?? selectedLeftAgentID.map(WorkspaceRoomTabID.agent)
+        if resolvedLeft == tab {
+            let other = routes.first(where: { $0.isOnline && WorkspaceRoomTabID.agent($0.agentID) != tab })
+                .map { WorkspaceRoomTabID.agent($0.agentID) }
+                ?? catalog.first(where: { $0 != tab })
             guard let other else { return }
-            selectedRightAgentID = other
+            setRightTab(other)
             isSplit = true
             focusedSide = .right
         } else {
-            selectedRightAgentID = agentID
+            setRightTab(tab)
             isSplit = true
             focusedSide = .right
         }
@@ -236,6 +296,7 @@ public final class WorkspaceRoomWorkbenchState {
 
     public func closeSplit() {
         isSplit = false
+        selectedRightTab = nil
         selectedRightAgentID = nil
         focusedSide = .left
     }
@@ -257,6 +318,58 @@ public final class WorkspaceRoomWorkbenchState {
             return right
         }
         return resolvedLeft(in: routes)
+    }
+
+    public func resolvedLeftTab(
+        in routes: [WorkspaceRoomPaneRoute],
+        resources: [WorkspaceRoomResourceEntry]
+    ) -> WorkspaceRoomTabID? {
+        let catalog = routes.map { WorkspaceRoomTabID.agent($0.agentID) } + resources.map(\.tabRef)
+        let valid = Set(catalog)
+        if let selectedLeftTab, valid.contains(selectedLeftTab) {
+            return selectedLeftTab
+        }
+        if let leftRoute = resolvedLeft(in: routes) {
+            return .agent(leftRoute.agentID)
+        }
+        return catalog.first
+    }
+
+    public func resolvedRightTab(
+        in routes: [WorkspaceRoomPaneRoute],
+        resources: [WorkspaceRoomResourceEntry]
+    ) -> WorkspaceRoomTabID? {
+        guard isSplit else { return nil }
+        let valid = Set(routes.map { WorkspaceRoomTabID.agent($0.agentID) } + resources.map(\.tabRef))
+        if let selectedRightTab, valid.contains(selectedRightTab) {
+            return selectedRightTab
+        }
+        if let rightRoute = resolvedRight(in: routes) {
+            return .agent(rightRoute.agentID)
+        }
+        return nil
+    }
+
+    public func activeTab(
+        in routes: [WorkspaceRoomPaneRoute],
+        resources: [WorkspaceRoomResourceEntry]
+    ) -> WorkspaceRoomTabID? {
+        if isSplit, focusedSide == .right, let right = resolvedRightTab(in: routes, resources: resources) {
+            return right
+        }
+        return resolvedLeftTab(in: routes, resources: resources)
+    }
+
+    private func setLeftTab(_ tab: WorkspaceRoomTabID?) {
+        selectedLeftTab = tab
+        if let agentID = tab?.agentID {
+            selectedLeftAgentID = agentID
+        }
+    }
+
+    private func setRightTab(_ tab: WorkspaceRoomTabID?) {
+        selectedRightTab = tab
+        selectedRightAgentID = tab?.agentID
     }
 }
 
@@ -322,8 +435,12 @@ public struct WorkspaceRoomActivityAggregate: Equatable, Sendable {
             searchable.append(description)
         }
         for route in routes {
-            if !route.title.isEmpty { searchable.append(route.title) }
-            if !route.hostDisplayName.isEmpty { searchable.append(route.hostDisplayName) }
+            if !route.title.isEmpty {
+                searchable.append(route.title)
+            }
+            if !route.hostDisplayName.isEmpty {
+                searchable.append(route.hostDisplayName)
+            }
         }
         for pane in panes {
             if let agentName = pane.agentSession?.displayName, !agentName.isEmpty {
@@ -435,7 +552,7 @@ public enum WorkspaceRoomCloseGuard {
                 return "Cannot verify this Agent's Room ownership yet. Refresh and try again."
             }
             if claimedAgentIDs.contains(AgentID(hostID: hostUUID, paneID: paneUUID)) {
-                return "This Agent now belongs to a Room and cannot be closed from this directory."
+                return "This Agent now belongs to a Room and cannot be closed from this folder."
             }
         }
         return nil

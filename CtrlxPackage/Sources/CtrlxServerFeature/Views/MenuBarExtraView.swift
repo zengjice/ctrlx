@@ -1,7 +1,7 @@
-import CtrlxServerCore
-import CtrlxServerRuntime
 import CtrlxCommon
 import CtrlxNetworking
+import CtrlxServerCore
+import CtrlxServerRuntime
 import SwiftUI
 
 /// The content view displayed in the menu bar dropdown
@@ -143,9 +143,9 @@ public struct MenuBarExtraView: View {
         .accessibilityIdentifier("menubar-workflows")
 
         Divider()
-        Menu("All Rooms") {
+        Menu("All Folders") {
             if !hasAny {
-                Text("No active rooms")
+                Text("No active folders")
             }
             ForEach(local) { session in
                 localRoomRows(for: session)
@@ -202,8 +202,7 @@ public struct MenuBarExtraView: View {
     /// Pre-rendered accent-tinted attention icon for use in NSMenuItem rows.
     /// `Color.accentColor` resolves to the system accent inside an NSMenu
     /// context, so we load the asset-catalog color via `Bundle.main`.
-    @MainActor
-    static let attentionIconImage: NSImage? = {
+    @MainActor static let attentionIconImage: NSImage? = {
         let renderer = ImageRenderer(
             content:
             Symbols.handsAndSparklesFill.image

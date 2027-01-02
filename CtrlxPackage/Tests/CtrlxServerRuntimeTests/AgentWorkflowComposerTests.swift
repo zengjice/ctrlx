@@ -447,10 +447,441 @@ struct AgentWorkflowComposerTests {
         let rule = String(repeating: "─", count: 80)
         let staged = capture(["  ▸ 📎 2 media attached", rule, "> ", rule], cursor: 2)
         #expect(AgentWorkflowComposerInspection.imageNumbers(staged, composer: composer) == [1, 2])
-        #expect(AgentWorkflowComposerInspection.readiness(staged, composer: composer) == .awaitingHuman)
+        #expect(AgentWorkflowComposerInspection.readiness(staged, composer: composer, requireIdleFooter: true) == .draft)
         let draft = capture(["  ▸ 📎 2 media attached", rule, "> unsent", rule], cursor: 2)
         #expect(AgentWorkflowComposerInspection.imageNumbers(draft, composer: composer) == nil)
         #expect(AgentWorkflowComposerInspection.imageNumbers(capture([rule, "> ", rule], cursor: 1), composer: composer) == nil)
+
+        // Antigravity 1.6 full-width colored mode placeholder + attached media.
+        let coloredFull = "\u{1b}[38;5;69m>\u{1b}[39m \u{1b}[38;5;241mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\u{1b}[39m"
+        let staged16Full = capture(
+            [
+                "\u{1b}[38;5;238m  ▸ 📎 1 media attached (file, 468 KB, image/jpeg)  (ctrl+o to expand)\u{1b}[39m",
+                rule,
+                coloredFull,
+                rule,
+                "? for shortcuts                         auto · Gemini Neon · high",
+            ],
+            cursor: 2
+        )
+        #expect(AgentWorkflowComposerInspection.imageNumbers(staged16Full, composer: composer) == [1])
+        #expect(AgentWorkflowComposerInspection.readiness(staged16Full, composer: composer, requireIdleFooter: true) == .draft)
+
+        // Antigravity 1.6 narrow 66-col truncated colored placeholder (matches real agy 1.6.7 iPhone width).
+        let rule66 = String(repeating: "─", count: 66)
+        let coloredNarrow = "\u{1b}[38;5;69m>\u{1b}[39m \u{1b}[38;5;241mAuto mode: edits & safe commands auto-approved (shift+tab to...\u{1b}[39m "
+        let staged16Narrow = capture(
+            [
+                "\u{1b}[38;5;238m  ▸ 📎 1 media attached (file, 134 B, image/jpeg)  (ctrl+o to expa",
+                rule66,
+                coloredNarrow,
+                rule66,
+                "? for shortcuts                         auto · Gemini Neon · xhigh",
+            ],
+            cursor: 2,
+            width: 66
+        )
+        #expect(AgentWorkflowComposerInspection.imageNumbers(staged16Narrow, composer: composer) == [1])
+        #expect(AgentWorkflowComposerInspection.readiness(staged16Narrow, composer: composer, requireIdleFooter: true) == .draft)
+
+        // Plain default-color text matching the placeholder wording is a human draft and must NOT confirm images.
+        let spoofedPlain = capture(
+            [
+                "  ▸ 📎 1 media attached (file, 468 KB, image/jpeg)",
+                rule,
+                "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+                rule,
+            ],
+            cursor: 2
+        )
+        #expect(AgentWorkflowComposerInspection.imageNumbers(spoofedPlain, composer: composer) == nil)
+        #expect(AgentWorkflowComposerInspection.readiness(spoofedPlain, composer: composer, requireIdleFooter: true) == .draft)
+
+        // Busy Antigravity footer ("esc to cancel") takes precedence over attached media draft.
+        let busyWithMedia = capture(
+            [
+                "  ▸ 📎 1 media attached (file, 468 KB, image/jpeg)",
+                rule,
+                coloredFull,
+                rule,
+                "esc to cancel                           auto · Gemini Neon · high",
+            ],
+            cursor: 2
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(busyWithMedia, composer: composer, requireIdleFooter: true) == .busy)
+
+        // #2: Antigravity image count honors AgentWorkflowWire.maximumAttachments (8, 9, 32) and rejects 33 while staying .draft.
+        for count in [8, 9, AgentWorkflowWire.maximumAttachments] {
+            let multi = capture(
+                [
+                    "  ▸ 📎 \(count) media attached  (ctrl+o to expand)",
+                    rule,
+                    coloredFull,
+                    rule,
+                    "? for shortcuts                         auto · Gemini Neon · high",
+                ],
+                cursor: 2
+            )
+            #expect(AgentWorkflowComposerInspection.imageNumbers(multi, composer: composer) == Array(1...count))
+            #expect(AgentWorkflowComposerInspection.readiness(multi, composer: composer, requireIdleFooter: true) == .draft)
+        }
+        let overLimit = capture(
+            [
+                "  ▸ 📎 \(AgentWorkflowWire.maximumAttachments + 1) media attached  (ctrl+o to expand)",
+                rule,
+                coloredFull,
+                rule,
+                "? for shortcuts                         auto · Gemini Neon · high",
+            ],
+            cursor: 2
+        )
+        #expect(AgentWorkflowComposerInspection.imageNumbers(overLimit, composer: composer) == nil)
+        #expect(AgentWorkflowComposerInspection.readiness(overLimit, composer: composer, requireIdleFooter: true) == .draft)
+
+        // #3: Busy footer takes precedence over multiline drafts (2-line, 5-line, media or text-only),
+        // while idle multiline drafts (including body text mentioning "esc to cancel") stay .draft.
+        let busyMultilineMedia = capture(
+            [
+                "  ▸ 📎 1 media attached (file, 468 KB, image/jpeg)",
+                rule,
+                "> first",
+                "second",
+                rule,
+                "esc to cancel                           auto · Gemini Neon · high",
+            ],
+            cursor: 2
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(busyMultilineMedia, composer: composer, requireIdleFooter: true) == .busy)
+        #expect(AgentWorkflowComposerInspection.readiness(busyMultilineMedia, composer: composer, requireIdleFooter: false) == .draft)
+
+        let busyLongMultilineMedia = capture(
+            [
+                "  ▸ 📎 1 media attached (file, 468 KB, image/jpeg)",
+                rule,
+                "> line 1",
+            ]
+                + (2...17).map { "line \($0)" }
+                + [
+                    rule,
+                    "esc to cancel                           auto · Gemini Neon · high",
+                ],
+            cursor: 2
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(busyLongMultilineMedia, composer: composer, requireIdleFooter: true) == .busy)
+
+        let idleLongMultilineMentioningEsc = capture(
+            [
+                "  ▸ 📎 1 media attached (file, 468 KB, image/jpeg)",
+                rule,
+                "> line 1",
+                "esc to cancel",
+            ]
+                + (3...17).map { "line \($0)" }
+                + [
+                    rule,
+                    "? for shortcuts                         auto · Gemini Neon · high",
+                ],
+            cursor: 2
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(idleLongMultilineMentioningEsc, composer: composer, requireIdleFooter: true) == .draft)
+
+        let busyMultilinePlain = capture(
+            [
+                rule,
+                "> first",
+                "second",
+                rule,
+                "esc to cancel                           auto · Gemini Neon · high",
+            ],
+            cursor: 1
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(busyMultilinePlain, composer: composer, requireIdleFooter: true) == .busy)
+
+        let idleMultilineMedia = capture(
+            [
+                "  ▸ 📎 1 media attached (file, 468 KB, image/jpeg)",
+                rule,
+                "> first",
+                "second",
+                rule,
+                "? for shortcuts                         auto · Gemini Neon · high",
+            ],
+            cursor: 2
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(idleMultilineMedia, composer: composer, requireIdleFooter: true) == .draft)
+
+        let idleMultilineMentioningEsc = capture(
+            [
+                rule,
+                "> first",
+                "esc to cancel",
+                rule,
+                "? for shortcuts                         auto · Gemini Neon · high",
+            ],
+            cursor: 1
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(idleMultilineMentioningEsc, composer: composer, requireIdleFooter: true) == .draft)
+
+        // Ctrl+O expanded media list ("▾ 📎 N Media(s) attached" + "(ctrl+o to collapse)") must classify as .draft
+        // and count all visible items up to AgentWorkflowWire.maximumAttachments.
+        let expandedRows = [
+            "  ▾ 📎 8 Media(s) attached",
+            "    1. file · 134 B · image/jpeg",
+            "    2. file · 134 B · image/jpeg",
+            "    3. file · 134 B · image/jpeg",
+            "    4. file · 134 B · image/jpeg",
+            "    5. file · 134 B · image/jpeg",
+            "    6. file · 134 B · image/jpeg",
+            "    7. file · 134 B · image/jpeg",
+            "    8. file · 134 B · image/jpeg",
+            "  (ctrl+o to collapse)",
+            rule,
+            coloredFull,
+            rule,
+            "? for shortcuts                         auto · Gemini Neon · high",
+        ]
+        let expandedMedia = capture(expandedRows, cursor: 11)
+        #expect(AgentWorkflowComposerInspection.imageNumbers(expandedMedia, composer: composer) == Array(1...8))
+        #expect(AgentWorkflowComposerInspection.readiness(expandedMedia, composer: composer, requireIdleFooter: true) == .draft)
+
+        let expanded32Rows = ["  ▾ 📎 32 Media(s) attached"]
+            + (1...32).map { "    \($0). file · 134 B · image/jpeg" }
+            + [
+                "  (ctrl+o to collapse)",
+                rule,
+                coloredFull,
+                rule,
+                "? for shortcuts                         auto · Gemini Neon · high",
+            ]
+        let expanded32 = capture(expanded32Rows, cursor: 35)
+        #expect(AgentWorkflowComposerInspection.imageNumbers(expanded32, composer: composer) == Array(1...32))
+        #expect(AgentWorkflowComposerInspection.readiness(expanded32, composer: composer, requireIdleFooter: true) == .draft)
+
+        // #4: Shrinking the terminal so the expanded header scrolls off the top must STILL block auto-delivery (.draft)
+        // while refusing to confirm an uncounted attachment write (imageNumbers == nil).
+        let croppedExpanded = capture(Array(expandedRows.suffix(13)), cursor: 10)
+        #expect(AgentWorkflowComposerInspection.readiness(croppedExpanded, composer: composer, requireIdleFooter: true) == .draft)
+        #expect(AgentWorkflowComposerInspection.imageNumbers(croppedExpanded, composer: composer) == nil)
+
+        let footerOnlyExpanded = capture(
+            [
+                "  (ctrl+o to collapse)",
+                rule,
+                coloredFull,
+                rule,
+                "? for shortcuts                         auto · Gemini Neon · high",
+            ],
+            cursor: 2
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(footerOnlyExpanded, composer: composer, requireIdleFooter: true) == .draft)
+        #expect(AgentWorkflowComposerInspection.imageNumbers(footerOnlyExpanded, composer: composer) == nil)
+
+        // #4: Horizontally clipped expanded header (24 cols) with blank line above, clipped collapse footer (20 cols),
+        // and clipped collapsed media banner (20 cols) must all block auto-delivery (.draft) while imageNumbers returns nil.
+        let rule24 = String(repeating: "─", count: 24)
+        let colored24 = "\u{1b}[38;5;69m>\u{1b}[39m \u{1b}[38;5;241mAuto mode: edits & ...\u{1b}[39m"
+        let narrowExpanded24 = capture(
+            [
+                "",
+                "  ▾ 📎 8 Media(s) attach",
+                "    1. file · 134 B · im",
+                "    8. file · 134 B · im",
+                "  (ctrl+o to collapse)",
+                rule24,
+                colored24,
+                rule24,
+                "? for shortcuts",
+            ],
+            cursor: 6,
+            width: 24
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(narrowExpanded24, composer: composer, requireIdleFooter: true) == .draft)
+        #expect(AgentWorkflowComposerInspection.imageNumbers(narrowExpanded24, composer: composer) == nil)
+
+        let rule20 = String(repeating: "─", count: 20)
+        let colored20 = "\u{1b}[38;5;69m>\u{1b}[39m \u{1b}[38;5;241mAuto mode: edi...\u{1b}[39m"
+        let narrowExpanded20 = capture(
+            [
+                "",
+                "  ▾ 📎 8 Media(s) at",
+                "    1. file · 134 B",
+                "  (ctrl+o to collaps",
+                rule20,
+                colored20,
+                rule20,
+                "? for shortcuts",
+            ],
+            cursor: 5,
+            width: 20
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(narrowExpanded20, composer: composer, requireIdleFooter: true) == .draft)
+        #expect(AgentWorkflowComposerInspection.imageNumbers(narrowExpanded20, composer: composer) == nil)
+
+        let narrowCollapsed20 = capture(
+            [
+                "  ▸ 📎 8 media attac",
+                rule20,
+                colored20,
+                rule20,
+                "? for shortcuts",
+            ],
+            cursor: 2,
+            width: 20
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(narrowCollapsed20, composer: composer, requireIdleFooter: true) == .draft)
+        #expect(AgentWorkflowComposerInspection.imageNumbers(narrowCollapsed20, composer: composer) == nil)
+
+        // Ordinary transcript scrollback mentioning "media attached" or isolated prose above a blank line must NOT block readiness.
+        let scrollbackMention = capture(
+            [
+                "Fixed the media attached parser in Antigravity.",
+                rule,
+                coloredFull,
+                rule,
+                "? for shortcuts                         auto · Gemini Neon · high",
+            ],
+            cursor: 2
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(scrollbackMention, composer: composer, requireIdleFooter: true) == .ready)
+
+        let unrelatedCollapseProse = capture(
+            [
+                "Earlier message",
+                "",
+                "  (ctrl+o to collapse)",
+                rule,
+                coloredFull,
+                rule,
+                "? for shortcuts                         auto · Gemini Neon · high",
+            ],
+            cursor: 4
+        )
+        #expect(AgentWorkflowComposerInspection.readiness(unrelatedCollapseProse, composer: composer, requireIdleFooter: true) == .ready)
+    }
+
+    @Test("Antigravity 1.6 narrow colored placeholder submits images cleanly and idle staged media allows operator Mark for retry while busy blocks it")
+    func antigravity16ImageSubmissionAndOperatorRetryWithStagedMedia() async throws {
+        let composer = AntigravityPluginCore(sidecar: EchoPluginCore()).workflowComposer
+        let workspace = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let hostID = UUID()
+        let instance = AgentWorkflowInstance(
+            hostID: hostID,
+            pluginID: "antigravity",
+            processID: 456,
+            processRuntimeID: "501:456:1000:1",
+            workspacePane: workspace,
+            paneID: "%9",
+            conversationID: "",
+            displayName: "Feature-2 · agy",
+            workingDirectory: "/repo",
+            capabilities: .init(maximumInputBytes: 256 * 1_024, mediaTypes: ["image/png", "image/jpeg"]),
+            readiness: .ready
+        )
+        let rule66 = "\u{1b}[38;5;253m" + String(repeating: "─", count: 66) + "\u{1b}[39m"
+        let placeholder66 = "\u{1b}[38;5;69m>\u{1b}[39m \u{1b}[38;5;241mAuto mode: edits & safe commands auto-approved (shift+tab to...\u{1b}[39m "
+        let idleFooter = "\u{1b}[38;5;241m? for shortcuts\u{1b}[39m                         \u{1b}[38;5;166mauto\u{1b}[38;5;241m · Gemini Neon · high"
+        let busyFooter = "esc to cancel                           auto · Gemini Neon · high"
+
+        let makePayload: @Sendable (Int?, Bool) -> String = { mediaCount, busy in
+            let header = mediaCount.map { count in
+                count == 1
+                    ? "\u{1b}[38;5;238m  ▸ 📎 1 media attached (file, 468 KB, image/jpeg)  (ctrl+o to expa"
+                    : "\u{1b}[38;5;238m  ▸ 📎 \(count) media attached  (ctrl+o to expand)\u{1b}[39m"
+            } ?? ""
+            let footer = busy ? busyFooter : idleFooter
+            return ["66", "5", "2", "2", "1", "1", "0", "agy"].joined(separator: "\u{1f}")
+                + "\n"
+                + [header, rule66, placeholder66, rule66, footer].joined(separator: "\n")
+                + "\n"
+        }
+
+        // Part 1: submitWorkflowInput succeeds with narrow Antigravity 1.6 colored placeholder and 2 images.
+        let inputFile = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy16-body-\(UUID()).txt")
+        let image1 = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy16-img1-\(UUID()).jpg")
+        let image2 = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy16-img2-\(UUID()).jpg")
+        try Data("Design test cases".utf8).write(to: inputFile)
+        try Data("jpg1".utf8).write(to: image1)
+        try Data("jpg2".utf8).write(to: image2)
+        defer {
+            try? FileManager.default.removeItem(at: inputFile)
+            try? FileManager.default.removeItem(at: image1)
+            try? FileManager.default.removeItem(at: image2)
+        }
+
+        let writes = LockIsolated(0)
+        let imagesReadyNumbers = LockIsolated<[Int]?>(nil)
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                if arguments.joined(separator: " ").contains("capture-pane") {
+                    let count = writes.value
+                    return .init(exitCode: 0, stdout: Data(makePayload(count == 0 ? nil : count, false).utf8), stderr: Data())
+                }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithLaunch = { _, _, _, _, launch in
+                try await launch { writes.withValue { $0 += 1 } }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let settings = AppSettings()
+            settings.tmuxPath = "/bin/sh"
+            let coordinator = AppCoordinator(settings: settings)
+            try await coordinator.tmuxService.submitWorkflowInput(
+                instance,
+                file: inputFile,
+                images: [image1, image2],
+                composer: composer,
+                requireIdleFooter: true,
+                imagesReady: { imagesReadyNumbers.setValue($0) },
+                launch: { try $0() }
+            )
+            #expect(writes.value == 3)
+            #expect(imagesReadyNumbers.value == [1, 2])
+        }
+
+        // Part 2: Idle Antigravity 1.6 pane with leftover staged media passes verifyIdleForRetry (.draft),
+        // while busy Antigravity pane with staged media still rejects (.busy).
+        let ledgerURL = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy16-retry-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: ledgerURL) }
+        let store = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostID)
+        let archive = AgentWorkflowArchive(hostID: hostID, instances: [instance])
+
+        let idleCaptured = try AgentWorkflowTerminalCapture.parse(makePayload(1, false))
+        let idleRecovery = AgentWorkflowResultRecovery(
+            store: store,
+            inspect: { candidate in
+                var updated = candidate
+                let inspected = AgentWorkflowComposerInspection.inspect(idleCaptured, composer: composer, requireIdleFooter: true)
+                updated.readiness = inspected.readiness
+                updated.inputIssue = inspected.issue
+                return updated
+            },
+            provider: { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) },
+            originalProcessHasExited: { _ in false }
+        )
+        let verifiedIdle = try await idleRecovery.verifyIdleForRetry(original: instance, in: archive)
+        #expect(verifiedIdle?.readiness == .draft)
+
+        let busyCaptured = try AgentWorkflowTerminalCapture.parse(makePayload(1, true))
+        let busyRecovery = AgentWorkflowResultRecovery(
+            store: store,
+            inspect: { candidate in
+                var updated = candidate
+                let inspected = AgentWorkflowComposerInspection.inspect(busyCaptured, composer: composer, requireIdleFooter: true)
+                updated.readiness = inspected.readiness
+                updated.inputIssue = inspected.issue
+                return updated
+            },
+            provider: { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) },
+            originalProcessHasExited: { _ in false }
+        )
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await busyRecovery.verifyIdleForRetry(original: instance, in: archive)
+        }
     }
 
     @Test("Native Antigravity idle and draft captures", .enabled(if: ProcessInfo.processInfo.environment["CTRLX_AGY_UI_EVIDENCE"] != nil))

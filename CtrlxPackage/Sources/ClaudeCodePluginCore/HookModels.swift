@@ -1373,7 +1373,7 @@ public enum PermissionSuggestionType: Codable, Sendable {
     public var stringValue: String {
         switch self {
         case .addRules: "Add Rule"
-        case .addDirectories: "Add Directory"
+        case .addDirectories: "Add Folder"
         case .setMode: "Set Mode"
         case let .other(value): value
         }
@@ -1852,7 +1852,7 @@ public enum HookAction: Codable, Sendable {
         case let .configChange(body):
             "Config Changed: \(body.configType ?? "Unknown")"
         case .cwdChanged:
-            "Directory Changed"
+            "Folder Changed"
         case let .fileChanged(body):
             "File Changed: \(body.fileBasename ?? "Unknown")"
         case let .elicitation(body):

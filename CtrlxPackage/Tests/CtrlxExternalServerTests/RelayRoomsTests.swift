@@ -90,10 +90,85 @@ struct RelayRoomsTests {
         #expect(remainingTables.contains("rooms"))
         #expect(remainingTables.contains("room_members"))
         #expect(remainingTables.contains("account_room_meta"))
-        #expect(try sqliteScalarInt(at: v3DB, sql: "PRAGMA user_version;") == 4)
+        #expect(try sqliteScalarInt(at: v3DB, sql: "PRAGMA user_version;") == 5)
         #expect(try sqliteScalarInt(at: v3DB, sql: "SELECT COUNT(*) FROM accounts WHERE id='acct-preserved';") == 1)
         #expect(try sqliteScalarInt(at: v3DB, sql: "SELECT COUNT(*) FROM usage WHERE account_id='acct-preserved';") == 1)
         #expect(try sqliteScalarInt(at: v3DB, sql: "SELECT COUNT(*) FROM adjustments WHERE account_id='acct-preserved';") == 1)
+    }
+
+    @Test("SQLite v4 -> v5 migration persists room tabLayout, advertises supportsTabLayout, and preserves tabLayout on metadata-only updates")
+    func sqliteV4ToV5TabLayoutMigrationAndPreservation() async throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dbURL = dir.appendingPathComponent("relay-access.sqlite")
+        try createLegacySQLiteDatabase(at: dbURL, userVersion: 4, includeRateLimit: true, includeTrialProjectTables: false)
+
+        // Seed v4 rooms table without tab_layout_json column
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let roomID = UUID()
+        let v4SQL = """
+        CREATE TABLE IF NOT EXISTS account_room_meta(account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0));
+        CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,name TEXT NOT NULL,description TEXT,emoji TEXT,color TEXT,pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),notes_host_id TEXT,sort_order INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>=1),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS room_members(account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,host_id TEXT NOT NULL,pane_id TEXT NOT NULL,sort_order INTEGER NOT NULL DEFAULT 0,added_at INTEGER NOT NULL,PRIMARY KEY(account_id,host_id,pane_id));
+        INSERT INTO rooms(id,account_id,name,pinned,sort_order,revision,created_at,updated_at) VALUES('\(roomID.uuidString)','acct-preserved','Pre-v5',0,0,1,1700000000,1700000000);
+        PRAGMA user_version=4;
+        """
+        #expect(sqlite3_exec(db, v4SQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        db = nil
+
+        let service = try await RelayAccessService.open(directory: dir)
+        let account = try await service.createAccount(name: "layout-owner", monthlyBytes: 1_000)
+        let principal = try await service.authenticate(account.key)
+        let hostA = UUID(), hostB = UUID()
+        let agent = WorkspaceRoomTabID.agent(AgentID(hostID: hostA, paneID: UUID()))
+        let res = WorkspaceRoomTabID.resource(.init(hostID: hostB, sessionID: UUID(), kind: .browser, tabID: UUID()))
+        let groupID = UUID()
+        let layout = WorkspaceRoomTabLayout(order: [res, agent], groups: [res: groupID, agent: groupID], ordersGroups: true)
+
+        let created = try await service.createRoom(.init(name: "Unified", tabLayout: layout), for: principal)
+        #expect(created.snapshot.supportsTabLayout == true)
+        let createdRoom = try #require(created.room)
+        #expect(createdRoom.tabLayout == layout)
+
+        // Metadata-only update (older client omitting tabLayout) MUST preserve tab_layout_json
+        let renamed = try await service.updateRoom(
+            id: createdRoom.id,
+            .init(name: "Unified Renamed", expectedRevision: createdRoom.revision),
+            for: principal
+        )
+        #expect(renamed.room?.name == "Unified Renamed")
+        #expect(renamed.room?.tabLayout == layout)
+
+        // Explicit clearTabLayout removes it
+        let cleared = try await service.updateRoom(
+            id: createdRoom.id,
+            .init(clearTabLayout: true, expectedRevision: try #require(renamed.room?.revision)),
+            for: principal
+        )
+        #expect(cleared.room?.tabLayout == nil)
+
+        // Re-set layout and reopen SQLite from disk
+        let restoredLayoutResp = try await service.updateRoom(
+            id: createdRoom.id,
+            .init(tabLayout: layout, expectedRevision: try #require(cleared.room?.revision)),
+            for: principal
+        )
+        #expect(restoredLayoutResp.room?.tabLayout == layout)
+        try await service.shutdown()
+
+        #expect(try sqliteScalarInt(at: dbURL, sql: "PRAGMA user_version;") == 5)
+        #expect(try sqliteScalarInt(at: dbURL, sql: "SELECT COUNT(*) FROM rooms WHERE id='\(roomID.uuidString)';") == 1)
+
+        let reopened = try await RelayAccessService.open(directory: dir)
+        let reopenedPrincipal = try await reopened.authenticate(account.key)
+        let listed = try await reopened.listRooms(for: reopenedPrincipal)
+        #expect(listed.supportsTabLayout == true)
+        #expect(listed.room(id: createdRoom.id)?.tabLayout == layout)
+        try await reopened.shutdown()
     }
 
     @Test("Rooms enforce account isolation, atomic promotion, immutable first-write notesHostID, atomic move, and non-destructive delete")

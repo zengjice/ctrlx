@@ -49,6 +49,9 @@ public struct PeerHelloMessage: Codable, Sendable {
 public struct SessionStateMessage: Codable, Sendable {
     public let independentResources: IndependentResourceCatalog?
     public let supportsResourceAuthorization: Bool?
+    /// Additive capability advertised by Hosts that persist and echo `ResourceTabRequest.sourceRoomID`
+    /// on created Files, Browser, and Simulator tabs for unified Room attribution.
+    public let supportsResourceRoomAttribution: Bool?
     public let pairId: String
     /// Absent on older Hosts. Presence enables persistent workspace references.
     public let workspaceIdentity: WorkspaceIdentityScope?
@@ -205,6 +208,13 @@ public struct SessionStateMessage: Codable, Sendable {
     /// Host supports built-in read-only workflow presets (with start-time options & Room selection),
     /// Fork auto-create, and automatic tab recycling without archiving.
     public let supportsWorkflowEnhancements: Bool?
+    /// Host supports built-in preset acceptance testing (Design/Verify test cases + return-to-loop).
+    public let supportsWorkflowAcceptance: Bool?
+    /// Host atomically enforces required `startRoomID` on new workflow starts while validating
+    /// full `existingStart` idempotency for legacy room-less replays.
+    public let supportsRequiredStartRoomID: Bool?
+    /// Host supports built-in workflow start-time `maximumRounds` preset option.
+    public let supportsPresetMaxRounds: Bool?
 
     public var fileTabs: [HostFileTab]? {
         guard legacyFileTabs != nil || independentResources != nil else { return nil }
@@ -224,6 +234,7 @@ public struct SessionStateMessage: Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case independentResources
         case supportsResourceAuthorization
+        case supportsResourceRoomAttribution
         case pairId
         case workspaceIdentity
         case hasAuthoritativePaneSnapshot
@@ -322,6 +333,9 @@ public struct SessionStateMessage: Codable, Sendable {
         case roomWorkflowProtocolVersion
         case supportsRemoteWorkflowModels
         case supportsWorkflowEnhancements
+        case supportsWorkflowAcceptance
+        case supportsRequiredStartRoomID
+        case supportsPresetMaxRounds
     }
 
     public init(
@@ -394,6 +408,7 @@ public struct SessionStateMessage: Codable, Sendable {
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
         independentResources: IndependentResourceCatalog? = nil,
         supportsResourceAuthorization: Bool? = nil,
+        supportsResourceRoomAttribution: Bool? = nil,
         agentTabMoves: AgentTabMoveCatalog? = nil,
         sessionTabLayouts: [UUID: RoomTabLayout]? = nil,
         roomNotesRevision: UUID? = nil,
@@ -423,10 +438,14 @@ public struct SessionStateMessage: Codable, Sendable {
         workspaceRoomsRevision: Int? = nil,
         roomWorkflowProtocolVersion: Int? = nil,
         supportsRemoteWorkflowModels: Bool? = nil,
-        supportsWorkflowEnhancements: Bool? = nil
+        supportsWorkflowEnhancements: Bool? = nil,
+        supportsWorkflowAcceptance: Bool? = nil,
+        supportsRequiredStartRoomID: Bool? = nil,
+        supportsPresetMaxRounds: Bool? = nil
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
+        self.supportsResourceRoomAttribution = supportsResourceRoomAttribution
         self.pairId = pairId
         self.workspaceIdentity = workspaceIdentity
         self.hasAuthoritativePaneSnapshot = hasAuthoritativePaneSnapshot
@@ -525,6 +544,9 @@ public struct SessionStateMessage: Codable, Sendable {
         self.roomWorkflowProtocolVersion = roomWorkflowProtocolVersion
         self.supportsRemoteWorkflowModels = supportsRemoteWorkflowModels
         self.supportsWorkflowEnhancements = supportsWorkflowEnhancements
+        self.supportsWorkflowAcceptance = supportsWorkflowAcceptance
+        self.supportsRequiredStartRoomID = supportsRequiredStartRoomID
+        self.supportsPresetMaxRounds = supportsPresetMaxRounds
     }
 
     /// Returns a copy with the `pairId` replaced. Centralises the per-connection
@@ -758,6 +780,7 @@ public struct SessionStateMessage: Codable, Sendable {
             ctrlXAppUpdate: ctrlXAppUpdate,
             independentResources: independentResources,
             supportsResourceAuthorization: supportsResourceAuthorization,
+            supportsResourceRoomAttribution: supportsResourceRoomAttribution,
             agentTabMoves: agentTabMoves,
             sessionTabLayouts: sessionTabLayouts,
             roomNotesRevision: roomNotesRevision,
@@ -787,7 +810,10 @@ public struct SessionStateMessage: Codable, Sendable {
             workspaceRoomsRevision: workspaceRoomsRevision,
             roomWorkflowProtocolVersion: roomWorkflowProtocolVersion,
             supportsRemoteWorkflowModels: supportsRemoteWorkflowModels,
-            supportsWorkflowEnhancements: supportsWorkflowEnhancements
+            supportsWorkflowEnhancements: supportsWorkflowEnhancements,
+            supportsWorkflowAcceptance: supportsWorkflowAcceptance,
+            supportsRequiredStartRoomID: supportsRequiredStartRoomID,
+            supportsPresetMaxRounds: supportsPresetMaxRounds
         )
     }
 }
@@ -904,6 +930,19 @@ public struct PaneState: Codable, Sendable, Identifiable {
     /// room selection/creation, resource mutations) — never by passive tmux output
     /// or App restarts. Drives cross-device Recent ordering alongside `lastAgentActivityAt`.
     public var lastUserInteractionAt: Date?
+
+    /// Latest Host-side per-pane user interaction timestamp in Unix milliseconds,
+    /// persisted by durable pane identity so rapid switches between Agents in the
+    /// same Room or Folder preserve sub-second ordering across `.iso8601` JSON
+    /// encoders and drive cross-device "most recently visited Agent" selection.
+    /// Omitted by older Hosts.
+    public var lastPaneInteractionAtMs: Int64?
+
+    /// Convenience `Date` view over `lastPaneInteractionAtMs`.
+    public var lastPaneInteractionAt: Date? {
+        get { lastPaneInteractionAtMs.map { Date(timeIntervalSince1970: Double($0) / 1_000) } }
+        set { lastPaneInteractionAtMs = newValue.map { Int64(($0.timeIntervalSince1970 * 1_000).rounded()) } }
+    }
 
     // MARK: - Terminal State
 
@@ -1086,6 +1125,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
         customEmoji: String? = nil,
         isPinned: Bool? = nil,
         lastUserInteractionAt: Date? = nil,
+        lastPaneInteractionAt: Date? = nil,
         terminalTitle: String? = nil,
         gitBranch: String? = nil,
         gitWorktreePath: String? = nil,
@@ -1130,6 +1170,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
         self.customEmoji = customEmoji
         self.isPinned = isPinned
         self.lastUserInteractionAt = lastUserInteractionAt
+        self.lastPaneInteractionAtMs = lastPaneInteractionAt.map { Int64(($0.timeIntervalSince1970 * 1_000).rounded()) }
         self.terminalTitle = terminalTitle
         self.gitBranch = gitBranch
         self.gitWorktreePath = gitWorktreePath

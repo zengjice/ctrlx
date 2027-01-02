@@ -222,7 +222,7 @@ final package class WorkspaceRecoveryController {
         guard
             saved, let confirmed, let identity = confirmed.workspaceIdentity, let snapshot,
             Self.contains(confirmed.paneId, identity: identity, in: .init(serverID: snapshot.serverID, sessions: snapshot.sessions)) else {
-            throw WorkspaceRecoveryError("The tab moved, but its new room could not be saved for recovery. \(error ?? "")")
+            throw WorkspaceRecoveryError("The tab moved, but its new folder could not be saved for recovery. \(error ?? "")")
         }
     }
 

@@ -7,6 +7,7 @@ public struct FileBrowserTabSnapshot: Codable, Sendable, Hashable {
     public let expanded: [String]
     public let selectedFile: String?
     public var hostOwned: Bool?
+    public var sourceRoomID: UUID?
 
     public init(
         id: UUID,
@@ -14,7 +15,8 @@ public struct FileBrowserTabSnapshot: Codable, Sendable, Hashable {
         includeHidden: Bool,
         expanded: [String],
         selectedFile: String?,
-        hostOwned: Bool? = nil
+        hostOwned: Bool? = nil,
+        sourceRoomID: UUID? = nil
     ) {
         self.id = id
         self.path = path
@@ -22,5 +24,6 @@ public struct FileBrowserTabSnapshot: Codable, Sendable, Hashable {
         self.expanded = expanded
         self.selectedFile = selectedFile
         self.hostOwned = hostOwned
+        self.sourceRoomID = sourceRoomID
     }
 }

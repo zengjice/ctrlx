@@ -1,7 +1,7 @@
 #if os(macOS)
+    import CtrlxNetworking
     import CtrlxServerCore
     import CtrlxServerWorkflows
-    import CtrlxNetworking
     import Foundation
 
     /// Builds the Host→Viewer pane snapshot without refreshing tmux or mutating
@@ -77,6 +77,12 @@
                 state.workspaceRecovery = recovery?.recoveryState(for: state)
                 state.workflow = windowManager.workflowStatus(for: state)
                 state.handoff = windowManager.handoffStatus(for: state)
+                if
+                    let paneUUID = state.workspaceIdentity?.paneID,
+                    let latestPaneInteractionMs = windowManager.lastPaneInteractionMs(forPaneUUID: paneUUID),
+                    latestPaneInteractionMs > (state.lastPaneInteractionAtMs ?? .min) {
+                    state.lastPaneInteractionAtMs = latestPaneInteractionMs
+                }
                 if windowManager.currentAgentBinding(forPane: paneId) != nil {
                     state.agentControlTarget = windowManager.liveAgentControlTarget(forPane: paneId)
                 }

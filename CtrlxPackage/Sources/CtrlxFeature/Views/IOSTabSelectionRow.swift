@@ -12,6 +12,7 @@ struct IOSTabSelectionRow<Content: View>: View {
     let id: String
     let isSelected: Bool
     let canClose: Bool
+    var showsCloseButton = true
     var progress: TerminalProgressState?
     let select: () -> Void
     let close: () -> Void
@@ -40,14 +41,16 @@ struct IOSTabSelectionRow<Content: View>: View {
             .accessibilityAddTraits(isSelected ? .isSelected : [])
             .accessibilityValue(progress.map { "Terminal progress \($0.accessibilityValueString)" } ?? "")
             .accessibilityIdentifier(id)
-            Button(role: .destructive, action: close) {
-                Label("Close Tab", symbol: .xmark).labelStyle(.iconOnly)
-                    .frame(width: IOSTabRowMetrics.actionWidth, height: 44)
-                    .contentShape(.rect)
+            if showsCloseButton {
+                Button(role: .destructive, action: close) {
+                    Label("Close Tab", symbol: .xmark).labelStyle(.iconOnly)
+                        .frame(width: IOSTabRowMetrics.actionWidth, height: 44)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.borderless)
+                .disabled(!canClose)
+                .accessibilityIdentifier("\(id)-close")
             }
-            .buttonStyle(.borderless)
-            .disabled(!canClose)
-            .accessibilityIdentifier("\(id)-close")
         }
     }
 }

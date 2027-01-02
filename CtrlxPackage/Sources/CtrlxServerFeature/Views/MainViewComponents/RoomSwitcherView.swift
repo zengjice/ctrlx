@@ -1,6 +1,6 @@
-import CtrlxServerCore
 import CtrlxCommon
 import CtrlxNetworking
+import CtrlxServerCore
 import SwiftUI
 
 struct RoomSwitcherItem: Identifiable, Equatable {
@@ -96,11 +96,11 @@ struct RoomSwitcherView: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                Text("Switch Room").font(.headline)
+                Text("Switch Room or Folder").font(.headline)
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            TextField(searchArchived == nil ? "Search rooms or hosts…" : "Search rooms, hosts, or archived agents…", text: $query)
+            TextField(searchArchived == nil ? "Search rooms, folders, or hosts…" : "Search rooms, folders, hosts, or archived agents…", text: $query)
                 .textFieldStyle(.roundedBorder)
                 .focused($searchFocused)
                 .accessibilityIdentifier("session-switcher-search")
@@ -147,7 +147,7 @@ struct RoomSwitcherView: View {
                 }
                 .overlay {
                     if matches.isEmpty, visibleArchivedResults.isEmpty, !isSearchingArchived {
-                        Text(trimmedQuery.isEmpty ? "No matching rooms" : "No matching rooms or archived agents")
+                        Text(trimmedQuery.isEmpty ? "No matching rooms or folders" : "No matching rooms, folders, or archived agents")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -199,10 +199,13 @@ struct RoomSwitcherView: View {
         return Button { openRoom(item) } label: {
             HStack(spacing: 8) {
                 Group {
-                    if let status = item.status {
+                    if case .workspaceRoom = item.id {
+                        Symbols.rectangleStackFill.image
+                            .foregroundStyle(Color.accentColor)
+                    } else if let status = item.status {
                         RoomStatusIndicator(status: status)
                     } else {
-                        Symbols.terminal.image
+                        Symbols.folder.image
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -274,7 +277,7 @@ struct RoomSwitcherView: View {
                                 .foregroundStyle(.orange)
                         }
                         if result.isHiddenRoom {
-                            Text("Hidden room")
+                            Text("Hidden folder")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 5)

@@ -1,13 +1,13 @@
-import CtrlxServerCore
-import CtrlxServerWorkflows
 import CtrlxCore
 import CtrlxNetworking
+import CtrlxServerCore
+import CtrlxServerWorkflows
 import CtrlxSimulatorProtocol
 import Dependencies
 import Foundation
 
-extension AppCoordinator {
-    package var independentResourceCatalog: IndependentResourceCatalog {
+package extension AppCoordinator {
+    var independentResourceCatalog: IndependentResourceCatalog {
         let rooms = resourceRooms.sessions
         let ids = Set(rooms.map(\.id))
         // Native close callbacks can outlive the room's explicit removal.
@@ -19,7 +19,7 @@ extension AppCoordinator {
         )
     }
 
-    package func updateResourceRooms(_ panes: [PaneInfo]) {
+    func updateResourceRooms(_ panes: [PaneInfo]) {
         resourceRooms.update(panes) { [windowManager] id in
             windowManager.lastUserInteraction(forSessionID: id)
         }
@@ -36,7 +36,7 @@ extension AppCoordinator {
         }
     }
 
-    package func recordLocalRoomInteraction(_ session: LocalRoom) {
+    func recordLocalRoomInteraction(_ session: LocalRoom) {
         guard !session.isOrbie else { return }
         let sessionID = session.resourceRoom?.id
             ?? session.windows.lazy.flatMap(\.panes).compactMap(\.workspaceIdentity?.sessionID).first
@@ -47,13 +47,26 @@ extension AppCoordinator {
         )
     }
 
-    package func recordRoomUserInteraction(paneID: String, sessionName: String? = nil, sessionID: UUID? = nil) {
+    /// Records per-pane browsing recency (e.g. clicking a Mac Room tab or split pane)
+    /// without mutating session-level `lastUserInteractionAt` or Recent Room ordering.
+    func recordLocalPaneBrowsingInteraction(paneID: String, paneUUID: UUID?) {
+        windowManager.recordPaneUserInteraction(paneID: paneID, paneUUID: paneUUID)
+    }
+
+    func recordRoomUserInteraction(
+        paneID: String,
+        sessionName: String? = nil,
+        sessionID: UUID? = nil,
+        paneUUID: UUID? = nil
+    ) {
         if let pane = tmuxService.panes.first(where: { $0.paneId == paneID && !$0.sessionName.isEmpty }) {
             let resolvedID = sessionID ?? pane.workspaceIdentity?.sessionID
             recordLivePaneUserInteraction(
                 sessionName: pane.sessionName,
                 sessionID: resolvedID,
-                orbieHostID: pane.orbieHostID
+                orbieHostID: pane.orbieHostID,
+                paneID: paneID,
+                paneUUID: paneUUID ?? pane.workspaceIdentity?.paneID
             )
             return
         }
@@ -62,23 +75,38 @@ extension AppCoordinator {
             recordLivePaneUserInteraction(
                 sessionName: pane.sessionName,
                 sessionID: resolvedID,
-                orbieHostID: pane.orbieHostID
+                orbieHostID: pane.orbieHostID,
+                paneID: paneID,
+                paneUUID: paneUUID ?? pane.workspaceIdentity?.paneID
             )
             return
         }
         if let sessionName, !sessionName.isEmpty {
-            recordRoomUserInteraction(sessionName: sessionName, sessionID: sessionID)
+            let resolvedID = sessionID
+                ?? resourceRooms.sessions.first(where: { $0.name == sessionName })?.id
+            let isOrbie = isOrbieResourceRoom(id: resolvedID, name: sessionName)
+            windowManager.recordUserInteraction(
+                sessionName: sessionName,
+                sessionID: resolvedID,
+                isOrbie: isOrbie,
+                paneID: paneID,
+                paneUUID: paneUUID
+            )
         } else if let sessionID {
             let resource = resourceRooms.sessions.first { $0.id == sessionID }
             windowManager.recordUserInteraction(
                 sessionName: resource?.name ?? "",
                 sessionID: sessionID,
-                isOrbie: resource?.orbieHostID != nil
+                isOrbie: resource?.orbieHostID != nil,
+                paneID: paneID,
+                paneUUID: paneUUID
             )
+        } else if let paneUUID {
+            windowManager.recordPaneUserInteraction(paneID: paneID, paneUUID: paneUUID)
         }
     }
 
-    package func recordRoomUserInteraction(sessionName: String, sessionID: UUID? = nil) {
+    func recordRoomUserInteraction(sessionName: String, sessionID: UUID? = nil) {
         let resolvedID = sessionID
             ?? resourceRooms.sessions.first(where: { $0.name == sessionName })?.id
         let isOrbie = isOrbieResourceRoom(id: resolvedID, name: sessionName)
@@ -89,56 +117,82 @@ extension AppCoordinator {
         )
     }
 
-    package struct TerminalInteractionProbeKey: Hashable, Sendable {
+    struct TerminalInteractionProbeKey: Hashable, Sendable {
         package let target: String
         package let expectedWorkspacePane: WorkspacePaneIdentity?
         package let scope: WorkspaceTerminalInputGuard.Scope
     }
 
     /// Coalesces off-hot-path tmux ownership probes per target/identity/scope so
-    /// rapid typing does not fan out subprocesses while still capturing a move
-    /// that occurs while a prior probe is in flight.
+    /// rapid typing does not fan out subprocesses while preserving the exact
+    /// event timestamp captured when the interaction arrived.
     @discardableResult
-    package func scheduleTerminalTargetUserInteraction(
+    func scheduleTerminalTargetUserInteraction(
         target: String,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
         scope: WorkspaceTerminalInputGuard.Scope = .pane
     ) -> Task<Void, Never> {
+        let interactionAt = windowManager.activityNow()
         let key = TerminalInteractionProbeKey(
             target: target,
             expectedWorkspacePane: expectedWorkspacePane,
             scope: scope
         )
         if let existing = terminalInteractionProbeTasks[key] {
-            pendingTerminalInteractionProbes.insert(key)
+            pendingTerminalInteractionProbes[key] = max(
+                pendingTerminalInteractionProbes[key] ?? .distantPast,
+                interactionAt
+            )
             return existing
         }
         let task = Task { @MainActor [weak self] in
+            var currentAt = interactionAt
             while let self {
                 await self.recordTerminalTargetUserInteraction(
                     target: key.target,
                     expectedWorkspacePane: key.expectedWorkspacePane,
-                    scope: key.scope
+                    scope: key.scope,
+                    at: currentAt
                 )
-                guard self.pendingTerminalInteractionProbes.remove(key) != nil else {
+                guard let nextAt = self.pendingTerminalInteractionProbes.removeValue(forKey: key) else {
                     self.terminalInteractionProbeTasks[key] = nil
                     return
                 }
+                currentAt = nextAt
             }
         }
         terminalInteractionProbeTasks[key] = task
         return task
     }
 
+    /// Resolves whether a terminal command targets a specific pane (safe for per-pane
+    /// recency attribution) versus a window-wide target (`@N`) whose tmux active pane
+    /// may belong to a different Agent in a multi-pane window.
+    nonisolated static func attributedInteractionPane(
+        target: String,
+        scope: WorkspaceTerminalInputGuard.Scope,
+        expectedWorkspacePane: WorkspacePaneIdentity?,
+        room: TmuxService.TerminalInteractionRoom
+    ) -> (paneID: String?, paneUUID: UUID?) {
+        let targetsExplicitPane = scope == .pane
+            || (target.hasPrefix("%") && (room.paneID == nil || room.paneID == target))
+        guard targetsExplicitPane else { return (nil, nil) }
+        return (
+            paneID: room.paneID ?? (target.hasPrefix("%") ? target : nil),
+            paneUUID: room.paneUUID ?? (scope == .pane ? expectedWorkspacePane?.paneID : nil)
+        )
+    }
+
     /// Queries tmux directly for the room that owns `target` (atomically guarded
     /// by `expectedWorkspacePane` and `scope` when present) so interaction recency
     /// never falls back to stale `panes` / `paneStates` after a `move-window`.
-    package func recordTerminalTargetUserInteraction(
+    func recordTerminalTargetUserInteraction(
         target: String,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
-        scope: WorkspaceTerminalInputGuard.Scope = .pane
+        scope: WorkspaceTerminalInputGuard.Scope = .pane,
+        at interactionAt: Date? = nil
     ) async {
-        let interactionAt = windowManager.activityNow()
+        let interactionAt = interactionAt ?? windowManager.activityNow()
         guard
             let room = await tmuxService.terminalInteractionRoom(
                 target: target,
@@ -147,10 +201,18 @@ extension AppCoordinator {
             ) else {
             return
         }
+        let attributed = Self.attributedInteractionPane(
+            target: target,
+            scope: scope,
+            expectedWorkspacePane: expectedWorkspacePane,
+            room: room
+        )
         recordLivePaneUserInteraction(
             sessionName: room.sessionName,
             sessionID: room.sessionID,
             orbieHostID: room.orbieHostID,
+            paneID: attributed.paneID,
+            paneUUID: attributed.paneUUID,
             at: interactionAt
         )
     }
@@ -159,6 +221,8 @@ extension AppCoordinator {
         sessionName: String,
         sessionID: UUID?,
         orbieHostID: UUID?,
+        paneID: String? = nil,
+        paneUUID: UUID? = nil,
         at now: Date? = nil
     ) {
         let isOrbie = orbieHostID != nil || isOrbieResourceRoom(id: sessionID, name: sessionName)
@@ -166,13 +230,15 @@ extension AppCoordinator {
             sessionName: sessionName,
             sessionID: sessionID,
             isOrbie: isOrbie,
+            paneID: paneID,
+            paneUUID: paneUUID,
             at: now
         )
     }
 
     /// Credits a Files mutation (Markdown save or finished upload) to either
     /// a verified live resource room or its source terminal pane.
-    package func recordFileBrowserUserInteraction(paneID: String?, resourceSessionID: UUID?) {
+    func recordFileBrowserUserInteraction(paneID: String?, resourceSessionID: UUID?) {
         if let resourceSessionID, let room = try? resourceRooms.resolve(resourceSessionID) {
             recordRoomUserInteraction(sessionName: room.name, sessionID: room.id)
             return
@@ -189,7 +255,7 @@ extension AppCoordinator {
         return !name.isEmpty && resourceRooms.sessions.first(where: { $0.name == name })?.orbieHostID != nil
     }
 
-    package nonisolated static func isSimulatorUserInteraction(_ operation: RemoteSimulatorControlOperation) -> Bool {
+    nonisolated static func isSimulatorUserInteraction(_ operation: RemoteSimulatorControlOperation) -> Bool {
         switch operation {
         case .takeControl,
              .touch,
@@ -202,7 +268,7 @@ extension AppCoordinator {
         }
     }
 
-    package nonisolated static func isBrowserUserInteraction(_ operation: RemoteBrowserOperation) -> Bool {
+    nonisolated static func isBrowserUserInteraction(_ operation: RemoteBrowserOperation) -> Bool {
         switch operation {
         case .create,
              .openPane,
@@ -231,7 +297,7 @@ extension AppCoordinator {
         }
     }
 
-    package nonisolated static func isFileBrowserUserInteraction(_ operation: FileBrowserOperation) -> Bool {
+    nonisolated static func isFileBrowserUserInteraction(_ operation: FileBrowserOperation) -> Bool {
         switch operation {
         case .saveMarkdown,
              .upload(.finish),
@@ -250,7 +316,7 @@ extension AppCoordinator {
         }
     }
 
-    package func refreshResourceRooms() {
+    func refreshResourceRooms() {
         let ids = hostFileTabs.tabs.compactMap(\.resourceSessionID)
             + agentBrowser.sharedBrowserTabs.compactMap(\.resourceSessionID)
             + agentSimulator.sharedSimulatorTabs.compactMap(\.resourceSessionID)
@@ -425,7 +491,7 @@ extension AppCoordinator {
         }
     }
 
-    package func setRoomPinned(
+    func setRoomPinned(
         _ pinned: Bool,
         for sessionName: String,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
@@ -501,7 +567,7 @@ extension AppCoordinator {
         await connectedViewerManager?.pushSessionStateToAll()
     }
 
-    package func setCLISessionPinned(_ pinned: Bool, sessionId: String?, paneId: String?) async throws {
+    func setCLISessionPinned(_ pinned: Bool, sessionId: String?, paneId: String?) async throws {
         if
             let sessionId,
             await !tmuxService.sessionExists(named: sessionId),
@@ -526,7 +592,7 @@ extension AppCoordinator {
         )
     }
 
-    package func handleResourceTab(_ request: ResourceTabRequest) async throws -> ResourceTabResponse {
+    func handleResourceTab(_ request: ResourceTabRequest) async throws -> ResourceTabResponse {
         let session = try resourceRooms.reserve(request.sessionID)
         defer {
             resourceRooms.release(session.id)
@@ -536,7 +602,7 @@ extension AppCoordinator {
         case let .open(kind, location):
             switch kind {
             case .files:
-                let file = try hostFileTabs.open(session: session, directory: location)
+                let file = try hostFileTabs.open(session: session, directory: location, sourceRoomID: request.sourceRoomID)
                 do {
                     try sessionTabLayouts.placeNewHumanFile(
                         file.id, sessionID: session.id, catalog: roomTabCatalogs[session.id] ?? [],
@@ -558,7 +624,7 @@ extension AppCoordinator {
                 } else {
                     url = nil
                 }
-                let tab = try await agentBrowser.openResourceBrowser(session: session, url: url)
+                let tab = try await agentBrowser.openResourceBrowser(session: session, url: url, sourceRoomID: request.sourceRoomID)
                 do { _ = try resourceRooms.resolve(session.id) }
                 catch {
                     agentBrowser.closeResourceRoom(session.id)
@@ -570,7 +636,7 @@ extension AppCoordinator {
                 recordRoomUserInteraction(sessionName: session.name, sessionID: session.id)
                 return .init(browser: descriptor)
             case .simulator:
-                let tab = try await agentSimulator.openResourceSimulator(session: session) { [weak self] in
+                let tab = try await agentSimulator.openResourceSimulator(session: session, sourceRoomID: request.sourceRoomID) { [weak self] in
                     guard let self else { throw CancellationError() }
                     _ = try self.resourceRooms.resolve(session.id)
                 }
@@ -624,12 +690,12 @@ extension AppCoordinator {
         }
     }
 
-    package struct ResourceAgentTarget {
+    struct ResourceAgentTarget {
         package let agent: ResourceAgent
         package let owner: SimulatorOwner
     }
 
-    package func resourceAgents(in sessionID: UUID) async throws -> [ResourceAgentTarget] {
+    func resourceAgents(in sessionID: UUID) async throws -> [ResourceAgentTarget] {
         @Dependency(SimulatorSystemClient.self) var system
         guard
             let registry = pluginRegistry,
@@ -684,7 +750,7 @@ extension AppCoordinator {
     /// Returns true if any live pane belonging to persistent `sessionID` (or `sessionName`
     /// when `sessionID` is unavailable) is currently claimed by a unified Room on this Host,
     /// or if local Host identity cannot be verified while claimed Agents exist (#2/#3).
-    package func localSessionHasClaimedWorkspaceAgents(sessionID: UUID?, sessionName: String? = nil) async -> Bool {
+    func localSessionHasClaimedWorkspaceAgents(sessionID: UUID?, sessionName: String? = nil) async -> Bool {
         let claimed = workspaceRoomStore.claimedAgentIDs
         guard !claimed.isEmpty else { return false }
         guard let localHostID = workspaceRecovery?.hostID else { return true }
@@ -703,7 +769,7 @@ extension AppCoordinator {
         }
     }
 
-    package enum CloseMembershipAuthority: Equatable, Sendable {
+    enum CloseMembershipAuthority: Equatable, Sendable {
         /// Caller shares this Host's authoritative `workspaceRoomStore` (local UI, hosted Relay
         /// account, or self-hosted Host configured with the same Primary Room Host).
         case localStore
@@ -715,16 +781,16 @@ extension AppCoordinator {
     }
 
     @MainActor
-    private final class CloseAuthoritySnapshotBox {
+    final private class CloseAuthoritySnapshotBox {
         package var snapshot: WorkspaceRoomsSnapshot?
     }
 
     @MainActor
-    private final class CloseFreshPanesBox {
+    final private class CloseFreshPanesBox {
         package var panes: [PaneInfo] = []
     }
 
-    package func resolveCloseMembershipAuthority(callerSourceKey: String?) -> CloseMembershipAuthority {
+    func resolveCloseMembershipAuthority(callerSourceKey: String?) -> CloseMembershipAuthority {
         let trimmed = callerSourceKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
         if normalized == nil || normalized == workspaceRoomStore.notesReconcileSourceKey {
@@ -743,7 +809,7 @@ extension AppCoordinator {
     /// Builds paired async refresh + synchronous pre-kill ownership checks for a close
     /// operation, routing against the caller's authoritative Room source and fencing against
     /// mid-close source/account switches (including switches during confirmation dialogs) (#2/#3).
-    package func makeCloseMembershipGuards(
+    func makeCloseMembershipGuards(
         callerSourceKey: String?,
         expectedSourceToken: WorkspaceRoomSourceToken? = nil,
         verify: @escaping @MainActor @Sendable (CloseMembershipAuthority, WorkspaceRoomsSnapshot?) throws -> Void
@@ -811,7 +877,7 @@ extension AppCoordinator {
     /// Synchronously verifies right before physical close that no live pane in the target
     /// session is claimed by a unified Room, failing closed when Host/pane identity cannot
     /// be confirmed while claimed Room Agents exist (#2/#3).
-    package func verifyLocalSessionUnclaimedForClose(
+    func verifyLocalSessionUnclaimedForClose(
         sessionID: UUID?,
         sessionName: String? = nil,
         additionalPanes: [PaneInfo] = [],
@@ -834,7 +900,7 @@ extension AppCoordinator {
         let claimed = effectiveSnapshot.claimedAgentIDs
         guard !claimed.isEmpty else { return }
         guard let localHostID = workspaceRecovery?.hostID else {
-            throw FileBrowserError.message("This directory contains Agents belonging to a Room and cannot be closed as a whole.")
+            throw FileBrowserError.message("This folder contains Agents belonging to a Room and cannot be closed as a whole.")
         }
         let allInfoPanes = tmuxService.panes + additionalPanes
         let matchingInfoPanes: [PaneInfo] = if let sessionID {
@@ -852,22 +918,22 @@ extension AppCoordinator {
             []
         }
         if sessionID == nil && sessionName == nil {
-            throw FileBrowserError.message("This directory contains Agents belonging to a Room and cannot be closed as a whole.")
+            throw FileBrowserError.message("This folder contains Agents belonging to a Room and cannot be closed as a whole.")
         }
         for pane in matchingInfoPanes {
             guard let paneUUID = pane.workspaceIdentity?.paneID else {
-                throw FileBrowserError.message("This directory contains Agents belonging to a Room and cannot be closed as a whole.")
+                throw FileBrowserError.message("This folder contains Agents belonging to a Room and cannot be closed as a whole.")
             }
             if claimed.contains(AgentID(hostID: localHostID, paneID: paneUUID)) {
-                throw FileBrowserError.message("This directory contains Agents belonging to a Room and cannot be closed as a whole.")
+                throw FileBrowserError.message("This folder contains Agents belonging to a Room and cannot be closed as a whole.")
             }
         }
         for pane in matchingStatePanes {
             guard let paneUUID = pane.workspaceIdentity?.paneID else {
-                throw FileBrowserError.message("This directory contains Agents belonging to a Room and cannot be closed as a whole.")
+                throw FileBrowserError.message("This folder contains Agents belonging to a Room and cannot be closed as a whole.")
             }
             if claimed.contains(AgentID(hostID: localHostID, paneID: paneUUID)) {
-                throw FileBrowserError.message("This directory contains Agents belonging to a Room and cannot be closed as a whole.")
+                throw FileBrowserError.message("This folder contains Agents belonging to a Room and cannot be closed as a whole.")
             }
         }
     }
@@ -875,7 +941,7 @@ extension AppCoordinator {
     /// Synchronously verifies right before physical close that no live pane in the target
     /// window is claimed by a unified Room, failing closed when Host/pane identity cannot
     /// be confirmed while claimed Room Agents exist (#2/#3).
-    package func verifyLocalWindowUnclaimedForClose(
+    func verifyLocalWindowUnclaimedForClose(
         windowID: UUID?,
         windowTarget: String,
         sessionName: String? = nil,
@@ -903,7 +969,7 @@ extension AppCoordinator {
             if let windowID, let paneWindowID = pane.workspaceIdentity?.windowID {
                 return paneWindowID == windowID
             }
-            if pane.stableWindowId == windowTarget || pane.tmuxWindowId == windowTarget || "\(pane.sessionName):\(pane.windowIndex)" == windowTarget {
+            if pane.stableWindowId == windowTarget || pane.tmuxWindowId == windowTarget || windowTarget == "\(pane.sessionName):\(pane.windowIndex)" {
                 return sessionName == nil || pane.sessionName == sessionName
             }
             return false
@@ -912,7 +978,7 @@ extension AppCoordinator {
             if let windowID, let paneWindowID = pane.workspaceIdentity?.windowID {
                 return paneWindowID == windowID
             }
-            if pane.stableWindowId == windowTarget || pane.tmuxWindowId == windowTarget || "\(pane.sessionName):\(pane.windowIndex)" == windowTarget {
+            if pane.stableWindowId == windowTarget || pane.tmuxWindowId == windowTarget || windowTarget == "\(pane.sessionName):\(pane.windowIndex)" {
                 return sessionName == nil || pane.sessionName == sessionName
             }
             return false
@@ -938,7 +1004,7 @@ extension AppCoordinator {
     /// Synchronously verifies right before physical close that a single-pane close still
     /// matches its authorized Room membership (either member of `expectedWorkspaceRoomID`
     /// or unclaimed fallback when `requireUnclaimedMembership` is true) (#2/#3).
-    package func verifyLocalPaneMembershipForClose(
+    func verifyLocalPaneMembershipForClose(
         paneID: String,
         paneUUID: UUID?,
         expectedWorkspaceRoomID: UUID?,
@@ -994,12 +1060,12 @@ extension AppCoordinator {
                 let localHostID = workspaceRecovery?.hostID,
                 let effectivePaneUUID,
                 !effectiveSnapshot.claimedAgentIDs.contains(AgentID(hostID: localHostID, paneID: effectivePaneUUID)) else {
-                throw FileBrowserError.message("This Agent now belongs to a Room and cannot be closed from this directory.")
+                throw FileBrowserError.message("This Agent now belongs to a Room and cannot be closed from this folder.")
             }
         }
     }
 
-    package func closeResourceRoom(
+    func closeResourceRoom(
         _ session: ResourceRoom,
         skipArchive: Bool = false,
         expectedPaneIDs: [String]? = nil,

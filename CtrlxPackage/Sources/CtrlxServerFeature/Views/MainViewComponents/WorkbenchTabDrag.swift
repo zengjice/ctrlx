@@ -211,8 +211,9 @@ private struct WorkbenchDragModifier<Preview: View>: ViewModifier {
             })
         } else {
             content.onDrag {
-                var drag = context?.drag(payload)
-                drag?.group = group
+                var draft = context?.drag(payload)
+                draft?.group = group
+                let drag = draft
                 let type: UTType = drag == nil ? .ctrlxTabDrag : .ctrlxWorkbenchTab
                 WorkbenchTabDrag.active = (payload, drag)
                 let provider = NSItemProvider()
@@ -369,7 +370,8 @@ struct SharedWorkbenchTabLayout {
             let byID = Dictionary(fallback.compactMap { tab in ids[tab].map { ($0, tab) } }, uniquingKeysWith: { first, _ in first })
             if layout.ordersGroups == true || !localGroups.isEmpty {
                 let entries = RoomTabEntry.grouped(fallback, preserveGroupPositions: true) { tab in
-                    (localGroups[tab] ?? groups[tab]).map(RoomTabGroup.manual) ?? sourcePane(tab).map(RoomTabGroup.pane)
+                    (localGroups[tab] ?? groups[tab]).map(RoomTabGroup.manual)
+                        ?? sourcePane(tab).flatMap(ResourceTabKind.init(autoGroupKey:)).map(RoomTabGroup.resource)
                 }
                 let localRows = Set(entries.filter { entry in
                     entry.tabs.contains { localGroups[$0] != nil } && entry.tabs.contains { ids[$0] == nil }
@@ -380,8 +382,8 @@ struct SharedWorkbenchTabLayout {
                 var seen: Set<RoomTabEntry<TabDragPayload>.ID> = []
                 var orderedRows = sharedOrder.compactMap { owners[$0] }.filter { !localRows.contains($0) && seen.insert($0).inserted }.compactMap { rows[$0] }
                 if layout.ordersGroups != true {
-                    orderedRows = orderedRows.filter { $0.sourcePaneID == nil }
-                        + entries.filter { $0.sourcePaneID != nil && seen.contains($0.id) }
+                    orderedRows = orderedRows.filter { !$0.isAutomaticGroup }
+                        + entries.filter { $0.isAutomaticGroup && seen.contains($0.id) }
                 }
                 var ordered = orderedRows.makeIterator()
                 return entries.flatMap { entry in
@@ -417,6 +419,9 @@ struct SharedWorkbenchTabLayout {
             snapshot.layout.supportsGroupReordering == true, !ids.isEmpty,
             moving.isSubset(of: Set(order)) else { return false }
         let group = ids.lazy.compactMap { snapshot.layout.groups[$0] }.first
+        if group == nil, sourcePaneID != nil, snapshot.layout.supportsResourceKindGroups != true {
+            return false
+        }
         if let group {
             ids = snapshot.layout.order.filter { snapshot.layout.groups[$0] == group }
         } else if let sourcePaneID, !snapshot.sourcePanes.isEmpty {
@@ -433,7 +438,8 @@ struct SharedWorkbenchTabLayout {
             }
         }, moving: ids, sourcePanes: snapshot.sourcePanes, paneOrder: snapshot.paneOrder)
         let entries = RoomTabEntry.grouped(complete.order, preserveGroupPositions: true) { tab in
-            complete.groups[tab].map(RoomTabGroup.manual) ?? snapshot.sourcePanes[tab].map(RoomTabGroup.pane)
+            complete.groups[tab].map(RoomTabGroup.manual)
+                ?? snapshot.sourcePanes[tab].flatMap(ResourceTabKind.init(autoGroupKey:)).map(RoomTabGroup.resource)
         }
         let owners = Dictionary(uniqueKeysWithValues: entries.flatMap { row in row.tabs.map { ($0, row.id) } })
         let visible = Set(initial)

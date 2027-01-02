@@ -73,6 +73,30 @@ public enum ResourceTabKind: String, Codable, Sendable, CaseIterable {
     case files
     case browser
     case simulator
+
+    public static let canonicalGroupOrder: [Self] = [.files, .browser, .simulator]
+
+    public var autoGroupKey: String {
+        "resource:\(rawValue)"
+    }
+
+    public var displayName: String {
+        switch self {
+        case .files: "Files"
+        case .browser: "Browser"
+        case .simulator: "Simulator"
+        }
+    }
+
+    public static var canonicalGroupKeys: [String] {
+        canonicalGroupOrder.map(\.autoGroupKey)
+    }
+
+    public init?(autoGroupKey: String) {
+        let prefix = "resource:"
+        guard autoGroupKey.hasPrefix(prefix) else { return nil }
+        self.init(rawValue: String(autoGroupKey.dropFirst(prefix.count)))
+    }
 }
 
 public struct ResourceTabRequest: CommandSpec, Equatable {
@@ -85,6 +109,10 @@ public struct ResourceTabRequest: CommandSpec, Equatable {
     public let expectedPaneIDs: [String]?
     /// Optional Room source key identifying the caller's authoritative Room catalog (#2/#3).
     public let workspaceSourceKey: String?
+    /// Optional unified `WorkspaceRoom.id` attribution when a manual resource tab is opened
+    /// from a unified Room. Omitted (`nil`) when opened from a Folder so Folder-created manual
+    /// resources stay scoped to that Folder and never leak into unified Rooms.
+    public let sourceRoomID: UUID?
 
     public enum Operation: Codable, Sendable, Equatable {
         case open(kind: ResourceTabKind, location: String?)
@@ -101,13 +129,15 @@ public struct ResourceTabRequest: CommandSpec, Equatable {
         operation: Operation,
         skipArchive: Bool? = nil,
         expectedPaneIDs: [String]? = nil,
-        workspaceSourceKey: String? = nil
+        workspaceSourceKey: String? = nil,
+        sourceRoomID: UUID? = nil
     ) {
         self.sessionID = sessionID
         self.operation = operation
         self.skipArchive = skipArchive
         self.expectedPaneIDs = expectedPaneIDs
         self.workspaceSourceKey = workspaceSourceKey
+        self.sourceRoomID = sourceRoomID
     }
 
     public var commandType: CommandType {

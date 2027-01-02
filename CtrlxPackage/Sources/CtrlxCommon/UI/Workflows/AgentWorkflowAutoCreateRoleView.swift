@@ -8,6 +8,15 @@ struct AgentWorkflowAutoCreateRoleView: View {
         let name: String
         let pluginID: String?
         let hostID: UUID?
+        let workingDirectory: String?
+
+        init(id: UUID, name: String, pluginID: String?, hostID: UUID?, workingDirectory: String? = nil) {
+            self.id = id
+            self.name = name
+            self.pluginID = pluginID
+            self.hostID = hostID
+            self.workingDirectory = workingDirectory
+        }
     }
 
     let endpoint: AgentWorkflowEndpoint
@@ -21,6 +30,8 @@ struct AgentWorkflowAutoCreateRoleView: View {
     var hostStatusesByID: [UUID: AgentWorkflowRoomCatalog.HostStatus] = [:]
     var availableForkRoles: [ForkRoleOption] = []
     var availableForkAgents: [AgentWorkflowInstance] = []
+    var lockedWorkingDirectoryByHostID: [UUID: String] = [:]
+    var homeDirectoriesByHostID: [UUID: String] = [:]
     var followedWorkingDirectory: String?
     var followedWorkingDirectoryForHost: ((UUID) -> String?)?
     var allowsRemoval = true
@@ -76,22 +87,25 @@ struct AgentWorkflowAutoCreateRoleView: View {
         if !trimmedRole.isEmpty {
             return trimmedRole
         }
-        if let trimmedWorkflow = workflowWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !trimmedWorkflow.isEmpty {
+        if
+            let trimmedWorkflow = workflowWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !trimmedWorkflow.isEmpty {
             return trimmedWorkflow
         }
         switch destination {
         case .existingRoom:
-            if let selectedSession,
-               let matched = sessions.first(where: { AgentWorkflowSessionReference($0.identity) == selectedSession }) {
+            if
+                let selectedSession,
+                let matched = sessions.first(where: { AgentWorkflowSessionReference($0.identity) == selectedSession }) {
                 let trimmedSessionDir = matched.directory.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmedSessionDir.isEmpty {
                     return trimmedSessionDir
                 }
             }
         case .followBoundRole:
-            if let trimmedFollowed = followedWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !trimmedFollowed.isEmpty {
+            if
+                let trimmedFollowed = followedWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !trimmedFollowed.isEmpty {
                 return trimmedFollowed
             }
         case .newRoom:
@@ -110,7 +124,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
         let directoryKey = (providerID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? ""
             : (effectiveDirectory ?? "")
-        let prefix: String = if roomID != nil || hostID != nil {
+        let prefix = if roomID != nil || hostID != nil {
             "\(roomID?.uuidString ?? "")|\(hostID?.uuidString ?? "")|"
         } else {
             ""
@@ -141,6 +155,8 @@ struct AgentWorkflowAutoCreateRoleView: View {
         hostStatusesByID: [UUID: AgentWorkflowRoomCatalog.HostStatus] = [:],
         availableForkRoles: [ForkRoleOption] = [],
         availableForkAgents: [AgentWorkflowInstance] = [],
+        lockedWorkingDirectoryByHostID: [UUID: String] = [:],
+        homeDirectoriesByHostID: [UUID: String] = [:],
         followedWorkingDirectory: String? = nil,
         followedWorkingDirectoryForHost: ((UUID) -> String?)? = nil,
         allowsRemoval: Bool = true,
@@ -157,6 +173,8 @@ struct AgentWorkflowAutoCreateRoleView: View {
         self.hostStatusesByID = hostStatusesByID
         self.availableForkRoles = availableForkRoles
         self.availableForkAgents = availableForkAgents
+        self.lockedWorkingDirectoryByHostID = lockedWorkingDirectoryByHostID
+        self.homeDirectoriesByHostID = homeDirectoriesByHostID
         self.followedWorkingDirectory = followedWorkingDirectory
         self.followedWorkingDirectoryForHost = followedWorkingDirectoryForHost
         self.allowsRemoval = allowsRemoval
@@ -193,7 +211,9 @@ struct AgentWorkflowAutoCreateRoleView: View {
     }
 
     private var eligibleForkRoles: [ForkRoleOption] {
-        availableForkRoles.filter { option in
+        let hostHome = effectiveForkHostHome
+        let lockedDir = effectiveLockedForkDirectory
+        return availableForkRoles.filter { option in
             guard option.id != role.id else { return false }
             let optionHostID = option.hostID ?? hostID
             guard optionHostID == effectiveTargetHostID else { return false }
@@ -202,18 +222,98 @@ struct AgentWorkflowAutoCreateRoleView: View {
                     return false
                 }
             }
+            if
+                let lockedDir,
+                let roleDir = option.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !roleDir.isEmpty {
+                let normalized = AgentWorkflowDirectoryPath.normalize(roleDir, homeDirectory: hostHome)
+                guard normalized == lockedDir else { return false }
+            }
             return true
         }
     }
 
+    private var effectiveForkHostHome: String? {
+        homeDirectoriesByHostID[effectiveTargetHostID]
+            ?? (effectiveTargetHostID == hostID ? endpoint.hostHomeDirectory : nil)
+    }
+
+    private var effectiveLockedForkDirectory: String? {
+        let hostHome = effectiveForkHostHome
+        if let locked = lockedWorkingDirectoryByHostID[effectiveTargetHostID] {
+            let normalized = AgentWorkflowDirectoryPath.normalize(locked, homeDirectory: hostHome)
+            if !normalized.isEmpty {
+                return normalized
+            }
+        }
+        if let target = normalizedWorkflowDirectory {
+            let normalized = AgentWorkflowDirectoryPath.normalize(target, homeDirectory: hostHome)
+            if !normalized.isEmpty {
+                return normalized
+            }
+        }
+        return nil
+    }
+
     private var eligibleForkAgents: [AgentWorkflowInstance] {
-        availableForkAgents.filter { instance in
+        let hostHome = effectiveForkHostHome
+        let lockedDir = effectiveLockedForkDirectory
+        return availableForkAgents.filter { instance in
             guard instance.hostID == effectiveTargetHostID else { return false }
             guard AgentForkSource.isValidSessionID(instance.conversationID, pluginID: instance.pluginID) else { return false }
             if let engine = engines.first(where: { $0.id == instance.pluginID }), engine.supportsFork == false {
                 return false
             }
+            if let lockedDir {
+                let instanceDir = AgentWorkflowDirectoryPath.normalize(instance.workingDirectory, homeDirectory: hostHome)
+                guard instanceDir == lockedDir else { return false }
+            }
             return true
+        }
+    }
+
+    private var forkSourceConflictMessage: String? {
+        guard mode == .fork, let forkSource else { return nil }
+        switch forkSource {
+        case let .agent(target):
+            guard let live = availableForkAgents.first(where: { $0.agentID == target.agentID }) else {
+                // Offline or unavailable saved source: keep draft readable without blocking save.
+                return nil
+            }
+            if live.hostID != effectiveTargetHostID {
+                return "The saved Fork source belongs to another Host. Choose an eligible Fork source on this Host."
+            }
+            if let lockedDir = effectiveLockedForkDirectory {
+                let instanceDir = AgentWorkflowDirectoryPath.normalize(live.workingDirectory, homeDirectory: effectiveForkHostHome)
+                if instanceDir != lockedDir {
+                    return "The saved Fork source is in a different working directory. Choose a Fork source in the same directory."
+                }
+            }
+            if !eligibleForkAgents.contains(where: { $0.agentID == target.agentID }) {
+                return "The saved Fork source is no longer eligible for native Fork. Choose another Fork source."
+            }
+            return nil
+        case let .role(sourceRoleID):
+            guard let option = availableForkRoles.first(where: { $0.id == sourceRoleID }) else {
+                return nil
+            }
+            let optionHostID = option.hostID ?? hostID
+            if optionHostID != effectiveTargetHostID {
+                return "The saved Fork source role belongs to another Host. Choose an eligible Fork source on this Host."
+            }
+            if
+                let lockedDir = effectiveLockedForkDirectory,
+                let roleDir = option.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !roleDir.isEmpty {
+                let normalized = AgentWorkflowDirectoryPath.normalize(roleDir, homeDirectory: effectiveForkHostHome)
+                if normalized != lockedDir {
+                    return "The saved Fork source role is in a different working directory. Choose a Fork source in the same directory."
+                }
+            }
+            guard eligibleForkRoles.contains(where: { $0.id == sourceRoleID }) else {
+                return "The saved Fork source role is no longer eligible on this Host. Choose another Fork source."
+            }
+            return nil
         }
     }
 
@@ -325,6 +425,9 @@ struct AgentWorkflowAutoCreateRoleView: View {
             if forkSource == nil {
                 return "Choose a Fork source role or live Agent."
             }
+            if let conflict = forkSourceConflictMessage {
+                return conflict
+            }
             if forkModelPolicy == .custom, modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return "Choose a custom model or switch Fork model policy to Inherit source."
             }
@@ -377,6 +480,11 @@ struct AgentWorkflowAutoCreateRoleView: View {
                                 }
                             }
                             .accessibilityIdentifier("workflow-autocreate-fork-source")
+                            if let conflict = forkSourceConflictMessage {
+                                Text(conflict)
+                                    .font(.caption).foregroundStyle(.orange)
+                                    .accessibilityIdentifier("workflow-autocreate-fork-source-conflict")
+                            }
                             Text("Forks the source Agent's native conversation using the same engine on the same Host. Inherits source Provider and Model by default.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
@@ -501,7 +609,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
                         }
                         .accessibilityIdentifier("workflow-autocreate-host")
                     }
-                    Picker("Room", selection: $destination) {
+                    Picker("Folder", selection: $destination) {
                         ForEach(AgentWorkflowAgentLaunchSpec.Destination.allCases, id: \.self) { option in
                             Text(option.title).tag(option)
                         }
@@ -510,55 +618,55 @@ struct AgentWorkflowAutoCreateRoleView: View {
 
                     switch destination {
                     case .followBoundRole:
-                        TextField("Working directory override (optional)", text: $workingDirectory)
+                        TextField("Working folder override (optional)", text: $workingDirectory)
                             .accessibilityIdentifier("workflow-autocreate-directory")
                         if let target = normalizedWorkflowDirectory {
-                            Text("Defaults to the workflow target directory (\(target)) unless overridden above. Creates an Agent tab in the bound role's Room.")
+                            Text("Defaults to the workflow target folder (\(target)) unless overridden above. Creates an Agent tab in the bound role's folder.")
                                 .font(.caption).foregroundStyle(.secondary)
                         } else {
                             Text(mode == .fork
-                                ? "Creates a forked Agent tab in the source or bound role's Room and working directory when this role is first reached."
-                                : "Creates a fresh Agent tab in the bound role's Room and working directory when this role is first reached.")
+                                ? "Creates a forked Agent tab in the source or bound role's folder when this role is first reached."
+                                : "Creates a fresh Agent tab in the bound role's folder when this role is first reached.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     case .existingRoom:
-                        Picker("Target Room", selection: $session) {
-                            Text("Choose a Room").tag(AgentWorkflowSessionReference?.none)
+                        Picker("Target Folder", selection: $session) {
+                            Text("Choose a Folder").tag(AgentWorkflowSessionReference?.none)
                             ForEach(sessions) { item in
                                 Text(item.name).tag(Optional(AgentWorkflowSessionReference(item.identity)))
                             }
                             if let session, !sessions.contains(where: { AgentWorkflowSessionReference($0.identity) == session }) {
-                                Text("Unavailable Room").tag(Optional(session))
+                                Text("Unavailable Folder").tag(Optional(session))
                             }
                         }
                         .accessibilityIdentifier("workflow-autocreate-room")
-                        TextField("Working directory override (optional)", text: $workingDirectory)
+                        TextField("Working folder override (optional)", text: $workingDirectory)
                             .accessibilityIdentifier("workflow-autocreate-directory")
                         if let target = normalizedWorkflowDirectory {
-                            Text("Defaults to the workflow target directory (\(target)) inside the selected Room unless overridden above.")
+                            Text("Defaults to the workflow target folder (\(target)) inside the selected folder unless overridden above.")
                                 .font(.caption).foregroundStyle(.secondary)
                         } else {
-                            Text("Creates a fresh Agent tab inside the selected Room when this role is first reached.")
+                            Text("Creates a fresh Agent tab inside the selected folder when this role is first reached.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     case .newRoom:
-                        TextField("Room name (optional)", text: $roomName)
+                        TextField("Folder label (optional)", text: $roomName)
                             .accessibilityIdentifier("workflow-autocreate-room-name")
                         TextField(
-                            normalizedWorkflowDirectory == nil ? "Working directory" : "Working directory (defaults to workflow target)",
+                            normalizedWorkflowDirectory == nil ? "Working folder" : "Working folder (defaults to workflow target)",
                             text: $workingDirectory
                         )
                         .accessibilityIdentifier("workflow-autocreate-directory")
                         if let target = normalizedWorkflowDirectory {
-                            Text("Leaves room creation in the workflow target directory (\(target)) when blank.")
+                            Text("Starts in the workflow target folder (\(target)) when blank.")
                                 .font(.caption).foregroundStyle(.secondary)
                         } else {
-                            Text("Creates a new Room and Agent tab in this directory when this role is first reached.")
+                            Text("Starts an Agent tab in this folder when this role is first reached.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     if mode == .fork, selectedEngine?.forkRequiresCurrentDirectory == true {
-                        Text("OpenCode Fork requires the source Agent's current working directory.")
+                        Text("OpenCode Fork requires the source Agent's current working folder.")
                             .font(.caption).foregroundStyle(.orange)
                     }
                 }
@@ -637,8 +745,9 @@ struct AgentWorkflowAutoCreateRoleView: View {
             guard mode == .fork, let newValue else { return }
             switch newValue {
             case let .role(roleID):
-                if let matched = availableForkRoles.first(where: { $0.id == roleID }),
-                   let rolePlugin = matched.pluginID, !rolePlugin.isEmpty {
+                if
+                    let matched = availableForkRoles.first(where: { $0.id == roleID }),
+                    let rolePlugin = matched.pluginID, !rolePlugin.isEmpty {
                     pluginID = rolePlugin
                 }
             case let .agent(target):

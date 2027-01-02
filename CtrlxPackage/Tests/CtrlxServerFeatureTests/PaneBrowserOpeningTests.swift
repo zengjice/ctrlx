@@ -161,6 +161,51 @@
             }
         }
 
+        @Test("Resource tab requests propagate sourceRoomID on Files and Browser tabs and child web popups inherit it")
+        func resourceTabsPropagateAndInheritSourceRoomID() async throws {
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            } operation: {
+                let (service, runtime) = fixture()
+                let coordinator = AppCoordinator(agentBrowser: service)
+                let session = ResourceRoom(id: UUID(), name: "work", directory: "/tmp")
+                let roomID = UUID()
+                coordinator.resourceRooms.restore([session])
+                coordinator.resourceRooms.retainResources(in: [session.id])
+
+                let browserResp = try await coordinator.handleResourceTab(
+                    .init(sessionID: session.id, operation: .open(kind: .browser, location: "https://example.com/room"), sourceRoomID: roomID)
+                )
+                let browser = try #require(browserResp.browser)
+                #expect(browser.sourceRoomID == roomID)
+                #expect(browser.sourcePaneID == nil)
+
+                // Child popup inherits sourceRoomID from parent Room-attributed browser tab (even without sourceRoom in route)
+                var childRoute = try #require(runtime.requests.first)
+                childRoute.removeValue(forKey: "sourceRoom")
+                let popupUUID = UUID()
+                service.browserTabCreated(popupUUID.uuidString, view: NSView(), route: childRoute, owner: "", parent: browser.id.uuidString)
+                let popup = try #require(service.sharedBrowserTabs.first(where: { $0.id == popupUUID }))
+                #expect(popup.sourceRoomID == roomID)
+                #expect(popup.sourcePaneID == nil)
+
+                // Files tab opened from Room preserves sourceRoomID while Folder-opened Files tab keeps nil
+                let roomFileResp = try await coordinator.handleResourceTab(
+                    .init(sessionID: session.id, operation: .open(kind: .files, location: "/tmp"), sourceRoomID: roomID)
+                )
+                #expect(roomFileResp.file?.sourceRoomID == roomID)
+
+                let folderFileResp = try await coordinator.handleResourceTab(
+                    .init(sessionID: session.id, operation: .open(kind: .files, location: "/tmp"))
+                )
+                #expect(folderFileResp.file?.sourceRoomID == nil)
+
+                await service.shutdown()
+            }
+        }
+
         @Test("A terminal link's new independent page attaches to the source native window")
         func independentLinkFollowsClaimedWindow() async throws {
             let (service, runtime) = fixture()

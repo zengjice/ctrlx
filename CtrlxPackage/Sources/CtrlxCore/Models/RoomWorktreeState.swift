@@ -55,7 +55,7 @@ package struct RoomWorktreeState {
         guard
             query.enabled, query.unavailableReason == nil,
             self.query == query, !isLoading, let plan else {
-            throw AgentForkError("Check the selected directory before creating a worktree.")
+            throw AgentForkError("Check the selected folder before creating a worktree.")
         }
         return try plan.request(name: name.trimmingCharacters(in: .whitespacesAndNewlines), allowUncommittedChanges: allowUncommittedChanges)
     }

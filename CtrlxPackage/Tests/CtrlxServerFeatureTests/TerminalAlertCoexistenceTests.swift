@@ -1,14 +1,14 @@
 #if os(macOS)
-    @testable import CtrlxCore
     import AppKit
     import CtrlxCommon
     import CtrlxNetworking
     import SwiftUI
     import Testing
+    @testable import CtrlxCore
     @testable import CtrlxServerCore
-    @testable import CtrlxServerWorkflows
-    @testable import CtrlxServerRuntime
     @testable import CtrlxServerFeature
+    @testable import CtrlxServerRuntime
+    @testable import CtrlxServerWorkflows
 
     @MainActor
     @Suite(.serialized)
@@ -31,7 +31,7 @@
 
             for (trigger, title, confirm) in [
                 ("close-running", "Close Tab?", "Close Anyway"),
-                ("close-last", "Close Room?", "Close Room"),
+                ("close-last", "Close Folder?", "Close Folder"),
                 ("agentLogout.%7", "Log Out and Log In?", "Log Out and Log In"),
             ] {
                 for confirms in [false, true] {

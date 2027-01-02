@@ -4,6 +4,7 @@ public enum AgentWorkflowWire {
     public static let version = 16
     public static let roomWorkflowVersion = 1
     public static let enhancementsVersion = 1
+    public static let acceptanceVersion = 1
     public static let maximumEncodedBytes = 256 * 1_024
     public static let imageEncodedBytes = 576 * 1_024
     public static let maximumDefinitionBytes = 128 * 1_024
@@ -26,8 +27,8 @@ public enum AgentWorkflowWire {
         return String(String.UnicodeScalarView(scalars))
     }
 
-    public static func validate(_ definition: AgentWorkflowDefinition) throws {
-        try definition.validate()
+    public static func validate(_ definition: AgentWorkflowDefinition, allowsCrossHost: Bool = false) throws {
+        try definition.validate(allowsCrossHost: allowsCrossHost)
         let tags = definition.tags ?? []
         guard
             tags.count <= 8, Set(tags.map { $0.lowercased() }).count == tags.count,
@@ -162,7 +163,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                  .remoteInstanceModels:
                 true
             case let .save(definition, _, _):
-                definition.roomID != nil
+                definition.hasCrossHostBindings
             case let .start(_, _, _, _, _, _, _, _, _, _, _, _, startRoomID):
                 startRoomID != nil
             default:
@@ -170,16 +171,85 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
             }
         }
 
+        public func normalizingStartPresetOptions() throws -> Self {
+            guard
+                case let .start(
+                    definitionID, expectedRevision, requestID, authorizationExpiresAt,
+                    initialInput, roleBindings, roleLaunchSpecs, notifyOnAgentCompletion,
+                    additionalAttachmentIDs, allowDirectoryMismatch, confirmedDirectoryFingerprint,
+                    presetOptions, startRoomID
+                ) = self,
+                let scenario = AgentWorkflowScenario.builtIn(id: definitionID),
+                let presetOptions else {
+                return self
+            }
+            let normalized = try presetOptions.normalizedOrNil(for: scenario)
+            return .start(
+                definitionID: definitionID,
+                expectedRevision: expectedRevision,
+                requestID: requestID,
+                authorizationExpiresAt: authorizationExpiresAt,
+                initialInput: initialInput,
+                roleBindings: roleBindings,
+                roleLaunchSpecs: roleLaunchSpecs,
+                notifyOnAgentCompletion: notifyOnAgentCompletion,
+                additionalAttachmentIDs: additionalAttachmentIDs,
+                allowDirectoryMismatch: allowDirectoryMismatch,
+                confirmedDirectoryFingerprint: confirmedDirectoryFingerprint,
+                presetOptions: normalized,
+                startRoomID: startRoomID
+            )
+        }
+
+        public var requiresPresetMaxRoundsCapability: Bool {
+            guard
+                case let .start(definitionID, _, _, _, _, _, _, _, _, _, _, presetOptions, _) = self,
+                let presetOptions,
+                presetOptions.maximumRounds != nil else {
+                return false
+            }
+            if let scenario = AgentWorkflowScenario.builtIn(id: definitionID) {
+                if let normalized = try? presetOptions.normalized(for: scenario) {
+                    return normalized.maximumRounds != nil
+                }
+                return true
+            }
+            return true
+        }
+
         public var requiresEnhancementsCapability: Bool {
             switch self {
             case let .save(definition, _, _):
-                definition.agentLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true
-            case let .start(_, _, _, _, _, _, roleLaunchSpecs, _, _, _, _, presetOptions, startRoomID):
-                presetOptions?.isEmpty == false
+                return definition.agentLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true
+            case let .start(definitionID, _, _, _, _, _, roleLaunchSpecs, _, _, _, _, presetOptions, startRoomID):
+                let effectivePresetOptions: AgentWorkflowPresetOptions?
+                if let presetOptions, let scenario = AgentWorkflowScenario.builtIn(id: definitionID) {
+                    if let normalized = try? presetOptions.normalized(for: scenario) {
+                        effectivePresetOptions = normalized.isEmpty ? nil : normalized
+                    } else {
+                        effectivePresetOptions = presetOptions
+                    }
+                } else {
+                    effectivePresetOptions = presetOptions?.isEmpty == false ? presetOptions : nil
+                }
+                return effectivePresetOptions != nil
                     || startRoomID != nil
                     || roleLaunchSpecs?.values.contains(where: \.usesEnhancementsFeature) == true
             case let .remoteWorkflow(remote):
-                remote.requiresEnhancementsCapability
+                return remote.requiresEnhancementsCapability
+            default:
+                return false
+            }
+        }
+
+        public var requiresAcceptanceCapability: Bool {
+            switch self {
+            case let .save(definition, _, _):
+                definition.usesAcceptanceFeature
+            case let .start(_, _, _, _, _, _, _, _, _, _, _, presetOptions, _):
+                presetOptions?.acceptance == true
+            case let .remoteWorkflow(remote):
+                remote.requiresAcceptanceCapability
             default:
                 false
             }
@@ -225,6 +295,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
     public let expectedHostID: UUID?
     public let roomWorkflowVersion: Int?
     public let workflowEnhancementsVersion: Int?
+    public let workflowAcceptanceVersion: Int?
     public let operation: Operation
 
     public init(
@@ -232,12 +303,14 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         expectedHostID: UUID? = nil,
         version: Int = AgentWorkflowWire.version,
         roomWorkflowVersion: Int? = nil,
-        workflowEnhancementsVersion: Int? = AgentWorkflowWire.enhancementsVersion
+        workflowEnhancementsVersion: Int? = AgentWorkflowWire.enhancementsVersion,
+        workflowAcceptanceVersion: Int? = AgentWorkflowWire.acceptanceVersion
     ) {
         self.version = version
         self.expectedHostID = expectedHostID
         self.roomWorkflowVersion = roomWorkflowVersion
         self.workflowEnhancementsVersion = workflowEnhancementsVersion
+        self.workflowAcceptanceVersion = workflowAcceptanceVersion
         self.operation = operation
     }
 
@@ -272,8 +345,6 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
     public let scenarioID: String?
     /// Stable role bindings supplied by Host list requests; older Hosts omit them.
     public let agentIDs: [AgentID]?
-    /// Optional logical Workspace Room binding for cross-Host Room workflows.
-    public let roomID: UUID?
     /// `true` for code-generated read-only built-in preset configurations.
     public let isBuiltIn: Bool?
 
@@ -293,7 +364,6 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
         self.tags = definition.tags
         self.scenarioID = definition.template?.scenarioID
         self.agentIDs = includingAgents ? definition.agents.filter { definition.agentInstanceIDs.contains($0.id) }.compactMap { definition.agentTargets?[$0.id]?.agentID } : nil
-        self.roomID = definition.roomID
         self.isBuiltIn = definition.isBuiltIn
     }
 }
@@ -325,6 +395,8 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let awaitingStepCompletion: Bool?
     public let stalledStep: Bool?
     public let waitingForBackgroundWork: Bool?
+    /// True while Host is automatically verifying and recovering this run after Host restart.
+    public let isRestartRecovering: Bool?
     /// Names from this run's bindings; absent in summaries from older Hosts.
     public let agentNames: [String]?
     public let agentIDs: [AgentID]?
@@ -332,8 +404,12 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let initialTaskPreview: String?
     public let createdAt: Date
     public let authorizationExpiresAt: Date
-    /// Optional logical Workspace Room binding when this run spans multiple Hosts in a Room.
+    /// Logical Workspace Room ownership for this run (D1).
     public let roomID: UUID?
+    /// Optional display-name snapshot of `roomID` for deleted/renamed Room fallback (AC2).
+    public let roomName: String?
+    /// `true` when this run involves remote Participant Hosts.
+    public let isCrossHost: Bool?
     /// Number of auto-created roles configured for automatic close on run completion/end.
     public let autoRecycleRoleCount: Int?
 
@@ -369,6 +445,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
                 && backgroundWaitingInvocationIDs.contains($0.id)
         }
         self.waitingForBackgroundWork = isWaitingForBackground ? true : nil
+        self.isRestartRecovering = (run.status == .paused && run.restartRecoveryPending == true) ? true : nil
         let pendingAutoCreateNames = run.definition.agents.compactMap { role -> String? in
             guard
                 run.definition.agentInstanceIDs.contains(role.id),
@@ -381,7 +458,9 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.initialTaskPreview = includingInitialTask ? NotificationContent.truncatedContext(run.definition.initialInput.text, maximumUTF8Bytes: 4 * 1_024) : nil
         self.createdAt = run.createdAt
         self.authorizationExpiresAt = run.authorizationExpiresAt
-        self.roomID = run.definition.roomID
+        self.roomID = run.effectiveRoomID
+        self.roomName = run.roomName
+        self.isCrossHost = run.isCrossHost ? true : nil
         let provisionedByRole = run.provisionedRoles ?? [:]
         var recycleRoleIDs: Set<UUID> = []
         for (roleID, record) in provisionedByRole where record.autoRecycle == true {
@@ -407,6 +486,7 @@ public struct AgentWorkflowInvocationSummary: Codable, Equatable, Identifiable, 
     public let stallReason: String?
     public let waitingForBackgroundWork: Bool?
     public let completionRequested: Bool?
+    public let acceptanceDecision: AgentWorkflowAcceptanceDecision?
     public let createdAt: Date
     public let completedAt: Date?
     public let operatorConfirmedAt: Date?
@@ -431,6 +511,7 @@ public struct AgentWorkflowInvocationSummary: Codable, Equatable, Identifiable, 
         self.stallReason = invocation.stallReason
         self.waitingForBackgroundWork = (waitingForBackgroundWork && invocation.status == .running && invocation.stepTurn?.stopped != true) ? true : nil
         self.completionRequested = invocation.stepTurn?.completionRequested == true ? true : nil
+        self.acceptanceDecision = invocation.acceptanceDecision
         self.createdAt = invocation.createdAt
         self.completedAt = invocation.result?.completedAt
         self.operatorConfirmedAt = invocation.result?.operatorConfirmedAt
@@ -454,6 +535,7 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
         public let modelSelection: AgentModelSelection?
         public let autoCreateSummary: String?
         public let requiresApproval: Bool?
+        public let requiresAcceptanceDecision: Bool?
     }
 
     public struct AutoRecycleOutcome: Codable, Equatable, Identifiable, Sendable {
@@ -535,7 +617,8 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
                 participantName: (current ?? bound)?.displayName ?? node.agentInstanceID.flatMap { id in run.definition.agents.first { $0.id == id }?.name },
                 modelSelection: node.modelSelection,
                 autoCreateSummary: autoCreateSummary,
-                requiresApproval: run.definition.requiresApproval(node.id) ? true : nil
+                requiresApproval: run.definition.requiresApproval(node.id) ? true : nil,
+                requiresAcceptanceDecision: run.definition.isLoopReentrySource(node.id) ? true : nil
             )
         }
         if let provisionedRoles = run.provisionedRoles {
@@ -832,6 +915,7 @@ public struct RemoteWorkflowDispatchRequest: Codable, Equatable, Sendable {
     public let nodeCompletion: AgentWorkflowNode.Completion
     public let allowsFinish: Bool
     public let allowsLoopExit: Bool
+    public let allowsLoopReentry: Bool?
     public let modelSelection: AgentModelSelection?
     public let authorizationExpiresAt: Date
     public let stagedAttachmentIDs: [UUID]?
@@ -845,6 +929,7 @@ public struct RemoteWorkflowDispatchRequest: Codable, Equatable, Sendable {
         nodeCompletion: AgentWorkflowNode.Completion,
         allowsFinish: Bool,
         allowsLoopExit: Bool,
+        allowsLoopReentry: Bool? = nil,
         modelSelection: AgentModelSelection?,
         authorizationExpiresAt: Date,
         stagedAttachmentIDs: [UUID]? = nil
@@ -857,6 +942,7 @@ public struct RemoteWorkflowDispatchRequest: Codable, Equatable, Sendable {
         self.nodeCompletion = nodeCompletion
         self.allowsFinish = allowsFinish
         self.allowsLoopExit = allowsLoopExit
+        self.allowsLoopReentry = allowsLoopReentry
         self.modelSelection = modelSelection
         self.authorizationExpiresAt = authorizationExpiresAt
         self.stagedAttachmentIDs = stagedAttachmentIDs
@@ -864,8 +950,8 @@ public struct RemoteWorkflowDispatchRequest: Codable, Equatable, Sendable {
 }
 
 public enum RemoteWorkflowControlAction: Codable, Equatable, Sendable {
-    case remindStep(prompt: String)
-    case checkIn(prompt: String)
+    case remindStep(prompt: String, expectedWorkingDirectory: String? = nil)
+    case checkIn(prompt: String, expectedWorkingDirectory: String? = nil)
     case cancel
 }
 
@@ -1029,6 +1115,15 @@ public enum RemoteWorkflowRequest: Codable, Equatable, Sendable {
             false
         }
     }
+
+    public var requiresAcceptanceCapability: Bool {
+        switch self {
+        case let .dispatchInvocation(request):
+            request.allowsLoopReentry == true
+        default:
+            false
+        }
+    }
 }
 
 public struct RemoteWorkflowInvocationSnapshot: Codable, Equatable, Sendable {
@@ -1041,6 +1136,7 @@ public struct RemoteWorkflowInvocationSnapshot: Codable, Equatable, Sendable {
     public let stepTurn: AgentWorkflowStepTurn?
     public let finishRequest: AgentWorkflowFinishRequest?
     public let loopExitRequest: AgentWorkflowFinishRequest?
+    public let acceptanceDecision: AgentWorkflowAcceptanceDecision?
     public let hasAskedQuestion: Bool
     public let issue: String?
     public let resultCompletedAt: Date?
@@ -1058,6 +1154,7 @@ public struct RemoteWorkflowInvocationSnapshot: Codable, Equatable, Sendable {
         stepTurn: AgentWorkflowStepTurn? = nil,
         finishRequest: AgentWorkflowFinishRequest? = nil,
         loopExitRequest: AgentWorkflowFinishRequest? = nil,
+        acceptanceDecision: AgentWorkflowAcceptanceDecision? = nil,
         hasAskedQuestion: Bool = false,
         issue: String? = nil,
         resultCompletedAt: Date? = nil,
@@ -1074,6 +1171,7 @@ public struct RemoteWorkflowInvocationSnapshot: Codable, Equatable, Sendable {
         self.stepTurn = stepTurn
         self.finishRequest = finishRequest
         self.loopExitRequest = loopExitRequest
+        self.acceptanceDecision = acceptanceDecision
         self.hasAskedQuestion = hasAskedQuestion
         self.issue = issue
         self.resultCompletedAt = resultCompletedAt
@@ -1100,6 +1198,7 @@ public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
     public var forkRecoverySession: AgentWorkflowForkRecoverySession?
     public var forkRecoveryMessage: String?
     public var forkCopyBlockedReason: String?
+    public var inputNotWrittenReason: String?
 
     public init(
         instances: [AgentWorkflowInstance]? = nil,
@@ -1117,7 +1216,8 @@ public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
         recycleOutcome: RemoteWorkflowRecycleOutcome? = nil,
         forkRecoverySession: AgentWorkflowForkRecoverySession? = nil,
         forkRecoveryMessage: String? = nil,
-        forkCopyBlockedReason: String? = nil
+        forkCopyBlockedReason: String? = nil,
+        inputNotWrittenReason: String? = nil
     ) {
         self.instances = instances
         self.homeDirectory = homeDirectory
@@ -1135,6 +1235,7 @@ public struct RemoteWorkflowResponse: Codable, Equatable, Sendable {
         self.forkRecoverySession = forkRecoverySession
         self.forkRecoveryMessage = forkRecoveryMessage
         self.forkCopyBlockedReason = forkCopyBlockedReason
+        self.inputNotWrittenReason = inputNotWrittenReason
     }
 }
 

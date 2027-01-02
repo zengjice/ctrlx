@@ -1,6 +1,4 @@
 #if os(macOS)
-    import CtrlxServerCore
-    import CtrlxServerRuntime
     import AntigravityPluginCore
     import AppKit
     import ClaudeCodePluginCore
@@ -9,6 +7,8 @@
     import CtrlxEncryption
     import CtrlxNetworking
     import CtrlxPluginProtocol
+    import CtrlxServerCore
+    import CtrlxServerRuntime
     import CtrlxVaultCore
     import CtrlxVaultProtocol
     import Dependencies
@@ -39,7 +39,9 @@
         struct LaunchDefaultProviderEntry: Equatable, Identifiable {
             let providerID: String?
             let title: String
-            var id: String { providerID ?? "__cli_default__" }
+            var id: String {
+                providerID ?? "__cli_default__"
+            }
         }
 
         static func launchDefaultProviderEntries(
@@ -60,8 +62,9 @@
             entries.append(contentsOf: managedOptions.map {
                 .init(providerID: $0.id, title: $0.name)
             })
-            if pluginID == AntigravityPluginCore.pluginID,
-               currentDefaultProviderID == AntigravitySettings.adcProviderID {
+            if
+                pluginID == AntigravityPluginCore.pluginID,
+                currentDefaultProviderID == AntigravitySettings.adcProviderID {
                 entries.append(.init(
                     providerID: AntigravitySettings.adcProviderID,
                     title: AntigravitySettings.adcProvider.name
@@ -752,7 +755,7 @@
             .sheet(item: $accountToRename) { account in
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Rename Subscription Account").font(.headline)
-                    Text("The isolated directory \(account.path) stays unchanged so session history is preserved.")
+                    Text("The isolated folder \(account.path) stays unchanged so session history is preserved.")
                         .font(.caption).foregroundStyle(.secondary)
                     TextField("Alias", text: $renameAccountDraft)
                         .textFieldStyle(.roundedBorder)
@@ -799,7 +802,7 @@
                 }
                 Button("Cancel", role: .cancel) { accountToRemove = nil }
             } message: { account in
-                Text("This removes '\(account.alias)' from CtrlX's account list. Its isolated directory (\(account.path)) and session history are kept on disk.")
+                Text("This removes '\(account.alias)' from CtrlX's account list. Its isolated folder (\(account.path)) and session history are kept on disk.")
             }
             .sheet(item: $modelShortcutProvider) { provider in
                 AgentProviderModelShortcuts(
@@ -970,7 +973,7 @@
             } header: {
                 Text("Subscription Accounts")
             } footer: {
-                Text("Each official subscription account uses its own isolated directory (~/.ctrlx/a/…) and native CLI login without proxying or storing official subscription tokens.")
+                Text("Each official subscription account uses its own isolated folder (~/.ctrlx/a/…) and native CLI login without proxying or storing official subscription tokens.")
                     .font(.caption)
             }
         }
@@ -1004,7 +1007,9 @@
             )
             let defaultProviderSelection = Binding<String?>(
                 get: {
-                    if let defaultProviderID { return defaultProviderID }
+                    if let defaultProviderID {
+                        return defaultProviderID
+                    }
                     return builtInProvider?.id
                 },
                 set: { newValue in

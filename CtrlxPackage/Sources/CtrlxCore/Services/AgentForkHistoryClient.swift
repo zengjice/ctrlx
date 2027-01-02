@@ -162,7 +162,7 @@ package actor AgentForkHistoryResolver {
                 }
                 matchedRoots.insert(rootURL.path)
                 if let existing = matchedFiles[resolved.path], existing != rootURL.path {
-                    throw AgentForkError("The conversation exists in multiple Agent config directories. Resolve the ambiguity before forking.")
+                    throw AgentForkError("The conversation exists in multiple Agent config folders. Resolve the ambiguity before forking.")
                 }
                 matchedFiles[resolved.path] = rootURL.path
             }
@@ -170,8 +170,8 @@ package actor AgentForkHistoryResolver {
         guard matchedRoots.count == 1, matchedFiles.count == 1, let match = matchedFiles.first else {
             throw AgentForkError(
                 matchedFiles.isEmpty
-                    ? "The source conversation history is unavailable. Check this Agent's config directory in Host Settings."
-                    : "The conversation exists in multiple Agent config files or directories. Resolve the ambiguity before continuing.",
+                    ? "The source conversation history is unavailable. Check this Agent's config folder in Host Settings."
+                    : "The conversation exists in multiple Agent config files or folders. Resolve the ambiguity before continuing.",
                 reason: matchedFiles.isEmpty && canConfirmMissingHistory ? .historyMissing : nil
             )
         }
@@ -188,7 +188,7 @@ package actor AgentForkHistoryResolver {
             return []
         case let .failure(code):
             directoryCache.removeValue(forKey: cacheKey)
-            throw AgentForkError("The Agent history directory cannot be inspected: \(Self.errnoMessage(code))")
+            throw AgentForkError("The Agent history folder cannot be inspected: \(Self.errnoMessage(code))")
         }
 
         var cachedTree = directoryCache[cacheKey] ?? [:]
@@ -221,7 +221,7 @@ package actor AgentForkHistoryResolver {
             case let .failure(code):
                 cachedTree.removeValue(forKey: dirPath)
                 directoryCache[cacheKey] = cachedTree
-                throw AgentForkError("The Agent history directory cannot be inspected: \(Self.errnoMessage(code))")
+                throw AgentForkError("The Agent history folder cannot be inspected: \(Self.errnoMessage(code))")
             }
 
             if let cached = cachedTree[dirPath], cached.stamp == beforeStamp {
@@ -251,7 +251,7 @@ package actor AgentForkHistoryResolver {
                     continue
                 }
                 directoryCache[cacheKey] = cachedTree
-                throw AgentForkError("The Agent history directory cannot be inspected: \(Self.errnoMessage(code))")
+                throw AgentForkError("The Agent history folder cannot be inspected: \(Self.errnoMessage(code))")
             }
             defer { closedir(dir) }
 
@@ -275,7 +275,7 @@ package actor AgentForkHistoryResolver {
                             break
                         }
                         directoryCache[cacheKey] = cachedTree
-                        throw AgentForkError("The Agent history directory cannot be inspected: \(Self.errnoMessage(readErr))")
+                        throw AgentForkError("The Agent history folder cannot be inspected: \(Self.errnoMessage(readErr))")
                     }
                     break
                 }
@@ -311,7 +311,7 @@ package actor AgentForkHistoryResolver {
                 case let .error(code):
                     cachedTree.removeValue(forKey: dirPath)
                     directoryCache[cacheKey] = cachedTree
-                    throw AgentForkError("The Agent history directory cannot be inspected: \(Self.errnoMessage(code))")
+                    throw AgentForkError("The Agent history folder cannot be inspected: \(Self.errnoMessage(code))")
                 }
                 if let extractedID {
                     candidatesByID[extractedID, default: []].append(fullPath)

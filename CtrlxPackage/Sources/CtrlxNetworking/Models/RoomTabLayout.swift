@@ -14,13 +14,25 @@ public struct RoomTabLayout: Codable, Equatable, Sendable {
     public private(set) var revision: UInt64
     public private(set) var ordersGroups: Bool?
     public let supportsGroupReordering: Bool?
+    /// Additive capability advertised by Hosts that key automatic resource groups by `ResourceTabKind`
+    /// (`resource:files`, `resource:browser`, `resource:simulator`). Older Hosts omit this field (`nil`),
+    /// so newer Viewers avoid sending unrecognized `resource:*` `moveGroup` keys to them.
+    public let supportsResourceKindGroups: Bool?
 
-    public init(order: [RoomTabID] = [], groups: [RoomTabID: UUID] = [:], revision: UInt64 = 0, ordersGroups: Bool? = nil, supportsGroupReordering: Bool? = true) {
+    public init(
+        order: [RoomTabID] = [],
+        groups: [RoomTabID: UUID] = [:],
+        revision: UInt64 = 0,
+        ordersGroups: Bool? = nil,
+        supportsGroupReordering: Bool? = true,
+        supportsResourceKindGroups: Bool? = true
+    ) {
         self.order = order
         self.groups = groups
         self.revision = revision
         self.ordersGroups = ordersGroups
         self.supportsGroupReordering = supportsGroupReordering
+        self.supportsResourceKindGroups = supportsResourceKindGroups
     }
 
     public func ordered(_ catalog: [RoomTabID]) -> [RoomTabID] {
@@ -31,7 +43,14 @@ public struct RoomTabLayout: Codable, Equatable, Sendable {
 
     public func reconciled(with catalog: [RoomTabID]) -> Self {
         let live = Set(catalog)
-        return Self(order: ordered(catalog), groups: Self.validGroups(groups.filter { live.contains($0.key) }), revision: revision, ordersGroups: ordersGroups, supportsGroupReordering: supportsGroupReordering)
+        return Self(
+            order: ordered(catalog),
+            groups: Self.validGroups(groups.filter { live.contains($0.key) }),
+            revision: revision,
+            ordersGroups: ordersGroups,
+            supportsGroupReordering: supportsGroupReordering,
+            supportsResourceKindGroups: supportsResourceKindGroups
+        )
     }
 
     public func initializingGroupOrder(from visible: [RoomTabID], windowOrder: [RoomTabID] = [], moving: [RoomTabID] = [], sourcePanes: [RoomTabID: String] = [:], paneOrder: [String] = []) -> Self {
@@ -122,7 +141,14 @@ public struct RoomTabLayout: Codable, Equatable, Sendable {
             }
         }
         let result = remainingWindows.enumerated().flatMap { before[$0.offset, default: []] + [$0.element] } + before[remainingWindows.count, default: []]
-        return Self(order: result, groups: groups, revision: revision, ordersGroups: ordersGroups, supportsGroupReordering: supportsGroupReordering)
+        return Self(
+            order: result,
+            groups: groups,
+            revision: revision,
+            ordersGroups: ordersGroups,
+            supportsGroupReordering: supportsGroupReordering,
+            supportsResourceKindGroups: supportsResourceKindGroups
+        )
     }
 
     private static func validGroups(_ membership: [RoomTabID: UUID]) -> [RoomTabID: UUID] {

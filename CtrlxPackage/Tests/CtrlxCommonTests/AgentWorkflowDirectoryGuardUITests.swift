@@ -104,6 +104,31 @@
             )
         }
 
+        private func makeRoomStore(
+            hostID: UUID,
+            roomID: UUID = UUID(uuidString: "00000000-0000-0000-0000-000000000020")!,
+            name: String = "CtrlX",
+            instances: [AgentWorkflowInstance]
+        ) -> WorkspaceRoomStore {
+            let store = WorkspaceRoomStore()
+            store.configureSource(.localHost(hostID: hostID))
+            store.applyLocalHostSnapshot(
+                WorkspaceRoomsSnapshot(
+                    accountID: "local",
+                    revision: 1,
+                    rooms: [
+                        WorkspaceRoom(
+                            id: roomID,
+                            name: name,
+                            members: instances.map { .init(hostID: $0.hostID, paneID: $0.workspacePane.paneID) }
+                        ),
+                    ]
+                ),
+                hostID: hostID
+            )
+            return store
+        }
+
         private func makeTwoRoleDefinition(
             hostID: UUID,
             scenarioID: String? = "feature",
@@ -177,7 +202,7 @@
 
             // Collapsed Roles header immediately shows directory warning; Save stays enabled!
             try await wait("Collapsed Roles directory warning appears") {
-                containsText("Role directories differ from the workflow target directory.", in: window)
+                containsText("Role folders differ from the workflow target folder.", in: window)
             }
             // Expanding Roles shows the directory warning banner without duplicating per-role paths
             // (each role row below already displays its own directory).
@@ -240,17 +265,18 @@
         }
 
         @Test
-        func startViewBlocksStrictMismatchUntilConfirmedAndSendsFingerprint() async throws {
+        func startViewBlocksStrictMismatchUntilAlignedAndSupportsClearRoles() async throws {
             enableAccessibility()
             let hostID = UUID()
+            let roomID = UUID()
             let dev = makeInstance(hostID: hostID, name: "Dev", paneID: "%1", directory: "/Users/alice/ctrlx")
             let rev = makeInstance(hostID: hostID, name: "Rev", paneID: "%2", directory: "/Users/alice/ctrlx/.worktrees/perf")
+            let revAligned = makeInstance(hostID: hostID, name: "RevAligned", paneID: "%3", directory: "/Users/alice/ctrlx")
             var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID, scenarioID: "performance")
             def.bind(dev.target, to: devRole)
             def.bind(rev.target, to: revRole)
-            let expectedCheck = AgentWorkflowDirectoryCheck.evaluate(definition: def, instances: [dev, rev], homeDirectory: "/Users/alice")
 
-            var receivedFingerprints: [String?] = []
+            var receivedRoomIDs: [UUID?] = []
             let endpoint = AgentWorkflowEndpoint(
                 id: "local",
                 name: "This Mac",
@@ -264,18 +290,21 @@
                 case .definition:
                     response.definition = def
                 case .catalog:
-                    response.instances = .init(items: [dev, rev], nextOffset: nil)
+                    response.instances = .init(items: [dev, rev, revAligned], nextOffset: nil)
+                case let .roomCatalog(requestedRoomID):
+                    response.roomCatalog = .init(roomID: requestedRoomID, instances: [dev, rev, revAligned], hosts: [])
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp, _, _):
-                    receivedFingerprints.append(fp)
-                    let run = AgentWorkflowRun(id: reqID, definition: def, instances: [dev, rev], createdAt: Date(), authorizationExpiresAt: expires)
-                    response.run = .init(run, currentInstances: [dev, rev])
+                case let .start(_, _, reqID, expires, _, _, _, _, _, _, _, _, startRoomID):
+                    receivedRoomIDs.append(startRoomID)
+                    let run = AgentWorkflowRun(id: reqID, definition: def, instances: [dev, revAligned], createdAt: Date(), authorizationExpiresAt: expires, roomID: startRoomID)
+                    response.run = .init(run, currentInstances: [dev, revAligned])
                 default:
                     break
                 }
                 return response
             }
+            let roomStore = makeRoomStore(hostID: hostID, roomID: roomID, instances: [dev, rev, revAligned])
 
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -285,18 +314,18 @@
                 definitionID: def.id,
                 navigation: AgentWorkflowNavigation(),
                 openAgent: { _ in }
-            ))
+            ).environment(roomStore))
             window.orderBack(nil)
             defer { window.close() }
 
-            // Warning banner and confirmation toggle appear; Start is initially disabled.
-            try await wait("Directory warning and confirmation toggle appear") {
+            // D2/D3: Warning banner appears, NO bypass confirmation toggle, Clear roles button appears, and Start is disabled.
+            try await wait("Directory warning appears without confirmation toggle") {
                 element("workflow-directory-warning", in: window) != nil
-                    && element("workflow-start-confirm-directory-mismatch", in: window) != nil
+                    && element("workflow-start-clear-roles", in: window) != nil
             }
+            #expect(element("workflow-start-confirm-directory-mismatch", in: window) == nil)
             let warningBanner = try #require(element("workflow-directory-warning", in: window))
-            #expect(containsText("Roles are in different directories", in: warningBanner))
-            #expect(containsText("Choose Agents in the same directory or confirm running across different directories below.", in: warningBanner))
+            #expect(containsText("Roles are in different folders", in: warningBanner))
             #expect(!containsText("Developer: /Users/alice/ctrlx", in: warningBanner))
             #expect(!containsText("Reviewer: /Users/alice/ctrlx/.worktrees/perf", in: warningBanner))
             let devRoleDir = try #require(element("workflow-role-directory-\(devRole)", in: window))
@@ -306,26 +335,31 @@
             let startButton = try #require(element("workflow-start-confirm", in: window))
             #expect(!isEnabled(startButton))
 
-            // Checking confirmation enables Start and sends the exact fingerprint.
-            let toggle = try #require(element("workflow-start-confirm-directory-mismatch", in: window))
-            _ = press(toggle)
-            try await wait("Start button enabled after confirmation") { isEnabled(startButton) }
+            // Reassigning Reviewer to `revAligned` in `/Users/alice/ctrlx` clears the warning and enables Start!
+            _ = try press(#require(element("workflow-role-agent-\(revRole)", in: window)))
+            try await wait("Picker shows aligned Reviewer") {
+                element("workflow-choose-agent-\(revAligned.id)", in: window) != nil
+            }
+            _ = try press(#require(element("workflow-choose-agent-\(revAligned.id)", in: window)))
+            try await wait("Start enabled once aligned") {
+                element("workflow-directory-warning", in: window) == nil && isEnabled(startButton)
+            }
             _ = press(startButton)
-            try await wait("Start request sent with fingerprint") { receivedFingerprints.count == 1 }
-            #expect(receivedFingerprints.first == expectedCheck.fingerprint)
+            try await wait("Start request sent with selected Room ID") { receivedRoomIDs.count == 1 }
+            #expect(receivedRoomIDs.first == roomID)
         }
 
         @Test
-        func startViewAllowsNonStrictReleaseWarningWithoutToggleAndBlocksLegacyHostStrictMismatch() async throws {
+        func startViewBlocksReleaseMismatchTooAndBlocksLegacyHostStrictMismatch() async throws {
             enableAccessibility()
             let hostID = UUID()
+            let roomID = UUID()
             let dev = makeInstance(hostID: hostID, name: "Builder", paneID: "%1", directory: "/Users/alice/app")
             let pub = makeInstance(hostID: hostID, name: "Publisher", paneID: "%2", directory: "/Users/alice/publisher")
             var (releaseDef, r1, r2) = makeTwoRoleDefinition(hostID: hostID, scenarioID: "release")
             releaseDef.bind(dev.target, to: r1)
             releaseDef.bind(pub.target, to: r2)
 
-            var releaseStarts = 0
             let modernEndpoint = AgentWorkflowEndpoint(
                 id: "modern",
                 name: "Modern Mac",
@@ -338,16 +372,14 @@
                 switch request.operation {
                 case .definition: response.definition = releaseDef
                 case .catalog: response.instances = .init(items: [dev, pub], nextOffset: nil)
+                case let .roomCatalog(requestedRoomID):
+                    response.roomCatalog = .init(roomID: requestedRoomID, instances: [dev, pub], hosts: [])
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp, _, _):
-                    #expect(fp == nil)
-                    releaseStarts += 1
-                    let run = AgentWorkflowRun(id: reqID, definition: releaseDef, instances: [dev, pub], createdAt: Date(), authorizationExpiresAt: expires)
-                    response.run = .init(run, currentInstances: [dev, pub])
                 default: break
                 }
                 return response
             }
+            let roomStore = makeRoomStore(hostID: hostID, roomID: roomID, instances: [dev, pub])
 
             let window1 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
             window1.isReleasedWhenClosed = false
@@ -357,17 +389,15 @@
                 definitionID: releaseDef.id,
                 navigation: AgentWorkflowNavigation(),
                 openAgent: { _ in }
-            ))
+            ).environment(roomStore))
             window1.orderBack(nil)
             defer { window1.close() }
 
-            // Release shows warning banner, no confirmation toggle, and Start is enabled immediately.
+            // D2: Release ALSO strictly blocks cross-directory Start (no exemption, no confirmation toggle).
             try await wait("Release warning appears") { element("workflow-directory-warning", in: window1) != nil }
             #expect(element("workflow-start-confirm-directory-mismatch", in: window1) == nil)
             let releaseStartButton = try #require(element("workflow-start-confirm", in: window1))
-            #expect(isEnabled(releaseStartButton))
-            _ = press(releaseStartButton)
-            try await wait("Release started without extra confirmation") { releaseStarts == 1 }
+            #expect(!isEnabled(releaseStartButton))
 
             // Legacy Host (`supportsDirectoryGuard == false`): strict feature mismatch blocks Start with no bypass toggle!
             var (featureDef, f1, f2) = makeTwoRoleDefinition(hostID: hostID, scenarioID: "feature")
@@ -380,6 +410,7 @@
                 connected: { true },
                 supported: { true },
                 supportsDirectoryGuard: { false },
+                supportsRoomWorkflows: { false },
                 hostHomeDirectory: { "/Users/alice" }
             ) { request in
                 var response = AgentWorkflowResponse(hostID: hostID)
@@ -407,12 +438,12 @@
                 definitionID: featureDef.id,
                 navigation: AgentWorkflowNavigation(),
                 openAgent: { _ in }
-            ))
+            ).environment(roomStore))
             window2.orderBack(nil)
             defer { window2.close() }
 
             try await wait("Legacy Host directory block notice appears") {
-                element("workflow-start-legacy-host-directory-block", in: window2) != nil
+                element("workflow-directory-warning", in: window2) != nil
             }
             #expect(element("workflow-start-confirm-directory-mismatch", in: window2) == nil)
             let legacyStartButton = try #require(element("workflow-start-confirm", in: window2))
@@ -423,6 +454,7 @@
         func startViewHandlesHostDirectoryMismatchRejectionAfterDirectoryDrift() async throws {
             enableAccessibility()
             let hostID = UUID()
+            let roomID = UUID()
             let dev = makeInstance(hostID: hostID, name: "Dev", paneID: "%1", directory: "/Users/alice/ctrlx")
             var rev = makeInstance(hostID: hostID, name: "Rev", paneID: "%2", directory: "/Users/alice/ctrlx")
             var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID, scenarioID: "feature")
@@ -431,7 +463,6 @@
 
             var drifted = false
             var startCount = 0
-            var receivedFingerprints: [String?] = []
             let endpoint = AgentWorkflowEndpoint(
                 id: "drift",
                 name: "This Mac",
@@ -446,11 +477,12 @@
                     response.definition = def
                 case .catalog:
                     response.instances = .init(items: [dev, rev], nextOffset: nil)
+                case let .roomCatalog(requestedRoomID):
+                    response.roomCatalog = .init(roomID: requestedRoomID, instances: [dev, rev], hosts: [])
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp, _, _):
+                case let .start(_, _, reqID, expires, _, _, _, _, _, _, _, _, startRoomID):
                     startCount += 1
-                    receivedFingerprints.append(fp)
                     if !drifted {
                         // Simulate Rev `cd`-ing right before Host start!
                         drifted = true
@@ -458,9 +490,7 @@
                         let check = AgentWorkflowDirectoryCheck.evaluate(definition: def, instances: [dev, rev], homeDirectory: "/Users/alice").boundedForWire()
                         response.startRejection = AgentWorkflowStartRejection(check.rejectionMessage(), directoryMismatch: check)
                     } else {
-                        let expected = AgentWorkflowDirectoryCheck.evaluate(definition: def, instances: [dev, rev], homeDirectory: "/Users/alice")
-                        #expect(fp == expected.fingerprint)
-                        let run = AgentWorkflowRun(id: reqID, definition: def, instances: [dev, rev], createdAt: Date(), authorizationExpiresAt: expires)
+                        let run = AgentWorkflowRun(id: reqID, definition: def, instances: [dev, rev], createdAt: Date(), authorizationExpiresAt: expires, roomID: startRoomID)
                         response.run = .init(run, currentInstances: [dev, rev])
                     }
                 default:
@@ -468,6 +498,7 @@
                 }
                 return response
             }
+            let roomStore = makeRoomStore(hostID: hostID, roomID: roomID, instances: [dev, rev])
 
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -477,7 +508,7 @@
                 definitionID: def.id,
                 navigation: AgentWorkflowNavigation(),
                 openAgent: { _ in }
-            ))
+            ).environment(roomStore))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -488,32 +519,33 @@
             let startButton = try #require(element("workflow-start-confirm", in: window))
             _ = press(startButton)
 
-            // Host rejects -> warning + confirmation toggle appear and Start is disabled until confirmed.
-            try await wait("Host rejection reveals mismatch banner and confirmation toggle") {
+            // Host rejects -> warning appears with NO confirmation bypass toggle, Start stays disabled.
+            try await wait("Host rejection reveals mismatch banner and refresh button") {
                 startCount == 1
                     && element("workflow-start-rejection", in: window) != nil
-                    && element("workflow-start-confirm-directory-mismatch", in: window) != nil
+                    && element("workflow-start-refresh-directories", in: window) != nil
             }
+            #expect(element("workflow-start-confirm-directory-mismatch", in: window) == nil)
             #expect(!isEnabled(startButton))
             #expect(containsText(".worktrees/drifted", in: window))
 
-            // Confirm and start again -> succeeds with drifted fingerprint.
-            let toggle = try #require(element("workflow-start-confirm-directory-mismatch", in: window))
-            _ = press(toggle)
-            try await wait("Start re-enabled after confirming drifted mismatch") { isEnabled(startButton) }
+            // Once Rev returns to `/Users/alice/ctrlx` and user refreshes directories, Start re-enables and succeeds!
+            rev.workingDirectory = "/Users/alice/ctrlx"
+            _ = try press(#require(element("workflow-start-refresh-directories", in: window)))
+            try await wait("Start re-enabled after returning to aligned directory") { isEnabled(startButton) }
             _ = press(startButton)
             try await wait("Second start succeeds") { startCount == 2 }
-            #expect(receivedFingerprints[0] == nil)
-            #expect(receivedFingerprints[1] != nil)
         }
 
         @Test
-        func startViewResetsConfirmationWhenRoleReassignedAndAutoCreateNewRoomInheritsWorkflowTarget() async throws {
+        func startViewPickerHardFiltersLockedDirectoryAndClearRolesUnlocksAndAutoCreateNewRoomInheritsTarget() async throws {
             enableAccessibility()
             let hostID = UUID()
+            let roomID = UUID()
             let dev = makeInstance(hostID: hostID, name: "Dev", paneID: "%1", directory: "/Users/alice/ctrlx")
             let revB = makeInstance(hostID: hostID, name: "RevB", paneID: "%2", directory: "/Users/alice/ctrlx/.worktrees/b")
             let revC = makeInstance(hostID: hostID, name: "RevC", paneID: "%3", directory: "/Users/alice/ctrlx/.worktrees/c")
+            let revSame = makeInstance(hostID: hostID, name: "RevSame", paneID: "%4", directory: "/Users/alice/ctrlx")
             var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID, scenarioID: "feature")
             def.bind(dev.target, to: devRole)
             def.bind(revB.target, to: revRole)
@@ -529,7 +561,9 @@
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
                 case .definition: response.definition = def
-                case .catalog: response.instances = .init(items: [dev, revB, revC], nextOffset: nil)
+                case .catalog: response.instances = .init(items: [dev, revB, revC, revSame], nextOffset: nil)
+                case let .roomCatalog(requestedRoomID):
+                    response.roomCatalog = .init(roomID: requestedRoomID, instances: [dev, revB, revC, revSame], hosts: [])
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .launchCatalog:
                     response.launchCatalog = .init(
@@ -540,6 +574,7 @@
                 }
                 return response
             }
+            let roomStore = makeRoomStore(hostID: hostID, roomID: roomID, instances: [dev, revB, revC, revSame])
 
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -549,25 +584,34 @@
                 definitionID: def.id,
                 navigation: AgentWorkflowNavigation(),
                 openAgent: { _ in }
-            ))
+            ).environment(roomStore))
             window.orderBack(nil)
             defer { window.close() }
 
-            // Confirm mismatch with RevB, then rebind Reviewer to RevC -> confirmation resets & Start disables again!
-            try await wait("Initial mismatch toggle appears") {
-                element("workflow-start-confirm-directory-mismatch", in: window) != nil
+            // D3: Mismatch disables Start; opening Reviewer picker hard-excludes RevC (different dir) and offers RevSame (same dir).
+            try await wait("Initial mismatch warning appears") {
+                element("workflow-directory-warning", in: window) != nil
             }
             let startButton = try #require(element("workflow-start-confirm", in: window))
-            _ = try press(#require(element("workflow-start-confirm-directory-mismatch", in: window)))
-            try await wait("Start enabled after confirming B") { isEnabled(startButton) }
+            #expect(!isEnabled(startButton))
 
             _ = try press(#require(element("workflow-role-agent-\(revRole)", in: window)))
-            try await wait("Agent picker lists RevC") {
-                element("workflow-choose-agent-\(revC.id)", in: window) != nil
+            try await wait("Agent picker shows locked directory banner and RevSame") {
+                element("workflow-choose-agent-\(revSame.id)", in: window) != nil
+                    && element("workflow-agent-picker-directory-locked", in: window) != nil
             }
-            _ = try press(#require(element("workflow-choose-agent-\(revC.id)", in: window)))
-            try await wait("Confirmation resets after changing role to RevC") {
-                !isEnabled(startButton)
+            #expect(element("workflow-choose-agent-\(revC.id)", in: window) == nil)
+            _ = try press(#require(element("workflow-choose-agent-\(revSame.id)", in: window)))
+            try await wait("Start enabled after picking same-directory RevSame") {
+                isEnabled(startButton)
+            }
+
+            // Clicking Clear roles removes the directory lock so RevC becomes selectable!
+            _ = try press(#require(element("workflow-start-clear-roles", in: window)))
+            try await wait("Start disabled after clearing roles") { !isEnabled(startButton) }
+            _ = try press(#require(element("workflow-role-agent-\(devRole)", in: window)))
+            try await wait("Unlocked picker lists RevC") {
+                element("workflow-choose-agent-\(revC.id)", in: window) != nil
             }
 
             // Auto-create `.newRoom` allows saving blank role workingDirectory when workflow target is set.
@@ -597,6 +641,7 @@
         func legacyHostStartViewBlocksDuringLoadingAndCatalogErrorUntilRetrySucceeds() async throws {
             enableAccessibility()
             let hostID = UUID()
+            let roomID = UUID()
             let dev = makeInstance(hostID: hostID, name: "Dev", paneID: "%1", directory: "/Users/alice/ctrlx")
             let rev = makeInstance(hostID: hostID, name: "Rev", paneID: "%2", directory: "/Users/alice/ctrlx/.worktrees/perf")
             var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID, scenarioID: "feature")
@@ -611,6 +656,7 @@
                 connected: { true },
                 supported: { true },
                 supportsDirectoryGuard: { false },
+                supportsRoomWorkflows: { false },
                 hostHomeDirectory: { "/Users/alice" }
             ) { request in
                 var response = AgentWorkflowResponse(hostID: hostID)
@@ -634,6 +680,7 @@
                 }
                 return response
             }
+            let roomStore = makeRoomStore(hostID: hostID, roomID: roomID, instances: [dev, rev])
 
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -643,7 +690,7 @@
                 definitionID: def.id,
                 navigation: AgentWorkflowNavigation(),
                 openAgent: { _ in }
-            ))
+            ).environment(roomStore))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -666,7 +713,7 @@
             // 3. Retrying loads mismatched directories -> transitions to legacy cross-directory block (Start still disabled).
             _ = try press(#require(element("workflow-start-retry-directory-check", in: window)))
             try await wait("Legacy cross-directory block appears after retry") {
-                element("workflow-start-legacy-host-directory-block", in: window) != nil
+                element("workflow-directory-warning", in: window) != nil
             }
             #expect(!isEnabled(startButton))
         }
@@ -675,6 +722,7 @@
         func startViewRefreshClearsStaleDirectoryRejectionOnRecoveryAndUpdatesOnSecondDrift() async throws {
             enableAccessibility()
             let hostID = UUID()
+            let roomID = UUID()
             let dev = makeInstance(hostID: hostID, name: "Dev", paneID: "%1", directory: "/Users/alice/ctrlx")
             var rev = makeInstance(hostID: hostID, name: "Rev", paneID: "%2", directory: "/Users/alice/ctrlx")
             var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID, scenarioID: "feature")
@@ -696,6 +744,8 @@
                     response.definition = def
                 case .catalog:
                     response.instances = .init(items: [dev, rev], nextOffset: nil)
+                case let .roomCatalog(requestedRoomID):
+                    response.roomCatalog = .init(roomID: requestedRoomID, instances: [dev, rev], hosts: [])
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
                 case .start:
@@ -706,7 +756,7 @@
                         let check = AgentWorkflowDirectoryCheck.evaluate(definition: def, instances: [dev, rev], homeDirectory: "/Users/alice").boundedForWire()
                         response.startRejection = AgentWorkflowStartRejection(check.rejectionMessage(), directoryMismatch: check)
                     } else {
-                        let run = AgentWorkflowRun(id: UUID(), definition: def, instances: [dev, rev], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+                        let run = AgentWorkflowRun(id: UUID(), definition: def, instances: [dev, rev], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600), roomID: roomID)
                         response.run = .init(run, currentInstances: [dev, rev])
                     }
                 default:
@@ -714,6 +764,7 @@
                 }
                 return response
             }
+            let roomStore = makeRoomStore(hostID: hostID, roomID: roomID, instances: [dev, rev])
 
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -723,7 +774,7 @@
                 definitionID: def.id,
                 navigation: AgentWorkflowNavigation(),
                 openAgent: { _ in }
-            ))
+            ).environment(roomStore))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -733,46 +784,42 @@
             _ = press(startButton)
             try await wait("Host A/B rejection and refresh button appear") {
                 element("workflow-start-rejection", in: window) != nil
-                    && element("workflow-start-confirm-directory-mismatch", in: window) != nil
                     && element("workflow-start-refresh-directories", in: window) != nil
             }
             #expect(!isEnabled(startButton))
 
-            // 1. User checks confirm for A/B, then Rev drifts again to A/C and user refreshes directories ->
-            //    stale rejection & confirmation clear, fresh A/C mismatch appears, Start is disabled again!
-            _ = try press(#require(element("workflow-start-confirm-directory-mismatch", in: window)))
-            try await wait("Start enabled for A/B") { isEnabled(startButton) }
+            // 1. Rev drifts again to A/C and user refreshes directories ->
+            //    stale rejection clears, fresh A/C mismatch appears, Start stays disabled!
             rev.workingDirectory = "/Users/alice/ctrlx/.worktrees/c"
             _ = try press(#require(element("workflow-start-refresh-directories", in: window)))
-            try await wait("Fresh A/C mismatch appears and stale rejection/confirmation cleared") {
+            try await wait("Fresh A/C mismatch appears and stale rejection cleared") {
                 element("workflow-start-rejection", in: window) == nil
                     && containsText(".worktrees/c", in: window)
                     && !isEnabled(startButton)
             }
 
             // 2. Rev recovers back to original `/Users/alice/ctrlx` (A/A) and user refreshes directories ->
-            //    must NOT revert to stale A/B rejection snapshot; warning clears and Start becomes enabled!
+            //    warning clears and Start becomes enabled!
             rev.workingDirectory = "/Users/alice/ctrlx"
             _ = try press(#require(element("workflow-start-refresh-directories", in: window)))
             try await wait("Recovered A/A clears warning and re-enables Start") {
                 element("workflow-directory-warning", in: window) == nil
-                    && element("workflow-start-confirm-directory-mismatch", in: window) == nil
                     && isEnabled(startButton)
             }
         }
 
         @Test
-        func startViewRecoversCleanlyWhenConfirmedMismatchDriftsToUnseenAlignedDirectory() async throws {
+        func startViewRecoversCleanlyWhenDriftLandsOnUnseenAlignedDirectory() async throws {
             enableAccessibility()
             let hostID = UUID()
+            let roomID = UUID()
             var dev = makeInstance(hostID: hostID, name: "Dev", paneID: "%1", directory: "/Users/alice/a")
-            var rev = makeInstance(hostID: hostID, name: "Rev", paneID: "%2", directory: "/Users/alice/b")
+            var rev = makeInstance(hostID: hostID, name: "Rev", paneID: "%2", directory: "/Users/alice/a")
             var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID, scenarioID: "feature")
             def.bind(dev.target, to: devRole)
             def.bind(rev.target, to: revRole)
 
             var starts = 0
-            var receivedFingerprints: [String?] = []
             let endpoint = AgentWorkflowEndpoint(
                 id: "r4-cc-ui",
                 name: "This Mac",
@@ -787,23 +834,22 @@
                     response.definition = def
                 case .catalog:
                     response.instances = .init(items: [dev, rev], nextOffset: nil)
+                case let .roomCatalog(requestedRoomID):
+                    response.roomCatalog = .init(roomID: requestedRoomID, instances: [dev, rev], hosts: [])
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp, _, _):
+                case let .start(_, _, reqID, expires, _, _, _, _, _, _, _, _, startRoomID):
                     starts += 1
-                    receivedFingerprints.append(fp)
                     if starts == 1 {
-                        // Both roles moved to unseen aligned `/Users/alice/c` -> Host rejects stale A/B confirmation!
                         dev.workingDirectory = "/Users/alice/c"
                         rev.workingDirectory = "/Users/alice/c"
                         let latest = AgentWorkflowDirectoryCheck.evaluate(definition: def, instances: [dev, rev], homeDirectory: "/Users/alice").boundedForWire()
                         response.startRejection = AgentWorkflowStartRejection(
-                            "Role working directories changed after confirmation. Review the updated directories before starting.",
+                            "Role working directories changed before starting. Review the updated directories and try again.",
                             directoryMismatch: latest
                         )
                     } else {
-                        #expect(fp == nil)
-                        let run = AgentWorkflowRun(id: reqID, definition: def, instances: [dev, rev], createdAt: Date(), authorizationExpiresAt: expires)
+                        let run = AgentWorkflowRun(id: reqID, definition: def, instances: [dev, rev], createdAt: Date(), authorizationExpiresAt: expires, roomID: startRoomID)
                         response.run = .init(run, currentInstances: [dev, rev])
                     }
                 default:
@@ -811,6 +857,7 @@
                 }
                 return response
             }
+            let roomStore = makeRoomStore(hostID: hostID, roomID: roomID, instances: [dev, rev])
 
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -820,45 +867,40 @@
                 definitionID: def.id,
                 navigation: AgentWorkflowNavigation(),
                 openAgent: { _ in }
-            ))
+            ).environment(roomStore))
             window.orderBack(nil)
             defer { window.close() }
 
-            try await wait("Initial A/B confirmation toggle appears") {
-                element("workflow-start-confirm-directory-mismatch", in: window) != nil
+            try await wait("Initial aligned Start button enabled") {
+                element("workflow-start-confirm", in: window).map(isEnabled) == true
             }
             let startButton = try #require(element("workflow-start-confirm", in: window))
-            _ = try press(#require(element("workflow-start-confirm-directory-mismatch", in: window)))
-            try await wait("Start enabled after confirming A/B") { isEnabled(startButton) }
             _ = press(startButton)
 
-            // Host rejects with aligned C/C -> rejection shown, updated C/C shown, no cross-directory toggle, Start ready for explicit retry!
+            // Host rejects with aligned C/C -> rejection shown, updated C/C shown, Start ready for explicit retry!
             try await wait("Aligned C/C rejection displays new directory and enables explicit restart") {
                 starts == 1
                     && element("workflow-start-rejection", in: window) != nil
-                    && element("workflow-start-confirm-directory-mismatch", in: window) == nil
                     && containsText("/Users/alice/c", in: window)
                     && isEnabled(startButton)
             }
             _ = press(startButton)
-            try await wait("Explicit restart on aligned C/C succeeds without stale fingerprint") { starts == 2 }
-            #expect(receivedFingerprints[0] != nil)
-            #expect(receivedFingerprints[1] == nil)
+            try await wait("Explicit restart on aligned C/C succeeds") { starts == 2 }
         }
 
         @Test
         func startViewBlocksRestartWhenPostRejectionRefreshFailsUntilManualRefreshShowsUpdatedDirectories() async throws {
             enableAccessibility()
             let hostID = UUID()
+            let roomID = UUID()
             var dev = makeInstance(hostID: hostID, name: "Dev", paneID: "%1", directory: "/Users/alice/a")
-            var rev = makeInstance(hostID: hostID, name: "Rev", paneID: "%2", directory: "/Users/alice/b")
+            var rev = makeInstance(hostID: hostID, name: "Rev", paneID: "%2", directory: "/Users/alice/a")
             var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID, scenarioID: "feature")
             def.bind(dev.target, to: devRole)
             def.bind(rev.target, to: revRole)
 
             var catalogCalls = 0
             var starts = 0
-            var receivedFingerprints: [String?] = []
             let endpoint = AgentWorkflowEndpoint(
                 id: "r5-refresh-fail",
                 name: "This Mac",
@@ -877,22 +919,26 @@
                         throw AgentWorkflowError("Transient catalog failure")
                     }
                     response.instances = .init(items: [dev, rev], nextOffset: nil)
+                case let .roomCatalog(requestedRoomID):
+                    catalogCalls += 1
+                    if catalogCalls == 2 {
+                        throw AgentWorkflowError("Transient catalog failure")
+                    }
+                    response.roomCatalog = .init(roomID: requestedRoomID, instances: [dev, rev], hosts: [])
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp, _, _):
+                case let .start(_, _, reqID, expires, _, _, _, _, _, _, _, _, startRoomID):
                     starts += 1
-                    receivedFingerprints.append(fp)
                     if starts == 1 {
                         dev.workingDirectory = "/Users/alice/c"
                         rev.workingDirectory = "/Users/alice/c"
                         let latest = AgentWorkflowDirectoryCheck.evaluate(definition: def, instances: [dev, rev], homeDirectory: "/Users/alice").boundedForWire()
                         response.startRejection = AgentWorkflowStartRejection(
-                            "Role working directories changed after confirmation. Review the updated directories before starting.",
+                            "Role working directories changed before starting. Review the updated directories and try again.",
                             directoryMismatch: latest
                         )
                     } else {
-                        #expect(fp == nil)
-                        let run = AgentWorkflowRun(id: reqID, definition: def, instances: [dev, rev], createdAt: Date(), authorizationExpiresAt: expires)
+                        let run = AgentWorkflowRun(id: reqID, definition: def, instances: [dev, rev], createdAt: Date(), authorizationExpiresAt: expires, roomID: startRoomID)
                         response.run = .init(run, currentInstances: [dev, rev])
                     }
                 default:
@@ -900,6 +946,7 @@
                 }
                 return response
             }
+            let roomStore = makeRoomStore(hostID: hostID, roomID: roomID, instances: [dev, rev])
 
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -909,20 +956,18 @@
                 definitionID: def.id,
                 navigation: AgentWorkflowNavigation(),
                 openAgent: { _ in }
-            ))
+            ).environment(roomStore))
             window.orderBack(nil)
             defer { window.close() }
 
-            // 1. Confirm A/B and click Start -> Host rejects with aligned C/C, AND post-rejection auto-refresh fails.
-            try await wait("Initial A/B toggle appears") {
-                element("workflow-start-confirm-directory-mismatch", in: window) != nil
+            // 1. Start aligned A/A -> Host rejects with aligned C/C, AND post-rejection auto-refresh fails.
+            try await wait("Initial Start enabled") {
+                element("workflow-start-confirm", in: window).map(isEnabled) == true
             }
             let startButton = try #require(element("workflow-start-confirm", in: window))
-            _ = try press(#require(element("workflow-start-confirm-directory-mismatch", in: window)))
-            try await wait("Start enabled after confirming A/B") { isEnabled(startButton) }
             _ = press(startButton)
 
-            // 2. While auto-refresh failed, UI still shows stale A/B -> Start MUST stay DISABLED and require manual refresh (R5).
+            // 2. While auto-refresh failed, UI still shows stale A/A -> Start MUST stay DISABLED and require manual refresh (R5).
             try await wait("Refresh-required notice appears with Start disabled") {
                 starts == 1
                     && catalogCalls == 2
@@ -944,14 +989,13 @@
             }
             _ = press(startButton)
             try await wait("Start succeeds after reviewing live C/C") { starts == 2 }
-            #expect(receivedFingerprints[0] != nil)
-            #expect(receivedFingerprints[1] == nil)
         }
 
         @Test
-        func startViewRoomDirectoryDriftRefreshesLiveCatalogDisplaysActualDirectoryAndConfirmsStart() async throws {
+        func startViewRoomDirectoryDriftRefreshesLiveCatalogDisplaysActualDirectoryAndRecoversWhenAligned() async throws {
             enableAccessibility()
             let hostID = UUID()
+            let roomID = UUID()
             let roomIdentity = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
             let roomRef = AgentWorkflowSessionReference(roomIdentity)
             let dev = makeInstance(hostID: hostID, name: "Dev", paneID: "%1", directory: "/Users/alice/a")
@@ -962,7 +1006,6 @@
             var roomDir = "/Users/alice/a"
             var launchCatalogRefreshFlags: [Bool] = []
             var starts = 0
-            var receivedFingerprints: [String?] = []
             let endpoint = AgentWorkflowEndpoint(
                 id: "r5-room-drift",
                 name: "This Mac",
@@ -977,6 +1020,8 @@
                     response.definition = def
                 case .catalog:
                     response.instances = .init(items: [dev], nextOffset: nil)
+                case let .roomCatalog(requestedRoomID):
+                    response.roomCatalog = .init(roomID: requestedRoomID, instances: [dev], hosts: [])
                 case let .launchCatalog(_, _, refresh, _):
                     launchCatalogRefreshFlags.append(refresh)
                     response.launchCatalog = .init(
@@ -985,9 +1030,8 @@
                     )
                 case .runs:
                     response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, reqID, expires, _, _, _, _, _, _, fp, _, _):
+                case let .start(_, _, reqID, expires, _, _, _, _, _, _, _, _, startRoomID):
                     starts += 1
-                    receivedFingerprints.append(fp)
                     if starts == 1 {
                         // Simulate linked-window / Room directory now resolving to `/Users/alice/b`.
                         roomDir = "/Users/alice/b"
@@ -999,21 +1043,15 @@
                         ).boundedForWire()
                         response.startRejection = AgentWorkflowStartRejection(mismatch.rejectionMessage(), directoryMismatch: mismatch)
                     } else {
-                        let expected = AgentWorkflowDirectoryCheck.evaluate(
-                            definition: def,
-                            instances: [dev],
-                            sessionDirectories: [roomRef: roomDir],
-                            homeDirectory: "/Users/alice"
-                        )
-                        #expect(fp == expected.fingerprint)
                         var run = AgentWorkflowRun(
                             id: reqID,
                             definition: def,
                             instances: [dev],
                             createdAt: Date(),
-                            authorizationExpiresAt: expires
+                            authorizationExpiresAt: expires,
+                            roomID: startRoomID
                         )
-                        run.pinnedAutoCreateDirectories = [revRole: "/Users/alice/b"]
+                        run.pinnedAutoCreateDirectories = [revRole: "/Users/alice/a"]
                         response.run = .init(run, currentInstances: [dev])
                     }
                 default:
@@ -1021,6 +1059,7 @@
                 }
                 return response
             }
+            let roomStore = makeRoomStore(hostID: hostID, roomID: roomID, instances: [dev])
 
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 1_100), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
@@ -1030,7 +1069,7 @@
                 definitionID: def.id,
                 navigation: AgentWorkflowNavigation(),
                 openAgent: { _ in }
-            ))
+            ).environment(roomStore))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1041,26 +1080,25 @@
             }
             #expect(launchCatalogRefreshFlags.allSatisfy { $0 })
 
-            // 2. Click Start -> Host rejects with A vs B -> post-rejection refresh fetches live `/Users/alice/b` and shows toggle!
+            // 2. Click Start -> Host rejects with A vs B -> post-rejection refresh fetches live `/Users/alice/b` and keeps Start disabled!
             let startButton = try #require(element("workflow-start-confirm", in: window))
             _ = press(startButton)
-            try await wait("Post-rejection refresh displays actual Room directory B and confirmation toggle") {
+            try await wait("Post-rejection refresh displays actual Room directory B with Start disabled") {
                 starts == 1
                     && launchCatalogRefreshFlags.count >= 2
                     && element("workflow-start-rejection", in: window) != nil
-                    && element("workflow-start-confirm-directory-mismatch", in: window) != nil
+                    && element("workflow-start-refresh-directories", in: window) != nil
                     && containsText("/Users/alice/b", in: window)
             }
             #expect(launchCatalogRefreshFlags.allSatisfy { $0 })
             #expect(!isEnabled(startButton))
 
-            // 3. Confirm A vs B and start -> succeeds with exact fingerprint.
-            _ = try press(#require(element("workflow-start-confirm-directory-mismatch", in: window)))
-            try await wait("Start re-enabled after confirming Room directory B") { isEnabled(startButton) }
+            // 3. Once Room returns to `/Users/alice/a` and user refreshes, Start re-enables and succeeds!
+            roomDir = "/Users/alice/a"
+            _ = try press(#require(element("workflow-start-refresh-directories", in: window)))
+            try await wait("Start re-enabled after Room returns to /Users/alice/a") { isEnabled(startButton) }
             _ = press(startButton)
-            try await wait("Confirmed Room start succeeds") { starts == 2 }
-            #expect(receivedFingerprints[0] == nil)
-            #expect(receivedFingerprints[1] != nil)
+            try await wait("Aligned Room start succeeds") { starts == 2 }
         }
 
         @Test
@@ -1115,7 +1153,7 @@
                 defer { window.close() }
                 try await wait("Banner renders for \(context)") { element("workflow-directory-warning", in: window) != nil }
                 let banner = try #require(element("workflow-directory-warning", in: window))
-                #expect(containsText("Role directories differ from workflow target", in: banner))
+                #expect(containsText("Role folders differ from workflow target", in: banner))
                 #expect(containsText("Target: /Users/alice/ctrlx", in: banner))
                 #expect(!containsText("Developer: /Users/alice/ctrlx/.worktrees/workflow", in: banner))
                 #expect(!containsText("Reviewer: Directory unknown (resolved on Host)", in: banner))

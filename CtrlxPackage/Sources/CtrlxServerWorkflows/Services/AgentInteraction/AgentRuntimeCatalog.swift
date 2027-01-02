@@ -15,7 +15,10 @@ package actor AgentRuntimeCatalog {
     private let scan: @Sendable ([AgentWorkflowInstance]) async throws -> [AgentWorkflowObservation]
     private var instances: [AgentWorkflowInstance] = []
     private var startupSplashRuntimes: [AgentID: String] = [:]
-    private var refresh: Task<[SnapshotEntry], Error>?
+    private var refresh: (generation: UInt64, task: Task<[SnapshotEntry], Error>)?
+    private var nextRefreshGeneration: UInt64 = 0
+    private var onCoalescingInFlightRefresh: (@Sendable () -> Void)?
+    private var onWaitingForStaleRefresh: (@Sendable () -> Void)?
     private let bridgeFile: URL?
     private var bridges: [AgentWorkflowBridgeEvidence] = []
 
@@ -40,21 +43,51 @@ package actor AgentRuntimeCatalog {
         }
     }
 
-    package func snapshot(refresh: Bool = false) async throws -> [AgentWorkflowInstance] {
-        try await snapshotEntries(refresh: refresh).map(\.instance)
+    package func setOnCoalescingInFlightRefresh(_ hook: (@Sendable () -> Void)?) {
+        onCoalescingInFlightRefresh = hook
     }
 
-    package func snapshotEntries(refresh: Bool = false) async throws -> [SnapshotEntry] {
+    package func setOnWaitingForStaleRefresh(_ hook: (@Sendable () -> Void)?) {
+        onWaitingForStaleRefresh = hook
+    }
+
+    package func snapshot(refresh: Bool = false, forceFresh: Bool = false) async throws -> [AgentWorkflowInstance] {
+        try await snapshotEntries(refresh: refresh, forceFresh: forceFresh).map(\.instance)
+    }
+
+    package func snapshotEntries(refresh: Bool = false, forceFresh: Bool = false) async throws -> [SnapshotEntry] {
         if !refresh {
             return currentEntries()
         }
-        if let refresh = self.refresh {
-            return try await refresh.value
+        let minGeneration: UInt64 = forceFresh ? nextRefreshGeneration &+ 1 : 0
+        while true {
+            try Task.checkCancellation()
+            if let active = self.refresh {
+                if !forceFresh || active.generation >= minGeneration {
+                    if !forceFresh {
+                        onCoalescingInFlightRefresh?()
+                    }
+                    return try await active.task.value
+                }
+                onWaitingForStaleRefresh?()
+                _ = try? await active.task.value
+                continue
+            }
+            nextRefreshGeneration &+= 1
+            let generation = nextRefreshGeneration
+            let work = Task { try await self.runRefresh(generation: generation) }
+            self.refresh = (generation, work)
+            return try await work.value
         }
-        let work = Task { try await self.refreshInstances() }
-        self.refresh = work
-        defer { self.refresh = nil }
-        return try await work.value
+    }
+
+    private func runRefresh(generation: UInt64) async throws -> [SnapshotEntry] {
+        defer {
+            if self.refresh?.generation == generation {
+                self.refresh = nil
+            }
+        }
+        return try await refreshInstances()
     }
 
     private func currentEntries() -> [SnapshotEntry] {

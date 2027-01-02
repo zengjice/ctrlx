@@ -54,7 +54,7 @@ public struct NewAgentTabConfiguration: Identifiable {
             throw LaunchError("This agent is no longer available on the selected Host.")
         }
         guard RoomDirectoryPath.isValid(directory) else {
-            throw LaunchError("Choose an absolute directory or ~/… on the Host.")
+            throw LaunchError("Choose an absolute folder or ~/… on the Host.")
         }
         return CreateTmuxWindow(
             sessionName: id.sessionName,
@@ -202,13 +202,13 @@ private struct AgentTabLaunchCard: View {
         VStack(alignment: .leading, spacing: 10) {
             Label(agent.name, symbol: .sparkles).font(.headline)
             if allowsDirectorySelection {
-                TextField("Directory on Host", text: $directory)
+                TextField("Folder on Host", text: $directory)
                     .textFieldStyle(.roundedBorder)
                     .autocorrectionDisabled()
                 #if os(iOS)
                     .textInputAutocapitalization(.never)
                 #endif
-                    .accessibilityLabel("\(agent.name) directory on Host")
+                    .accessibilityLabel("\(agent.name) folder on Host")
                     .accessibilityIdentifier("new-agent-directory-\(agent.id)")
             } else {
                 Text(directory).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
@@ -218,7 +218,7 @@ private struct AgentTabLaunchCard: View {
                     .accessibilityIdentifier("new-agent-provider-\(agent.id)")
             }
             if allowsDirectorySelection {
-                DisclosureGroup("Choose Directory…", isExpanded: $showsDirectories) {
+                DisclosureGroup("Choose Folder…", isExpanded: $showsDirectories) {
                     if showsDirectories {
                         RoomDirectoryBrowser(
                             path: $directory,

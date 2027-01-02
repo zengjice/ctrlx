@@ -249,47 +249,50 @@ folder layout. Workspace recovery preserves explicitly open tabs; a closed Git
 tab stays closed. Closing a file that came from Git returns there only while
 that Git tab is still open.
 
-### Pane-linked tab groups
+### Resource-kind tab groups and unified Room layout
 
-Agent-created Browser/Simulator tabs and compatibility pane-bound resources
-are grouped by their actual source pane within one Host/session. Independent
-human resources start in the top-level order. Automatic groups follow terminal
-order and keep each pane's children together. Manual groups can include tabs
-from different panes. Reordering and grouping preserve each resource's source.
+Files, Browser and Simulator tabs are automatically grouped by resource kind in
+canonical order (`Files → Browser → Simulator`), with at most one automatic
+capsule per kind (per split side on Mac). Even a single resource tab folds into
+its kind capsule. Terminals and session Git stay top-level ahead of automatic
+resource groups by default. Each resource still preserves its `sourcePaneID`
+(for source badges, return-to-source, screenshot annotations and Agent control)
+and optional `sourceRoomID` (for Room attribution).
 
-Mac keeps the mixed top-level terminal/human-resource order and session Git
-before the child groups. Each group
-has a thin colored outline and source name; multi-pane windows add the pane
-number. iOS uses the same names/colors in its Tabs list, with native long-press
-reordering within each group. Selection still uses the ordinary underline or
-checkmark. Unbound legacy tabs appear under Other; a surviving child whose
-source is gone is labeled Source closed and never falls back to an unrelated pane.
-On Mac Host and Mac Viewer, right-clicking a Files, Browser or Simulator child
-offers **Open Files**, **Open Browser** and **Open iOS Simulator** for that
-child's captured source pane. The actions are disabled when that pane is gone or
-the Host does not advertise the corresponding capability.
+- **Ordinary Folder**: aggregates only that Host and physical session's
+  resources and persists shared ordering/groups in `RoomTabLayout` (advertising
+  `supportsResourceKindGroups: true` and keying automatic groups as
+  `resource:files`, `resource:browser`, `resource:simulator`).
+- **Unified Room (Mac & iOS)**: aggregates all member Agents' resources across
+  all connected allowed Hosts (`sourcePaneID != nil` attributed by durable
+  `(hostID, paneID)` membership) plus manual resources opened from that Room
+  (`sourceRoomID == room.id`). Manual resources opened from a Folder
+  (`sourceRoomID == nil`) stay visible only in that Folder and never leak into
+  unified Rooms; manual resources opened from a Room stay visible in that Room
+  and its physical Folder without leaking into sibling Rooms sharing the Folder.
+  Unified Room tab order and cross-Host manual groups sync via
+  `WorkspaceRoom.tabLayout` (Relay SQLite `rooms.tab_layout_json` and
+  self-hosted `HostWorkspaceRoomStore`, gated by
+  `WorkspaceRoomsSnapshot.supportsTabLayout`).
 
-Previous/next from a top-level tab visits the mixed terminal and resource order
-in its current layout, including members of manual groups in their displayed
-order. Within an automatic source group it visits the visible children. Either
-boundary of a source group returns to the exact source pane. Mac operates
-within the focused split and can reveal the source in another
-split or native workbench. On iOS, horizontal swipes over the top tab title switch
-child tabs; tapping the title still opens Tabs. Browser/Simulator content gestures,
-terminal swipe navigation and the bottom bar's vertical gestures retain their
-existing behavior. Terminal navigation does not implicitly enter a child group.
+Clicking or tapping an automatic or manual group capsule body directly selects
+its current or last-selected member; clicking or tapping the chevron opens the
+member list (with Host and source-terminal/Agent badges). Dragging a whole group
+moves the group as one unit while preserving membership. Dropping a single tab
+onto an automatic resource group header merges **only with the currently
+displayed member**, leaving remaining members in the automatic resource group;
+dropping onto a manual group header joins the full manual group. Ungrouping or
+dragging a resource out of a manual group returns it to its automatic resource
+group.
 
-The iOS Files, Browser and Simulator bottom bar shows a short, centered grabber
-for swiping up to Tabs (36 × 5 points, using the sheet-grabber proportions).
-All three resource types show a `«—»` hint below the buttons, including manually
-created independent tabs. Horizontal swipes use the existing mixed top-level
-order for independent tabs and the source group for linked tabs; the same
-previous/next actions are available to VoiceOver. The source shortcut uses its return-arrow
-icon and source name, without a second leading arrow. These markers stay inside
-the bar's existing gesture area and never intercept resource-content gestures.
+Previous/next from a top-level tab visits top-level terminals and manual groups.
+Within an automatic resource group it cycles visible siblings; at either
+boundary it returns to the tab's live `sourcePaneID` when present. On iOS,
+horizontal swipes over the top tab title switch siblings inside the active
+resource group; tapping the title opens Tabs. Browser/Simulator content
+gestures, terminal swipe navigation and the bottom bar's vertical gestures
+retain their existing behavior.
 
-Order is local to each client. Saving catalog IDs for ordering does not recreate
-browser pages or simulators: only live Host descriptors make those tabs available.
 During partial catalog delivery, reordering replaces only the current group's
 visible members in the saved order; missing IDs and other groups keep their slots.
 

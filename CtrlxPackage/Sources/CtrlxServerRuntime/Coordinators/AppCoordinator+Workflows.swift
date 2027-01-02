@@ -23,6 +23,8 @@ extension AppCoordinator {
             supportsDirectoryGuard: { true },
             supportsRoomWorkflows: { true },
             supportsEnhancements: { true },
+            supportsPresetMaxRounds: { true },
+            supportsAcceptance: { true },
             hostHomeDirectory: { FileManager.default.homeDirectoryForCurrentUser.path }
         ) { [weak self] request in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -229,6 +231,13 @@ extension AppCoordinator {
             }, synchronizeEvents: { [weak self] invocationID in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 try await synchronizeWorkflowEvents(invocationID)
+            }, synchronizeDelegatedEvents: { [weak self] in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                do {
+                    try await synchronizeAgentIngress()
+                } catch is AgentWorkflowInspectionUnavailable {
+                    throw AgentWorkflowError("Workflow event processing is unavailable on this Host.")
+                }
             }, refreshInstances: { [weak self] in
                 guard let service = await self?.agentWorkflowService else { throw AgentWorkflowError("The Host's workflow service is unavailable.") }
                 _ = try await service.refreshInstancesCatalog()
@@ -308,7 +317,10 @@ extension AppCoordinator {
                 transport: composedTransport,
                 provisionRole: { [weak self] run, roleID, spec, record, verifyBeforeLaunch, onPaneCreated in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                    if let targetHostID = spec.hostID, targetHostID != hostID, let roomID = run.definition.roomID {
+                    if let targetHostID = spec.hostID, targetHostID != hostID {
+                        guard let roomID = run.effectiveRoomID else {
+                            throw AgentWorkflowError("Cross-Host auto-create requires a Room.")
+                        }
                         try await verifyBeforeLaunch()
                         let roleName = run.definition.agents.first(where: { $0.id == roleID })?.name ?? "Agent"
                         let resolvedDir = run.pinnedAutoCreateDirectories?[roleID]
@@ -385,10 +397,11 @@ extension AppCoordinator {
                         roleID: roleID,
                         spec: spec,
                         record: record,
+                        requireMutableRoomBeforeCreate: true,
                         verifyBeforeLaunch: verifyBeforeLaunch,
                         onPaneCreated: onPaneCreated
                     )
-                    if let roomID = run.definition.roomID {
+                    if let roomID = run.effectiveRoomID {
                         try await bindAutoCreatedAgentToRoom(
                             roomID: roomID,
                             instance: localResult.instance
@@ -398,6 +411,10 @@ extension AppCoordinator {
                 },
                 verifyRemoteCandidate: { targetHostID, roomID, directory, manifestText in
                     try await remotePeerClient.verifyCandidate(targetHostID, roomID, directory, manifestText)
+                },
+                refreshBeforeWrite: { [weak self] run in
+                    guard let service = await self?.agentWorkflowService else { throw CancellationError() }
+                    return try await service.refreshParticipatingDirectoryContext(for: run)
                 },
                 onFailure: { workflowLogger.error("\($0)") }
             )
@@ -444,7 +461,7 @@ extension AppCoordinator {
                     guard let service = await self?.agentWorkflowService else {
                         throw AgentWorkflowError("The Host's workflow service is unavailable.")
                     }
-                    return try await service.refreshInstancesCatalog()
+                    return try await service.refreshInstancesCatalog(forceFresh: true)
                 },
                 launchCatalog: { [weak self] pluginID, providerID, workingDirectory, refresh in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -562,8 +579,7 @@ extension AppCoordinator {
                 return try await inspectWorkflowInstance(instance, verifyNativeWriter: true)
             }, inspectReadiness: { [weak self] instance in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-                let verified = try await inspectWorkflowInstance(instance, verifyNativeWriter: true)
-                return try await inspectWorkflowReadiness(verified)
+                return try await inspectWorkflowRecoveryReadiness(instance)
             }, inspectActiveSession: { [weak self] instance in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await inspectWorkflowInstance(instance, verifyNativeWriter: true, requireActiveSession: true)
@@ -579,6 +595,8 @@ extension AppCoordinator {
                 try await synchronizeAgentIngress()
             }, transcriptPath: { instance in
                 await recoveryTranscripts.transcriptPath(processID: String(instance.processID), runtimeID: instance.processRuntimeID, conversationID: instance.conversationID)
+            }, verifyRemoteCandidate: { targetHostID, roomID, directory, manifestText in
+                try await remotePeerClient.verifyCandidate(targetHostID, roomID, directory, manifestText)
             })
             let automaticResume = AgentWorkflowAutoResume(store: store, gate: gate, restart: { [weak self] call, instance, claim, authorizeTrust, validate in
                 guard let self else { throw CancellationError() }
@@ -591,6 +609,9 @@ extension AppCoordinator {
             }, refresh: { [weak self] in
                 guard let service = await self?.agentWorkflowService else { throw CancellationError() }
                 return try await service.refreshInstancesCatalog()
+            }, prepareResumeContext: { [weak self] run in
+                guard let service = await self?.agentWorkflowService else { throw CancellationError() }
+                return try await service.refreshParticipatingDirectoryContext(for: run)
             }, schedule: { run in
                 await runner.schedule(runID: run.id)
             })
@@ -598,7 +619,7 @@ extension AppCoordinator {
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 guard let catalog = await self.agentRuntimeCatalog else { throw AgentWorkflowError("The Agent directory is unavailable.") }
                 await catalog.seedConfirmedConversations(confirmed)
-                return try await catalog.snapshotEntries(refresh: true).map { entry in
+                return try await catalog.snapshotEntries(refresh: true, forceFresh: true).map { entry in
                     var observation = AgentWorkflowObservation(entry.instance)
                     observation.isStartupSplashSkeleton = entry.isStartupSplashSkeleton
                     return observation
@@ -670,6 +691,11 @@ extension AppCoordinator {
             }, delegatedStore: delegatedStore, delegatedRuntime: delegatedRuntime, remotePeerClient: remotePeerClient, verifyRoomMembership: { [weak self] roomID, members in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 try await verifyRoomWorkflowMembership(roomID: roomID, members: members)
+            }, verifyLocalRoomMembership: { [weak self] roomID, members in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                return try await verifyLocalRoomWorkflowMembership(roomID: roomID, members: members)
+            }, roomDisplayName: { [weak self] roomID in
+                await MainActor.run { self?.roomWorkflowDisplayName(roomID: roomID) }
             }, roomCatalogProvider: { [weak self] roomID in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await buildRoomWorkflowCatalog(roomID: roomID, localHostID: hostID, peerClient: remotePeerClient)
@@ -682,7 +708,9 @@ extension AppCoordinator {
             }, skipRetryFeedback: { [weak self] instance, claim, authorize in
                 guard let self else { throw CancellationError() }
                 return try await skipWorkflowRetryFeedback(instance, gate: gate, claim: claim, authorize: authorize)
-            }, flushNotifications: { try await notifications.flush() }, onFailure: { workflowLogger.error("\($0)") })
+            }, flushNotifications: { try await notifications.flush() }, onFailure: { workflowLogger.error("\($0)") }, deferRestartRecoveryUntilReady: true, isIngressReady: { [weak self] in
+                await MainActor.run { self?.isAgentIngressReady == true }
+            })
             await agentWorkflowService?.startMonitoring()
             agentWorkflowEvents = AgentWorkflowEventRouter(store: store, runner: runner, catalog: agentRuntimeCatalog, inspect: { [weak self] instance in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -776,6 +804,11 @@ extension AppCoordinator {
         await orbie?.saveDraft()
         orbie = nil
         await agentWorkflowService?.shutdown()
+        do {
+            try await agentWorkflowDelegatedStore?.flushPendingUnconfirmedSubmissions()
+        } catch {
+            workflowLogger.error("Could not save delegated workflow unconfirmed submission protection before shutdown: \(error.localizedDescription)")
+        }
         await agentWorkflowEvents?.shutdown()
         await agentWorkflowRunner?.shutdown()
         await agentWorkflowCompletion?.shutdown()
@@ -803,6 +836,7 @@ extension AppCoordinator {
             }
             try await agentMessages?.receive(event, peer: peer)
             if unconfirmedSubmission {
+                await agentWorkflowDelegatedRuntime?.receiveUnconfirmedSubmission(event, peer: peer)
                 try await agentWorkflowEvents?.receiveUnconfirmedSubmission(event, peer: peer)
                 return
             }
@@ -1540,12 +1574,22 @@ extension AppCoordinator {
         return await agentWorkflowAgentService.handle(request, peer: peer)
     }
 
+    package func inspectWorkflowRecoveryReadiness(_ instance: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
+        let verified = try await inspectWorkflowInstance(
+            instance,
+            verifyNativeWriter: !instance.conversationID.isEmpty,
+            allowsFirstSubmission: true
+        )
+        return try await inspectWorkflowReadiness(verified)
+    }
+
     /// Revalidate process, stable pane and native conversation at the operation
     /// boundary. A label, saved native ID or reused tmux pane alone is insufficient.
     package func inspectWorkflowInstance(
         _ instance: AgentWorkflowInstance,
         verifyNativeWriter: Bool = false,
-        requireActiveSession: Bool = false
+        requireActiveSession: Bool = false,
+        allowsFirstSubmission: Bool? = nil
     ) async throws -> AgentWorkflowInstance {
         @Dependency(AgentSessionIdentityClient.self) var identities
         guard let registry = pluginRegistry, let provider = registry.core(instance.pluginID) as? any AgentWorkflowProviding else {
@@ -1623,7 +1667,11 @@ extension AppCoordinator {
         live.workspacePane = pane.binding.workspacePane
         live.workingDirectory = pane.info.currentPath
         do {
-            return try await inspectWorkflowCapabilities(live, provider: provider, allowsFirstSubmission: !verifyNativeWriter && !requireActiveSession)
+            return try await inspectWorkflowCapabilities(
+                live,
+                provider: provider,
+                allowsFirstSubmission: allowsFirstSubmission ?? (!verifyNativeWriter && !requireActiveSession)
+            )
         } catch is AgentWorkflowNonInteractiveHelperProcess {
             throw AgentWorkflowInspectionUnavailable()
         }

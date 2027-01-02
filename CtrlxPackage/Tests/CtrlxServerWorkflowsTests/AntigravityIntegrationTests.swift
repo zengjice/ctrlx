@@ -484,7 +484,8 @@ struct AntigravityIntegrationTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: Date(),
-            authorizationExpiresAt: Date().addingTimeInterval(3600)
+            authorizationExpiresAt: Date().addingTimeInterval(3600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let invocation = try await store.update(runID: run.id) { execution in
             let next = try execution.prepareInvocation(nodeID: step1.id, now: Date())
@@ -886,7 +887,8 @@ struct AntigravityIntegrationTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: Date(),
-            authorizationExpiresAt: Date().addingTimeInterval(3600)
+            authorizationExpiresAt: Date().addingTimeInterval(3600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let invocation = try await store.update(runID: run.id) { execution in
             let next = try execution.prepareInvocation(nodeID: step1.id, now: Date())
@@ -1131,7 +1133,8 @@ struct AntigravityIntegrationTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: Date(),
-            authorizationExpiresAt: Date().addingTimeInterval(3600)
+            authorizationExpiresAt: Date().addingTimeInterval(3600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let invocation = try await store.update(runID: run.id) { execution in
             let next = try execution.prepareInvocation(nodeID: step1.id, now: Date())
@@ -1249,7 +1252,8 @@ struct AntigravityIntegrationTests {
             expectedRevision: definition.revision,
             requestID: UUID(),
             now: Date(),
-            authorizationExpiresAt: Date().addingTimeInterval(3600)
+            authorizationExpiresAt: Date().addingTimeInterval(3600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let invocation = try await store.update(runID: run.id) { execution in
             let next = try execution.prepareInvocation(nodeID: step1.id, now: Date())

@@ -928,7 +928,8 @@ struct AgentLaunchFolderTrustTests {
             expectedRevision: saved.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         let creationID = UUID()
         let updatedRun = try await store.update(runID: run.id) {

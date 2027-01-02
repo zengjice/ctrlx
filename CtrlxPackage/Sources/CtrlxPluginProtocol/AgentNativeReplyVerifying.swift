@@ -40,6 +40,12 @@ public protocol AgentNativeReplyVerifying: AgentWorkflowProviding {
     func latestCompletedReply(conversationID: String, afterNativeTurnID: String, transcriptPath: String) async throws -> AgentNativeLatestReply?
     func backgroundReplyStatus(conversationID: String, nativeTurnID: String, transcriptPath: String, savedReplyText: String) async throws -> AgentNativeBackgroundReplyStatus
     nonisolated func isActiveBackgroundTurnUnchangedSync(conversationID: String, nativeTurnID: String, transcriptPath: String, savedReplyText: String) -> Bool
+    /// Checks whether a non-background native turn is still intact after Host restart.
+    /// Returns `nil` when native state metadata is not applicable (e.g. non-native transcript path),
+    /// `true` when proven live (or cleanly idle when `allowIdle` is true), or `false` when
+    /// terminal error, interruption, superseding turn, or unverified fake-busy state is detected.
+    func verifyLiveTurnIntact(conversationID: String, nativeTurnID: String, transcriptPath: String, allowIdle: Bool) async throws -> Bool?
+    nonisolated func isLiveTurnIntactSync(conversationID: String, nativeTurnID: String, transcriptPath: String, allowIdle: Bool) -> Bool
 }
 
 public extension AgentNativeReplyVerifying {
@@ -52,6 +58,14 @@ public extension AgentNativeReplyVerifying {
     }
 
     nonisolated func isActiveBackgroundTurnUnchangedSync(conversationID _: String, nativeTurnID _: String, transcriptPath _: String, savedReplyText _: String) -> Bool {
+        true
+    }
+
+    func verifyLiveTurnIntact(conversationID _: String, nativeTurnID _: String, transcriptPath _: String, allowIdle _: Bool) async throws -> Bool? {
+        nil
+    }
+
+    nonisolated func isLiveTurnIntactSync(conversationID _: String, nativeTurnID _: String, transcriptPath _: String, allowIdle _: Bool) -> Bool {
         true
     }
 }

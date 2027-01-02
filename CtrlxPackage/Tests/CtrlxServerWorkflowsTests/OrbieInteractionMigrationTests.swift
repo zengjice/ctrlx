@@ -37,7 +37,7 @@ struct OrbieInteractionMigrationTests {
         let id = UUID()
         let node = AgentWorkflowNode(name: "Reply", agentInstanceID: instance.id)
         let definition = try await ledger.saveDefinition(.init(id: id, name: "Orbie", hostID: f.hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "original")), expectedRevision: nil)
-        _ = try await ledger.start(definitionID: id, expectedRevision: 1, requestID: id, now: Date(), authorizationExpiresAt: Date().addingTimeInterval(300))
+        _ = try await ledger.start(definitionID: id, expectedRevision: 1, requestID: id, now: Date(), authorizationExpiresAt: Date().addingTimeInterval(300), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         if prepared {
             _ = try await ledger.update(runID: id) { execution in _ = try execution.prepareInvocation(nodeID: node.id, now: Date()) }
         }
@@ -87,7 +87,7 @@ struct OrbieInteractionMigrationTests {
         let instance = try #require(await ledger.reconcile(f.observations).first)
         let id = UUID(), node = AgentWorkflowNode(name: "Reply", agentInstanceID: instance.id)
         _ = try await ledger.saveDefinition(.init(id: id, name: "Orbie", hostID: f.hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "old input")), expectedRevision: nil)
-        _ = try await ledger.start(definitionID: id, expectedRevision: 1, requestID: id, now: Date(), authorizationExpiresAt: Date().addingTimeInterval(300))
+        _ = try await ledger.start(definitionID: id, expectedRevision: 1, requestID: id, now: Date(), authorizationExpiresAt: Date().addingTimeInterval(300), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         _ = try await ledger.update(runID: id) { execution in
             let invocation = try execution.prepareInvocation(nodeID: node.id, now: Date())
             try execution.beginWriting(invocationID: invocation.id, instance: instance, now: Date())

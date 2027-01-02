@@ -166,7 +166,7 @@ final package class WorkspaceAgentRecovery {
                 canUseShell = !isShell
                 canRetry = isShell
                 guard directoryExists(pane.directory) else {
-                    throw WorkspaceRecoveryError("The original working directory is unavailable: \(pane.directory)")
+                    throw WorkspaceRecoveryError("The original working folder is unavailable: \(pane.directory)")
                 }
                 if intent == .useShell(pane.id) || (isShell && intent == .automatic) {
                     let next = WorkspaceRecoveryAgentLaunch(serverID: serverID, runtimePaneID: live.runtimeID, kind: .shell)

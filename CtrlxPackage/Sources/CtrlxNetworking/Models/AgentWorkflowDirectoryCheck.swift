@@ -177,34 +177,42 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
         deviatesFromTargetDirectory || hasCrossRoleMismatch
     }
 
+    /// True whenever unresolved role directories must fail closed (multi-role runs or
+    /// runs with an explicit workflow target directory, D2).
+    public var requiresUnresolvedDirectoryVerification: Bool {
+        normalizedTargetDirectory != nil || roles.count > 1
+    }
+
+    /// Hard start/resume block under D2: every workflow scenario requires matching working
+    /// directories per owning Host (and matching explicit target directory when configured).
+    public var blocksStart: Bool {
+        deviatesFromTargetDirectory
+            || hasCrossRoleMismatch
+            || (hasUnresolvedRoles && requiresUnresolvedDirectoryVerification)
+    }
+
+    /// Retained for source compatibility with callers checking mismatch gating; under D2
+    /// directory mismatches are hard-blocked across all scenarios with no confirmation bypass.
     public var requiresConfirmation: Bool {
-        deviatesFromTargetDirectory || (hasCrossRoleMismatch && isStrictScenario)
+        deviatesFromTargetDirectory || hasCrossRoleMismatch
     }
 
     public static func isStrictScenario(_ scenarioID: String?) -> Bool {
-        guard let raw = scenarioID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return false
-        }
-        if raw == "review-loop" {
-            return true
-        }
-        guard let scenario = AgentWorkflowScenario(rawValue: raw) else {
-            return false
-        }
-        return scenario.group == .development || scenario == .codeReview
+        _ = scenarioID
+        return true
     }
 
     public static func evaluate(
         definition: AgentWorkflowDefinition,
         instances: [AgentWorkflowInstance],
         sessionDirectories: [AgentWorkflowSessionReference: String] = [:],
+        pinnedAutoCreateDirectories: [UUID: String] = [:],
         homeDirectory: String? = nil,
         homeDirectoriesByHostID: [UUID: String] = [:]
     ) -> Self {
         let activeRoleIDs = definition.agentInstanceIDs
         let activeRoles = definition.agents.filter { activeRoleIDs.contains($0.id) }
         let rawTarget = definition.normalizedWorkingDirectoryInput
-        let isCrossHostRoom = definition.roomID != nil
         let coordinatorHome = homeDirectoriesByHostID[definition.hostID] ?? homeDirectory
         let normalizedTarget: String? = if let rawTarget {
             nonEmpty(AgentWorkflowDirectoryPath.normalize(rawTarget, homeDirectory: coordinatorHome))
@@ -256,18 +264,22 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
                         ":fork:none"
                     }
                 }
-                let token = if isCrossHostRoom || spec.hostID != nil {
+                let token = if spec.hostID != nil {
                     "auto:\(specHostID.uuidString):\(spec.pluginID):\(spec.destination.rawValue):\(sessionServer):\(sessionID)\(forkToken)"
                 } else {
                     "auto:\(spec.pluginID):\(spec.destination.rawValue):\(sessionServer):\(sessionID)\(forkToken)"
                 }
-                let (source, raw) = resolveAutoCreateDirectory(
-                    for: role.id,
-                    spec: spec,
-                    definition: definition,
-                    instances: instances,
-                    sessionDirectories: sessionDirectories
-                )
+                let (source, raw): (RoleSource, String?) = if let pinned = nonEmpty(pinnedAutoCreateDirectories[role.id]) {
+                    (.autoCreateExplicit, pinned)
+                } else {
+                    resolveAutoCreateDirectory(
+                        for: role.id,
+                        spec: spec,
+                        definition: definition,
+                        instances: instances,
+                        sessionDirectories: sessionDirectories
+                    )
+                }
                 let norm = raw.flatMap { nonEmpty(AgentWorkflowDirectoryPath.normalize($0, homeDirectory: roleHome)) }
                 return ResolvedEntry(
                     roleID: role.id,
@@ -304,22 +316,18 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
             }
         }
 
-        // For cross-Host Room workflows, compare peer working directories within each
-        // owning Host separately so distinct machine home paths (/Users/alice vs /Users/bob)
-        // never trigger false mismatches across different Macs.
-        var mismatchedHostIDs: Set<UUID> = []
-        if isCrossHostRoom {
-            var dirsByHost: [UUID: Set<String>] = [:]
-            for entry in resolved {
-                if let norm = entry.normalizedDirectory {
-                    dirsByHost[entry.hostID, default: []].insert(norm)
-                }
-            }
-            for (hID, dirs) in dirsByHost where dirs.count > 1 {
-                mismatchedHostIDs.insert(hID)
+        // Uniform per-Host peer comparison (D2): on a single Host all roles share one Host ID
+        // (equivalent to `distinct.count > 1`); across multiple Hosts each owning Host enforces
+        // strict equality among its own roles so distinct Mac home paths never false-fail.
+        let isCrossHost = Set(resolved.map(\.hostID)).count > 1 || resolved.contains { $0.hostID != definition.hostID }
+        var dirsByHost: [UUID: Set<String>] = [:]
+        for entry in resolved {
+            if let norm = entry.normalizedDirectory {
+                dirsByHost[entry.hostID, default: []].insert(norm)
             }
         }
-        let hasCrossRoleMismatch = isCrossHostRoom ? !mismatchedHostIDs.isEmpty : distinct.count > 1
+        let mismatchedHostIDs = Set(dirsByHost.compactMap { $0.value.count > 1 ? $0.key : nil })
+        let hasCrossRoleMismatch = !mismatchedHostIDs.isEmpty
         let deviatesFromTargetDirectory = normalizedTarget != nil
             && resolved.contains { entry in
                 guard let norm = entry.normalizedDirectory else { return false }
@@ -334,9 +342,7 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
             let hostTarget = rawTarget.flatMap {
                 nonEmpty(AgentWorkflowDirectoryPath.normalize($0, homeDirectory: homeDirectoriesByHostID[entry.hostID] ?? coordinatorHome))
             } ?? normalizedTarget
-            let differsFromPeers = isCrossHostRoom
-                ? (mismatchedHostIDs.contains(entry.hostID) && entry.normalizedDirectory != nil)
-                : (hasCrossRoleMismatch && entry.normalizedDirectory != nil)
+            let differsFromPeers = mismatchedHostIDs.contains(entry.hostID) && entry.normalizedDirectory != nil
             return RoleDirectory(
                 roleID: entry.roleID,
                 roleName: entry.roleName,
@@ -345,7 +351,7 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
                 normalizedDirectory: entry.normalizedDirectory,
                 differsFromTarget: hostTarget != nil && entry.normalizedDirectory != nil && entry.normalizedDirectory != hostTarget,
                 differsFromPeers: differsFromPeers,
-                hostID: isCrossHostRoom ? entry.hostID : nil
+                hostID: isCrossHost ? entry.hostID : nil
             )
         }
 
@@ -407,9 +413,9 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
         let header: String
         if deviatesFromTargetDirectory, let target = normalizedTargetDirectory ?? targetDirectory {
             let boundedTarget = AgentWorkflowDirectoryPath.boundedForDisplay(target, maxUTF8Bytes: 256)
-            header = "Participating roles do not match the workflow target directory (\(boundedTarget))."
+            header = "Participating roles do not match the workflow target folder (\(boundedTarget))."
         } else {
-            header = "Participating roles use different working directories."
+            header = "Participating roles use different working folders."
         }
         let entries = roles.compactMap { role -> String? in
             let dir = role.normalizedDirectory ?? role.rawDirectory
@@ -417,7 +423,7 @@ public struct AgentWorkflowDirectoryCheck: Codable, Equatable, Sendable {
             let bounded = AgentWorkflowDirectoryPath.boundedForDisplay(dir, maxUTF8Bytes: 200)
             return "\(role.roleName): \(bounded)"
         }
-        let footer = "Choose Agents in the same directory or confirm running across different directories."
+        let footer = "All participating Agents on the same Host must use the same folder."
         var summary = "\(header) \(footer)"
         guard !entries.isEmpty else { return summary }
         let maxTotalBytes = 2_048

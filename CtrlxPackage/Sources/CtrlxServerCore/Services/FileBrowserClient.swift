@@ -34,8 +34,8 @@ extension FileBrowserClient: DependencyKey {
     )
 }
 
-extension FileBrowserSource {
-    package static func local(
+package extension FileBrowserSource {
+    static func local(
         paneID: String?,
         tmux: TmuxService,
         windows: MirrorWindowManager,
@@ -117,7 +117,7 @@ extension FileBrowserSource {
                         } catch is CancellationError { throw CancellationError() }
                         catch { continue } // A deleted cwd falls back to Home.
                     }
-                    guard let directory else { throw FileBrowserError.message("The Host home directory is unavailable.") }
+                    guard let directory else { throw FileBrowserError.message("The Host home folder is unavailable.") }
                     try validateSource()
                     request = .list(path: directory, offset: offset, includeHidden: hidden)
                 }
@@ -347,12 +347,12 @@ package actor HostFileBrowser {
     private func list(path: String, offset: Int, hidden: Bool) throws -> FileBrowserListing {
         let path = try resolve(path)
         guard offset >= 0, offset <= FileBrowserLimits.maximumDirectoryEntries else {
-            throw FileBrowserError.message("Invalid directory page.")
+            throw FileBrowserError.message("Invalid folder page.")
         }
         let before = try metadata(path)
-        guard before.st_mode & S_IFMT == S_IFDIR else { throw FileBrowserError.message("Not a Host directory: \(path)") }
+        guard before.st_mode & S_IFMT == S_IFDIR else { throw FileBrowserError.message("Not a Host folder: \(path)") }
         guard files.isReadableFile(atPath: path), files.isExecutableFile(atPath: path) else {
-            throw FileBrowserError.message("Cannot read Host directory: \(path)")
+            throw FileBrowserError.message("Cannot read Host folder: \(path)")
         }
         let directoryRevision = revision(before)
         let entries: [FileBrowserEntry]
@@ -369,7 +369,7 @@ package actor HostFileBrowser {
                 return $0.name.localizedStandardCompare($1.name) == .orderedAscending
             }
         }
-        guard try directoryRevision == revision(metadata(path)) else { throw FileBrowserError.message("Directory changed. Refresh and try again.") }
+        guard try directoryRevision == revision(metadata(path)) else { throw FileBrowserError.message("Folder changed. Refresh and try again.") }
         // Reuse only continuation pages. Opening/refreshing offset zero always
         // enumerates afresh, including child metadata and hidden flags.
         if entries.count <= 10_000 {
@@ -425,11 +425,11 @@ package actor HostFileBrowser {
                 for _ in 0..<count {
                     try Task.checkCancellation()
                     guard offset <= bytes.count - MemoryLayout<UInt32>.size else {
-                        throw FileBrowserError.message("Invalid Host directory attributes.")
+                        throw FileBrowserError.message("Invalid Host folder attributes.")
                     }
                     let length = Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
                     guard length >= headerSize, length <= bytes.count - offset else {
-                        throw FileBrowserError.message("Invalid Host directory attributes.")
+                        throw FileBrowserError.message("Invalid Host folder attributes.")
                     }
                     let record = UnsafeRawBufferPointer(rebasing: bytes[offset..<offset + length])
                     offset += length
@@ -441,13 +441,13 @@ package actor HostFileBrowser {
                     let nameStart = nameOffset + Int(reference.attr_dataoffset)
                     let nameEnd = nameStart + Int(reference.attr_length)
                     guard nameStart >= headerSize, nameEnd > nameStart, nameEnd <= length, record[nameEnd - 1] == 0 else {
-                        throw FileBrowserError.message("Invalid Host directory name.")
+                        throw FileBrowserError.message("Invalid Host folder name.")
                     }
                     let name = String(decoding: record[nameStart..<nameEnd - 1], as: UTF8.self)
                     let flags = record.loadUnaligned(fromByteOffset: flagsOffset, as: UInt32.self)
                     guard name != ".", name != "..", hidden || (!name.hasPrefix(".") && flags & UInt32(UF_HIDDEN) == 0) else { continue }
                     guard entries.count < FileBrowserLimits.maximumDirectoryEntries else {
-                        throw FileBrowserError.message("Directory is too large. Open a subfolder directly.")
+                        throw FileBrowserError.message("Folder is too large. Open a subfolder directly.")
                     }
                     let type = record.loadUnaligned(fromByteOffset: typeOffset, as: fsobj_type_t.self)
                     // Unreadable/broken children do not hide readable siblings.
@@ -564,7 +564,7 @@ package actor HostFileBrowser {
                 includingPropertiesForKeys: [.isSymbolicLinkKey],
                 options: hidden ? [] : [.skipsHiddenFiles]
             ) else {
-            throw FileBrowserError.message("Cannot search Host directory: \(path)")
+            throw FileBrowserError.message("Cannot search Host folder: \(path)")
         }
         let deadline = ContinuousClock.now + .seconds(2)
         var scanned = 0

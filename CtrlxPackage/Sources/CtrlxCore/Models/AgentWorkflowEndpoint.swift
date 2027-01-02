@@ -40,6 +40,8 @@ public struct AgentWorkflowEndpoint: Identifiable {
     private let supportsRoomWorkflowsCheck: @MainActor @Sendable () -> Bool
     private let supportsRemoteModelsCheck: @MainActor @Sendable () -> Bool
     private let supportsEnhancementsCheck: @MainActor @Sendable () -> Bool
+    private let supportsPresetMaxRoundsCheck: @MainActor @Sendable () -> Bool
+    private let supportsAcceptanceCheck: @MainActor @Sendable () -> Bool
     private let hostHomeDirectoryProvider: @MainActor @Sendable () -> String?
     private let perform: @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
 
@@ -71,6 +73,14 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supportsEnhancementsCheck()
     }
 
+    public var supportsPresetMaxRounds: Bool {
+        supportsPresetMaxRoundsCheck()
+    }
+
+    public var supportsAcceptance: Bool {
+        supportsAcceptanceCheck()
+    }
+
     public var hostHomeDirectory: String? {
         hostHomeDirectoryProvider()
     }
@@ -84,6 +94,8 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supportsRoomWorkflows: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsRemoteModels: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsEnhancements: @escaping @MainActor @Sendable () -> Bool = { true },
+        supportsPresetMaxRounds: @escaping @MainActor @Sendable () -> Bool = { true },
+        supportsAcceptance: @escaping @MainActor @Sendable () -> Bool = { true },
         hostHomeDirectory: @escaping @MainActor @Sendable () -> String? = { nil },
         perform: @escaping @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
     ) {
@@ -96,6 +108,8 @@ public struct AgentWorkflowEndpoint: Identifiable {
         self.supportsRoomWorkflowsCheck = supportsRoomWorkflows
         self.supportsRemoteModelsCheck = supportsRemoteModels
         self.supportsEnhancementsCheck = supportsEnhancements
+        self.supportsPresetMaxRoundsCheck = supportsPresetMaxRounds
+        self.supportsAcceptanceCheck = supportsAcceptance
         self.hostHomeDirectoryProvider = hostHomeDirectory
         self.perform = perform
     }
@@ -104,38 +118,46 @@ public struct AgentWorkflowEndpoint: Identifiable {
         guard isConnected else { throw AgentWorkflowError("The Host is offline. Its workflows continue there.") }
         guard isReady else { throw AgentWorkflowError("Waiting for the Host's workflow information.") }
         guard isSupported else { throw AgentWorkflowError("Update the Host Mac to manage Agent workflows.") }
-        if case let .save(definition, _, clearWorkingDirectory) = operation {
+        let normalizedOperation = try operation.normalizingStartPresetOptions()
+        if case let .save(definition, _, clearWorkingDirectory) = normalizedOperation {
             let (normalized, clearedByBlank) = definition.normalizingWorkingDirectoryForSave()
             if !supportsDirectoryGuard, normalized.workingDirectory != nil || clearedByBlank || clearWorkingDirectory == true {
-                throw AgentWorkflowError("Update CtrlX on the Host Mac to save a workflow target working directory.")
+                throw AgentWorkflowError("Update CtrlX on the Host Mac to save a workflow target working folder.")
             }
             guard !(clearWorkingDirectory == true && normalized.workingDirectory != nil) else {
-                throw AgentWorkflowError("Cannot both set and clear a workflow target working directory.")
+                throw AgentWorkflowError("Cannot both set and clear a workflow target working folder.")
             }
             try AgentWorkflowWire.validate(normalized)
         }
         if
-            case let .start(_, _, _, _, _, _, _, _, _, allowDirectoryMismatch, confirmedDirectoryFingerprint, _, _) = operation,
+            case let .start(_, _, _, _, _, _, _, _, _, allowDirectoryMismatch, confirmedDirectoryFingerprint, _, _) = normalizedOperation,
             !supportsDirectoryGuard,
             allowDirectoryMismatch == true || confirmedDirectoryFingerprint != nil {
-            throw AgentWorkflowError("Update CtrlX on the Host Mac to confirm cross-directory workflow starts.")
+            throw AgentWorkflowError("Update CtrlX on the Host Mac to confirm cross-folder workflow starts.")
         }
-        if operation.requiresRoomWorkflowCapability, !supportsRoomWorkflows {
+        if normalizedOperation.requiresRoomWorkflowCapability, !supportsRoomWorkflows {
             throw AgentWorkflowError("Update CtrlX on the Host Mac to use cross-Host Room workflows.")
         }
-        if operation.requiresRemoteWorkflowModelsCapability, !supportsRemoteModels {
+        if normalizedOperation.requiresRemoteWorkflowModelsCapability, !supportsRemoteModels {
             throw AgentWorkflowError("Update CtrlX on \(name) to load remote models and effort options.")
         }
-        if operation.requiresEnhancementsCapability, !supportsEnhancements {
+        if normalizedOperation.requiresEnhancementsCapability, !supportsEnhancements {
             throw AgentWorkflowError("Update CtrlX on \(name) to use workflow auto-create Fork, auto-recycle, built-in preset options, or start-time Room selection.")
         }
+        if normalizedOperation.requiresPresetMaxRoundsCapability, !supportsPresetMaxRounds {
+            throw AgentWorkflowError("Update CtrlX on \(name) to customize max rounds for built-in workflows.")
+        }
+        if normalizedOperation.requiresAcceptanceCapability, !supportsAcceptance {
+            throw AgentWorkflowError("Update CtrlX on \(name) to use workflow acceptance testing (Design/Verify test cases and return-to-loop).")
+        }
         let command = ManageAgentWorkflows(
-            operation,
+            normalizedOperation,
             expectedHostID: hostID,
             roomWorkflowVersion: supportsRoomWorkflows ? AgentWorkflowWire.roomWorkflowVersion : nil,
-            workflowEnhancementsVersion: supportsEnhancements ? AgentWorkflowWire.enhancementsVersion : nil
+            workflowEnhancementsVersion: supportsEnhancements ? AgentWorkflowWire.enhancementsVersion : nil,
+            workflowAcceptanceVersion: supportsAcceptance ? AgentWorkflowWire.acceptanceVersion : nil
         )
-        if !operation.isFixedSizeRead {
+        if !normalizedOperation.isFixedSizeRead {
             guard try JSONEncoder().encode(command).count <= command.maximumEncodedBytes else {
                 throw AgentWorkflowError("The workflow request is too large.")
             }
@@ -185,6 +207,8 @@ public struct AgentWorkflowEndpoint: Identifiable {
             supportsRoomWorkflows: { connection?.relayClient.hostRoomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion },
             supportsRemoteModels: { connection?.relayClient.hostSupportsRemoteWorkflowModels == true },
             supportsEnhancements: { connection?.relayClient.hostSupportsWorkflowEnhancements == true },
+            supportsPresetMaxRounds: { connection?.relayClient.hostSupportsPresetMaxRounds == true },
+            supportsAcceptance: { connection?.relayClient.hostSupportsWorkflowAcceptance == true },
             hostHomeDirectory: { connection?.relayClient.hostHomeDirectory }
         ) { command in
             guard let connection else { throw ViewerRelayClientError.notConnected }
@@ -261,7 +285,7 @@ package enum AgentWorkflowRoundLimitValidation: Equatable, Sendable {
 }
 
 package enum AgentWorkflowRoundLimitInput {
-    package static let maximumAllowed = Int(Int32.max)
+    package static let maximumAllowed = AgentWorkflowLoop.maximumAllowedRounds
     package static let quickIncrementDeltas = [1, 3, 5]
 
     package static func validate(_ text: String, minimum: Int) -> AgentWorkflowRoundLimitValidation {
@@ -453,15 +477,15 @@ package enum AgentWorkflowContinueError: Error, LocalizedError, Equatable {
     }
 }
 
-extension AgentWorkflowEndpoint {
-    package static func staleContinueMessage(for state: AgentWorkflowRunState) -> String {
+package extension AgentWorkflowEndpoint {
+    static func staleContinueMessage(for state: AgentWorkflowRunState) -> String {
         if state.summary.status == .paused {
             return "The workflow changed before continuing and remains paused. Review the updated state and choose Continue again."
         }
         return "The workflow changed before continuing (now \(state.summary.status.title))."
     }
 
-    package func continueWorkflow(
+    func continueWorkflow(
         runID: UUID,
         hostID: UUID,
         expectedRevision: Int? = nil,
@@ -553,12 +577,15 @@ extension AgentWorkflowEndpoint {
         }
     }
 
-    package func setWorkflowPaused(_ paused: Bool, runID: UUID, hostID: UUID) async throws -> AgentWorkflowRunState {
+    func setWorkflowPaused(_ paused: Bool, runID: UUID, hostID: UUID) async throws -> AgentWorkflowRunState {
         let current = try await request(.run(runID), hostID: hostID)
         guard let state = current.run else { throw AgentWorkflowError("The Host did not return this workflow.") }
         guard !state.summary.status.isTerminal else { return state }
         // Keep the clicked intent and run identity when another operator changes state.
-        if (state.summary.status == .paused) == paused {
+        // A restart-recovering run stores `.paused` with `isRestartRecovering == true`;
+        // clicking Pause must still send `.pause`, while Continue must not bypass recovery.
+        let isOperatorPaused = state.summary.status == .paused && state.summary.isRestartRecovering != true
+        if isOperatorPaused == paused {
             return state
         }
         if state.summary.requiresActionReview {
@@ -574,8 +601,8 @@ extension AgentWorkflowEndpoint {
     }
 }
 
-extension AgentWorkflowResponse {
-    package var backgroundResultInvocation: AgentWorkflowInvocationSummary? {
+package extension AgentWorkflowResponse {
+    var backgroundResultInvocation: AgentWorkflowInvocationSummary? {
         guard let run, run.summary.status == .paused else { return nil }
         let ids = backgroundResultInvocationIDs ?? []
         return run.nodes.compactMap(\.invocation).first {
@@ -586,20 +613,20 @@ extension AgentWorkflowResponse {
     }
 }
 
-extension AgentWorkflowRunSummary {
-    package var requiresActionReview: Bool {
+package extension AgentWorkflowRunSummary {
+    var requiresActionReview: Bool {
         pendingApprovalID != nil || blockedApprovedAction == true
     }
 }
 
-extension AgentWorkflowRunState {
-    package var currentRoundSucceeded: Bool {
+package extension AgentWorkflowRunState {
+    var currentRoundSucceeded: Bool {
         let activeNodes = nodes.filter { !$0.isSkipped && $0.waitsForLoopExit != true }
         return !activeNodes.isEmpty
             && activeNodes.allSatisfy { $0.invocation?.round == summary.round && $0.invocation?.status == .succeeded }
     }
 
-    package var requiresRoundLimitIncreaseToContinue: Bool {
+    var requiresRoundLimitIncreaseToContinue: Bool {
         summary.status == .paused
             && !summary.requiresActionReview
             && finishRequest == nil
@@ -608,34 +635,34 @@ extension AgentWorkflowRunState {
             && currentRoundSucceeded
     }
 
-    package var minimumRoundLimitToContinue: Int {
+    var minimumRoundLimitToContinue: Int {
         requiresRoundLimitIncreaseToContinue
             ? max(summary.round, summary.roundLimit) + 1
             : summary.roundLimit
     }
 
-    package func needsHigherRoundLimit(for requestedRoundLimit: Int?) -> Bool {
+    func needsHigherRoundLimit(for requestedRoundLimit: Int?) -> Bool {
         guard requiresRoundLimitIncreaseToContinue else { return false }
         let effective = requestedRoundLimit ?? summary.roundLimit
         return effective <= summary.round || effective < summary.roundLimit
     }
 
-    package func requiresAuthorizationRenewal(now: Date = Date()) -> Bool {
+    func requiresAuthorizationRenewal(now: Date = Date()) -> Bool {
         summary.status == .paused && summary.authorizationExpiresAt <= now
     }
 
-    package struct NodeInvocationFingerprint: Equatable {
+    struct NodeInvocationFingerprint: Equatable {
         package let nodeID: UUID
         package let invocationID: UUID?
         package let status: AgentWorkflowInvocationStatus?
     }
 
-    package var nodeInvocationFingerprints: [NodeInvocationFingerprint] {
+    var nodeInvocationFingerprints: [NodeInvocationFingerprint] {
         nodes.map { .init(nodeID: $0.id, invocationID: $0.invocation?.id, status: $0.invocation?.status) }
     }
 
     /// Current-round Agent steps (with node + invocation identity) that Continue will retry together.
-    package var retryableFailedSteps: [AgentWorkflowRetryTarget] {
+    var retryableFailedSteps: [AgentWorkflowRetryTarget] {
         guard summary.status == .paused else { return [] }
         return nodes.compactMap { node in
             guard
@@ -650,11 +677,11 @@ extension AgentWorkflowRunState {
     }
 
     /// Current-round Agent steps that Continue will retry together.
-    package var retryableFailedStepNames: [String] {
+    var retryableFailedStepNames: [String] {
         retryableFailedSteps.map(\.stepName)
     }
 
-    package var succeededStepNamesInCurrentRound: [String] {
+    var succeededStepNamesInCurrentRound: [String] {
         nodes.compactMap { node in
             guard
                 let invocation = node.invocation,
@@ -664,7 +691,7 @@ extension AgentWorkflowRunState {
         }
     }
 
-    package var continueRetryConfirmationMessage: String? {
+    var continueRetryConfirmationMessage: String? {
         let retrying = retryableFailedStepNames
         guard !retrying.isEmpty else { return nil }
         let succeeded = succeededStepNamesInCurrentRound
@@ -675,7 +702,7 @@ extension AgentWorkflowRunState {
         return "Steps that will be retried: \(retryList).\nAlready succeeded steps (\(succeeded.joined(separator: ", "))) will not be rerun."
     }
 
-    package func retryConfirmation(hostID: UUID) -> AgentWorkflowRetryConfirmation? {
+    func retryConfirmation(hostID: UUID) -> AgentWorkflowRetryConfirmation? {
         guard let message = continueRetryConfirmationMessage else { return nil }
         let targets = retryableFailedSteps
         return .init(

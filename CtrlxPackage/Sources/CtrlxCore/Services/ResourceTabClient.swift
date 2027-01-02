@@ -7,6 +7,9 @@ public enum ResourceTabClient {
         guard client.isHostConnected, client.hostSupportsIndependentResources else {
             throw FileBrowserError.message("Connect and update the Host Mac to use independent resource tabs.")
         }
+        if request.sourceRoomID != nil, !client.hostSupportsResourceRoomAttribution {
+            throw FileBrowserError.message("Update the Host Mac to open resources attributed to a unified Room.")
+        }
         switch request.operation {
         case .authorize,
              .revoke,

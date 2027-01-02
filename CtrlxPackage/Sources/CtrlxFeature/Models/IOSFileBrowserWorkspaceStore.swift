@@ -57,6 +57,24 @@ final class IOSFileBrowserWorkspaceStore {
         workspaces[Key(hostID: hostID, sessionName: sessionName)]
     }
 
+    @discardableResult
+    func adopt(_ file: HostFileTab, hostID: String, selectedFile: String? = nil) -> FileBrowserTab {
+        let key = Key(hostID: hostID, sessionName: file.sessionName)
+        let workspace: IOSFileBrowserWorkspace
+        if let existing = workspaces[key] {
+            workspace = existing
+        } else {
+            workspace = IOSFileBrowserWorkspace()
+            workspaces[key] = workspace
+        }
+        let tab = workspace.adopt(file)
+        if let selectedFile {
+            tab.selectedFile = selectedFile
+        }
+        tab.lastSelectedAt = Date()
+        return tab
+    }
+
     func prepareForEntry(_ workspace: IOSFileBrowserWorkspace, restoresSelection: Bool) {
         guard !restoresSelection else { return }
         workspace.selectedID = nil
@@ -325,9 +343,11 @@ final class IOSFileBrowserWorkspaceStore {
         let key = Key(hostID: reference.pairID, sessionName: catalog.sessionName(for: reference) ?? "")
         capture(workspace, key: key)
         guard let index = recovery.sessions.firstIndex(where: { $0.reference == reference }) else { return }
-        if !workspace.hasPendingTerminalSelection, let window, let window = catalog.reference(sessionName: key.sessionName, windowID: window.stableId) {
-            recovery.sessions[index].selectedWindowID = window.windowID
-            recovery.sessions[index].selectedPaneID = paneID.flatMap { catalog.reference(paneID: $0) }.flatMap { $0.windowID == window.windowID ? $0.paneID : nil }
+        if !workspace.hasPendingTerminalSelection, let window, let windowRef = catalog.reference(sessionName: key.sessionName, windowID: window.stableId) {
+            recovery.sessions[index].selectedWindowID = windowRef.windowID
+            recovery.sessions[index].selectedPaneID = paneID.flatMap { catalog.reference(paneID: $0) }.flatMap { $0.windowID == windowRef.windowID ? $0.paneID : nil }
+            workspace.restoredWindowID = window.id
+            workspace.restoredPaneID = paneID ?? window.activePane?.paneId ?? window.panes.first?.paneId
             workspace.hasPendingTerminalSelection = false
         }
         scheduleSave()

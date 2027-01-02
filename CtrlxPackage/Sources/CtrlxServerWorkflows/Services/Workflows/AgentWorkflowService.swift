@@ -25,6 +25,7 @@ package actor AgentWorkflowService {
     private let skipRetryFeedback: AgentWorkflowRetryFeedback.Skip
     private let flushNotifications: @Sendable () async throws -> Void
     private let onFailure: @Sendable (String) -> Void
+    private let isIngressReady: @Sendable () async -> Bool
     private let automaticResume: AgentWorkflowAutoResume?
     package nonisolated let models: @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot
     package nonisolated let launchCatalog: @Sendable (String?, String?, Bool, String?) async throws -> AgentWorkflowLaunchCatalog
@@ -36,6 +37,11 @@ package actor AgentWorkflowService {
     package nonisolated let delegatedRuntime: AgentWorkflowDelegatedRuntime?
     package nonisolated let remotePeerClient: RemoteWorkflowPeerClient?
     package nonisolated let verifyRoomMembership: (@Sendable (_ roomID: UUID, _ members: [WorkspaceRoomMember]) async throws -> Void)?
+    /// Local single-Host Room membership verifier (D1/D6): allows offline cached Room snapshots
+    /// for existing confirmed members while still rejecting ungrouped Agents, returning the Room's
+    /// display name for `AgentWorkflowRun.roomName`.
+    package nonisolated let verifyLocalRoomMembership: (@Sendable (_ roomID: UUID, _ members: [WorkspaceRoomMember]) async throws -> String?)?
+    package nonisolated let roomDisplayName: (@Sendable (_ roomID: UUID) async -> String?)?
     package nonisolated let roomCatalogProvider: (@Sendable (_ roomID: UUID) async throws -> AgentWorkflowRoomCatalog)?
     package nonisolated let hostDisplayNames: @Sendable () async -> [UUID: String]
     private var releasedReservationRunIDs: Set<UUID> = []
@@ -52,7 +58,9 @@ package actor AgentWorkflowService {
     /// behind an already-dispatched `releaseReservation` instead of overtaking it (#8a/#8b).
     private var inFlightRemoteReleases: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     private var inFlightRecycles: Set<UUID> = []
-    private var refreshing: Task<[AgentRuntimeCatalog.SnapshotEntry], Error>?
+    private var refreshing: (generation: UInt64, task: Task<[AgentRuntimeCatalog.SnapshotEntry], Error>)?
+    private var nextRefreshGeneration: UInt64 = 0
+    private var onWaitingForStaleRefresh: (@Sendable () -> Void)?
     private var monitoring: Task<Void, Never>?
     private struct IdleObservation: Equatable {
         package let turnID: String?
@@ -60,14 +68,56 @@ package actor AgentWorkflowService {
         package let since: Date
     }
 
+    private struct ActivityProgressState: Equatable {
+        var sample: AgentWorkflowActivitySample
+        var lastProgressAt: Date
+        var trackedCheckInCount: Int
+        var trackedLastCheckInAt: Date?
+        var backgroundCheckInSettled: Bool
+        var settledAt: Date?
+        var settledTurnID: String?
+        var settledTranscriptPath: String?
+        var settledTranscriptFileID: AgentWorkflowActivitySample.TranscriptFileID?
+        var settledTranscriptModifiedAt: Date?
+        var settledCompletionHookStartedAt: Date?
+        var settledCompletion: PluginWorkflowEvent?
+        var settledTranscriptByteCount: UInt64?
+        var settledBackgroundStopCount: Int
+        var foregroundTranscriptPath: String?
+        var foregroundTranscriptFileID: AgentWorkflowActivitySample.TranscriptFileID?
+        var foregroundLastByteCount: UInt64?
+        var foregroundWindowStartAt: Date?
+        var foregroundLastGrowthAt: Date?
+        var foregroundLastCountedGrowthAt: Date?
+        var foregroundGrowthCount: Int
+    }
+
+    private struct BackgroundStopKey: Equatable {
+        let event: PluginWorkflowEvent
+        let startedAt: Date?
+    }
+
+    private static let postStopTrailingFlushGrace: TimeInterval = 15
+
     private var idleSince: [UUID: IdleObservation] = [:]
-    private var activityTrackers: [UUID: (sample: AgentWorkflowActivitySample, lastProgressAt: Date)] = [:]
+    private var activityTrackers: [UUID: ActivityProgressState] = [:]
     private var incompleteTranscriptSnapshots: [UUID: (sample: AgentWorkflowActivitySample, resultTurnID: String?, since: Date)] = [:]
     private var checkInFailures: [UUID: (count: Int, nextAttemptAt: Date, resultTurnID: String?)] = [:]
     private var checkingIn: Set<UUID> = []
     private var retryWaits: [UUID: (candidate: AgentWorkflowRetryPolicy.Candidate, after: Date)] = [:]
     private var retrying: Set<UUID> = []
+    private var hostStartupReady: Bool
+    private let startupGraceWindow: TimeInterval
+    private var restartRecoveryGraceDeadlines: [UUID: Date] = [:]
+    private var pendingFailedRestartRecovery: [UUID: (reason: String, suppressRetry: Bool)] = [:]
+    private var recoveringRestartRuns: Set<UUID> = []
     private let attachmentReader = AgentWorkflowAttachmentReader()
+
+    package enum RemoteRunReconciliationStatus: Equatable, Sendable {
+        case ready
+        case waitingForReconnect(String)
+        case unrecoverable(String)
+    }
 
     package init(
         store: AgentWorkflowStore,
@@ -86,6 +136,7 @@ package actor AgentWorkflowService {
             return AgentWorkflowActivitySample(
                 transcriptByteCount: stats.byteCount,
                 transcriptModifiedAt: stats.modifiedAt,
+                transcriptFileID: stats.fileID,
                 stateFingerprint: fingerprint
             )
         },
@@ -106,6 +157,8 @@ package actor AgentWorkflowService {
         delegatedRuntime: AgentWorkflowDelegatedRuntime? = nil,
         remotePeerClient: RemoteWorkflowPeerClient? = nil,
         verifyRoomMembership: (@Sendable (_ roomID: UUID, _ members: [WorkspaceRoomMember]) async throws -> Void)? = nil,
+        verifyLocalRoomMembership: (@Sendable (_ roomID: UUID, _ members: [WorkspaceRoomMember]) async throws -> String?)? = nil,
+        roomDisplayName: (@Sendable (_ roomID: UUID) async -> String?)? = nil,
         roomCatalogProvider: (@Sendable (_ roomID: UUID) async throws -> AgentWorkflowRoomCatalog)? = nil,
         hostDisplayNames: @escaping @Sendable () async -> [UUID: String] = { [:] },
         now: @escaping @Sendable () -> Date = { Date() },
@@ -114,7 +167,10 @@ package actor AgentWorkflowService {
         stallConfiguration: @escaping @Sendable () async -> AgentWorkflowStallConfiguration = { .init() },
         skipRetryFeedback: @escaping AgentWorkflowRetryFeedback.Skip = { _, _, _ in false },
         flushNotifications: @escaping @Sendable () async throws -> Void = { },
-        onFailure: @escaping @Sendable (String) -> Void = { _ in }
+        onFailure: @escaping @Sendable (String) -> Void = { _ in },
+        deferRestartRecoveryUntilReady: Bool = false,
+        startupGraceWindow: TimeInterval = 60,
+        isIngressReady: @escaping @Sendable () async -> Bool = { true }
     ) {
         self.store = store
         self.scan = scan
@@ -139,6 +195,8 @@ package actor AgentWorkflowService {
         self.delegatedRuntime = delegatedRuntime
         self.remotePeerClient = remotePeerClient
         self.verifyRoomMembership = verifyRoomMembership
+        self.verifyLocalRoomMembership = verifyLocalRoomMembership
+        self.roomDisplayName = roomDisplayName
         self.roomCatalogProvider = roomCatalogProvider
         self.hostDisplayNames = hostDisplayNames
         self.now = now
@@ -148,6 +206,40 @@ package actor AgentWorkflowService {
         self.skipRetryFeedback = skipRetryFeedback
         self.onFailure = onFailure
         self.flushNotifications = flushNotifications
+        self.hostStartupReady = !deferRestartRecoveryUntilReady
+        self.startupGraceWindow = startupGraceWindow
+        self.isIngressReady = isIngressReady
+    }
+
+    package var isHostStartupReady: Bool {
+        hostStartupReady
+    }
+
+    package func markHostStartupReady() async {
+        guard !hostStartupReady else { return }
+        hostStartupReady = true
+        do {
+            try await checkActiveRuns()
+        } catch {
+            if !Task.isCancelled {
+                reportMonitorFailure(error.localizedDescription)
+            }
+        }
+    }
+
+    package func notifyStartupConnectivityReady() async {
+        guard hostStartupReady else { return }
+        guard let runs = try? await store.snapshot().runs,
+              runs.contains(where: { $0.status == .paused && $0.restartRecoveryPending == true && $0.effectiveRoomID != nil && $0.isCrossHost }) else {
+            return
+        }
+        do {
+            try await checkActiveRuns()
+        } catch {
+            if !Task.isCancelled {
+                reportMonitorFailure(error.localizedDescription)
+            }
+        }
     }
 
     /// Host-owned even with no Viewer connected. Paused runs may be waiting for retry.
@@ -155,10 +247,13 @@ package actor AgentWorkflowService {
         guard monitoring == nil else { return }
         monitoring = Task { [weak self] in
             while !Task.isCancelled, self != nil {
-                do { try await self?.checkActiveRuns() }
-                catch {
-                    if !Task.isCancelled {
-                        await self?.reportMonitorFailure(error.localizedDescription)
+                if await self?.isHostStartupReady == true {
+                    do {
+                        try await self?.checkActiveRuns()
+                    } catch {
+                        if !Task.isCancelled {
+                            await self?.reportMonitorFailure(error.localizedDescription)
+                        }
                     }
                 }
                 do { try await Task.sleep(for: interval) } catch { return }
@@ -168,11 +263,13 @@ package actor AgentWorkflowService {
 
     package func checkActiveRuns(completionGrace: TimeInterval = 60) async throws {
         try await flushNotifications()
+        try? await store.flushPendingHumanEdits()
         let timestamp = now()
         // #8: Always drain pending remote reservation releases and auto-recycles BEFORE
         // returning early when no non-terminal runs remain.
         await drainPendingRemoteReleases(at: timestamp)
         await drainPendingAutoRecycles()
+        guard hostStartupReady else { return }
         // Paused runs still need current instance state so operators can open
         // a recovered terminal and answer Questions without resuming handoffs.
         let monitored = try await store.snapshot().runs.filter { !$0.status.isTerminal }
@@ -181,6 +278,8 @@ package actor AgentWorkflowService {
             activityTrackers.removeAll()
             checkInFailures.removeAll()
             retryWaits.removeAll()
+            restartRecoveryGraceDeadlines.removeAll()
+            pendingFailedRestartRecovery.removeAll()
             return
         }
         for run in monitored where run.status != .paused && run.authorizationExpiresAt <= timestamp {
@@ -191,12 +290,21 @@ package actor AgentWorkflowService {
             instances = monitored.contains(where: { !$0.instances.isEmpty || $0.provisionedRoles?.isEmpty == false }) ? try await refreshInstancesCatalog() : []
         } catch {
             idleSince.removeAll()
+            try await expireRestartRecoveryGraceIfNeeded(
+                in: monitored,
+                at: timestamp,
+                reason: "Host restarted, but Agent discovery failed during startup recovery: \(error.localizedDescription)"
+            )
             throw error
         }
         try Task.checkCancellation()
+        try await recoverRestartedRuns(at: timestamp, instances: instances)
+        try Task.checkCancellation()
         try await reconcileRemoteRuns()
-        try await automaticResume?.check()
-        try await retryFailedRuns(at: now())
+        if await isIngressReady() {
+            try await automaticResume?.check()
+            try await retryFailedRuns(at: now())
+        }
         let archive = try await store.snapshot()
         let runs = archive.runs.filter { $0.status == .running || $0.status == .finishing }
         var observedIdle: Set<UUID> = []
@@ -275,10 +383,16 @@ package actor AgentWorkflowService {
         try await checkStalledSteps(at: timestamp, instances: instances)
     }
 
-    private func stateFingerprint(for invocation: AgentWorkflowInvocation, receipt: AgentWorkflowPendingReceipt?) -> String {
+    private func stateFingerprint(
+        for invocation: AgentWorkflowInvocation,
+        receipt: AgentWorkflowPendingReceipt?,
+        stepAutomaticCheckInCount: Int,
+        consecutiveOverride: Int? = nil
+    ) -> String {
         let backgroundTurn = receipt?.backgroundTurn?.nativeTurnID ?? ""
         let stopAt = receipt?.completionHookStartedAt?.timeIntervalSince1970 ?? 0
         let resumeAt = receipt?.resumedHookStartedAt?.timeIntervalSince1970 ?? 0
+        let consecutive = consecutiveOverride ?? invocation.effectiveConsecutiveAutomaticCheckInCount
         return [
             invocation.resultTurnID ?? "",
             invocation.stepTurn?.stopped == true ? "1" : "0",
@@ -287,8 +401,415 @@ package actor AgentWorkflowService {
             String(stopAt),
             String(resumeAt),
             String(invocation.checkInCount ?? 0),
+            String(consecutive),
+            String(stepAutomaticCheckInCount),
             invocation.checkInPending == true ? "1" : "0",
         ].joined(separator: "|")
+    }
+
+    private static func isSameTranscriptFile(
+        expected: AgentWorkflowActivitySample.TranscriptFileID?,
+        observed: AgentWorkflowActivitySample.TranscriptFileID?
+    ) -> Bool {
+        switch (expected, observed) {
+        case (.none, .none):
+            return true
+        case let (.some(lhs), .some(rhs)):
+            return lhs == rhs
+        default:
+            return false
+        }
+    }
+
+    private func backgroundStopCount(for invocation: AgentWorkflowInvocation, receipt: AgentWorkflowPendingReceipt?) -> Int {
+        guard let receipt, let turnID = invocation.resultTurnID, !turnID.isEmpty else { return 0 }
+        let floorCheckInAt = invocation.lastCheckInAt.map { Date(timeIntervalSince1970: floor($0.timeIntervalSince1970)) }
+        let completions = receipt.continuationCompletions ?? []
+        var uniqueKeys: [BackgroundStopKey] = []
+        for entry in completions {
+            guard entry.event.hasPendingWork, entry.event.nativeTurnID == turnID else { continue }
+            if let floorCheckInAt {
+                guard let startedAt = entry.startedAt, startedAt >= floorCheckInAt else { continue }
+            }
+            let key = BackgroundStopKey(event: entry.event, startedAt: entry.startedAt)
+            if !uniqueKeys.contains(key) {
+                uniqueKeys.append(key)
+            }
+        }
+        if !uniqueKeys.isEmpty {
+            return uniqueKeys.count
+        }
+        guard receipt.backgroundTurn?.nativeTurnID == turnID else { return 0 }
+        if let floorCheckInAt, let stopAt = receipt.completionHookStartedAt {
+            return stopAt >= floorCheckInAt ? 1 : 0
+        }
+        return floorCheckInAt == nil ? 1 : 0
+    }
+
+    private func makeActivityTracker(
+        for invocation: AgentWorkflowInvocation,
+        receipt: AgentWorkflowPendingReceipt?,
+        sample: AgentWorkflowActivitySample,
+        timestamp: Date
+    ) -> ActivityProgressState {
+        let isBackgroundWait = receipt?.backgroundTurn != nil
+        let settled = invocation.effectiveConsecutiveAutomaticCheckInCount > 0
+            && invocation.checkInPending != true
+            && isBackgroundWait
+        return ActivityProgressState(
+            sample: sample,
+            lastProgressAt: timestamp,
+            trackedCheckInCount: invocation.checkInCount ?? 0,
+            trackedLastCheckInAt: invocation.lastCheckInAt,
+            backgroundCheckInSettled: settled,
+            settledAt: settled ? timestamp : nil,
+            settledTurnID: settled ? invocation.resultTurnID : nil,
+            settledTranscriptPath: settled ? invocation.resultTranscriptPath : nil,
+            settledTranscriptFileID: settled ? sample.transcriptFileID : nil,
+            settledTranscriptModifiedAt: settled ? sample.transcriptModifiedAt : nil,
+            settledCompletionHookStartedAt: settled ? receipt?.completionHookStartedAt : nil,
+            settledCompletion: settled ? receipt?.completion : nil,
+            settledTranscriptByteCount: settled ? sample.transcriptByteCount : nil,
+            settledBackgroundStopCount: settled ? backgroundStopCount(for: invocation, receipt: receipt) : 0,
+            foregroundTranscriptPath: invocation.resultTranscriptPath,
+            foregroundTranscriptFileID: sample.transcriptFileID,
+            foregroundLastByteCount: sample.transcriptByteCount,
+            foregroundWindowStartAt: nil,
+            foregroundLastGrowthAt: nil,
+            foregroundLastCountedGrowthAt: nil,
+            foregroundGrowthCount: 0
+        )
+    }
+
+    private func applyActivitySampleChange(
+        tracker: inout ActivityProgressState,
+        run: AgentWorkflowRun,
+        invocation: AgentWorkflowInvocation,
+        receipt: AgentWorkflowPendingReceipt?,
+        sample: AgentWorkflowActivitySample,
+        stepAutoCheckIns: Int,
+        configuration: AgentWorkflowStallConfiguration,
+        timestamp: Date
+    ) async throws {
+        tracker.sample = sample
+        tracker.lastProgressAt = timestamp
+        incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
+        checkInFailures.removeValue(forKey: invocation.id)
+
+        let isBackgroundWait = receipt?.backgroundTurn != nil
+        let consecutiveAutoCheckIns = invocation.effectiveConsecutiveAutomaticCheckInCount
+        var verifiedIndependentProgress = false
+
+        if consecutiveAutoCheckIns > 0, invocation.checkInPending != true {
+            if isBackgroundWait {
+                let currentStopCount = backgroundStopCount(for: invocation, receipt: receipt)
+                if !tracker.backgroundCheckInSettled {
+                    if currentStopCount >= 2 {
+                        verifiedIndependentProgress = true
+                    } else {
+                        tracker.backgroundCheckInSettled = true
+                        tracker.settledAt = timestamp
+                        tracker.settledTurnID = invocation.resultTurnID
+                        tracker.settledTranscriptPath = invocation.resultTranscriptPath
+                        tracker.settledTranscriptFileID = sample.transcriptFileID
+                        tracker.settledTranscriptModifiedAt = sample.transcriptModifiedAt
+                        tracker.settledCompletionHookStartedAt = receipt?.completionHookStartedAt
+                        tracker.settledCompletion = receipt?.completion
+                        tracker.settledTranscriptByteCount = sample.transcriptByteCount
+                        tracker.settledBackgroundStopCount = currentStopCount
+                        tracker.foregroundWindowStartAt = nil
+                        tracker.foregroundLastGrowthAt = nil
+                        tracker.foregroundLastCountedGrowthAt = nil
+                        tracker.foregroundGrowthCount = 0
+                        tracker.foregroundTranscriptPath = invocation.resultTranscriptPath
+                        tracker.foregroundTranscriptFileID = sample.transcriptFileID
+                        tracker.foregroundLastByteCount = sample.transcriptByteCount
+                    }
+                } else {
+                    let turnAdvanced = invocation.resultTurnID != tracker.settledTurnID
+                    let hookAdvanced: Bool = {
+                        if
+                            let newHook = receipt?.completionHookStartedAt,
+                            let oldHook = tracker.settledCompletionHookStartedAt,
+                            newHook > oldHook {
+                            return true
+                        }
+                        if currentStopCount > tracker.settledBackgroundStopCount {
+                            return true
+                        }
+                        if
+                            let newCompletion = receipt?.completion,
+                            let oldCompletion = tracker.settledCompletion,
+                            newCompletion != oldCompletion {
+                            return true
+                        }
+                        return false
+                    }()
+                    if turnAdvanced || hookAdvanced {
+                        verifiedIndependentProgress = true
+                    } else if
+                        let settledPath = tracker.settledTranscriptPath, !settledPath.isEmpty,
+                        invocation.resultTranscriptPath == settledPath {
+                        if tracker.settledTranscriptByteCount == nil {
+                            // Backfill baseline once an initially unreadable transcript becomes readable.
+                            if let newBytes = sample.transcriptByteCount {
+                                tracker.settledTranscriptByteCount = newBytes
+                                tracker.settledTranscriptFileID = sample.transcriptFileID
+                                tracker.settledTranscriptModifiedAt = sample.transcriptModifiedAt
+                                tracker.settledAt = timestamp
+                            }
+                        } else if let oldBytes = tracker.settledTranscriptByteCount, let newBytes = sample.transcriptByteCount {
+                            if !Self.isSameTranscriptFile(expected: tracker.settledTranscriptFileID, observed: sample.transcriptFileID) {
+                                // Atomic replacement at the same path (even larger) resets baseline without counting as growth.
+                                tracker.settledTranscriptByteCount = newBytes
+                                tracker.settledTranscriptFileID = sample.transcriptFileID
+                                tracker.settledTranscriptModifiedAt = sample.transcriptModifiedAt
+                                tracker.settledAt = timestamp
+                            } else if newBytes > oldBytes {
+                                let pollElapsed = tracker.settledAt.map { timestamp.timeIntervalSince($0) } ?? 0
+                                let settledAnchor: Date? = {
+                                    let hookOrSettle = tracker.settledCompletionHookStartedAt ?? tracker.settledAt
+                                    switch (hookOrSettle, tracker.settledTranscriptModifiedAt) {
+                                    case let (a?, b?): return max(a, b)
+                                    case let (a?, nil): return a
+                                    case let (nil, b?): return b
+                                    case (nil, nil): return nil
+                                    }
+                                }()
+                                let writeElapsed: TimeInterval? = if
+                                    let newModifiedAt = sample.transcriptModifiedAt,
+                                    let settledAnchor {
+                                    newModifiedAt.timeIntervalSince(settledAnchor)
+                                } else {
+                                    nil
+                                }
+                                if
+                                    pollElapsed >= Self.postStopTrailingFlushGrace,
+                                    let writeElapsed, writeElapsed >= Self.postStopTrailingFlushGrace {
+                                    verifiedIndependentProgress = true
+                                } else {
+                                    // Absorb late trailing JSONL flush from the check-in's own Stop
+                                    // without advancing the settle time anchor (so continuous 10s
+                                    // progress appends still cross the 15s grace window cleanly).
+                                    tracker.settledTranscriptByteCount = newBytes
+                                }
+                            } else if newBytes < oldBytes {
+                                // Truncation resets baseline and trailing-flush grace.
+                                tracker.settledTranscriptByteCount = newBytes
+                                tracker.settledTranscriptModifiedAt = sample.transcriptModifiedAt
+                                tracker.settledAt = timestamp
+                            }
+                        }
+                    } else if invocation.resultTranscriptPath != tracker.settledTranscriptPath {
+                        tracker.settledTranscriptPath = invocation.resultTranscriptPath
+                        tracker.settledTranscriptFileID = sample.transcriptFileID
+                        tracker.settledTranscriptByteCount = sample.transcriptByteCount
+                        tracker.settledTranscriptModifiedAt = sample.transcriptModifiedAt
+                        tracker.settledAt = timestamp
+                    }
+                }
+            } else {
+                if tracker.backgroundCheckInSettled, invocation.resultTurnID != tracker.settledTurnID {
+                    verifiedIndependentProgress = true
+                } else {
+                    let baseWindow = configuration.silenceThreshold(isBackgroundWait: false)
+                    let minGrowthSpacing = min(TimeInterval(60), baseWindow / 4)
+                    if
+                        let path = invocation.resultTranscriptPath, !path.isEmpty,
+                        let newBytes = sample.transcriptByteCount {
+                        if tracker.foregroundTranscriptPath == path, tracker.foregroundLastByteCount == nil {
+                            // Backfill baseline once an initially unreadable transcript becomes readable.
+                            tracker.foregroundLastByteCount = newBytes
+                            tracker.foregroundTranscriptFileID = sample.transcriptFileID
+                        } else if
+                            tracker.foregroundTranscriptPath != path
+                            || !Self.isSameTranscriptFile(expected: tracker.foregroundTranscriptFileID, observed: sample.transcriptFileID) {
+                            // Path change or atomic replacement at the same path resets the foreground chain.
+                            tracker.foregroundTranscriptPath = path
+                            tracker.foregroundTranscriptFileID = sample.transcriptFileID
+                            tracker.foregroundLastByteCount = newBytes
+                            tracker.foregroundWindowStartAt = nil
+                            tracker.foregroundLastGrowthAt = nil
+                            tracker.foregroundLastCountedGrowthAt = nil
+                            tracker.foregroundGrowthCount = 0
+                        } else if let prevBytes = tracker.foregroundLastByteCount {
+                            if newBytes > prevBytes {
+                                if
+                                    let lastGrowth = tracker.foregroundLastGrowthAt,
+                                    timestamp.timeIntervalSince(lastGrowth) >= baseWindow {
+                                    // A silence gap >= baseWindow broke continuous foreground growth.
+                                    tracker.foregroundWindowStartAt = timestamp
+                                    tracker.foregroundLastGrowthAt = timestamp
+                                    tracker.foregroundLastCountedGrowthAt = timestamp
+                                    tracker.foregroundGrowthCount = 1
+                                    tracker.foregroundLastByteCount = newBytes
+                                } else {
+                                    if tracker.foregroundWindowStartAt == nil {
+                                        tracker.foregroundWindowStartAt = timestamp
+                                    }
+                                    tracker.foregroundLastGrowthAt = timestamp
+                                    tracker.foregroundLastByteCount = newBytes
+                                    let spacingMet = tracker.foregroundLastCountedGrowthAt.map {
+                                        timestamp.timeIntervalSince($0) >= minGrowthSpacing
+                                    } ?? true
+                                    if spacingMet {
+                                        tracker.foregroundLastCountedGrowthAt = timestamp
+                                        tracker.foregroundGrowthCount += 1
+                                    }
+                                    if
+                                        tracker.foregroundGrowthCount >= 3,
+                                        let start = tracker.foregroundWindowStartAt,
+                                        timestamp.timeIntervalSince(start) >= baseWindow {
+                                        verifiedIndependentProgress = true
+                                    }
+                                }
+                            } else if newBytes < prevBytes {
+                                // Truncation resets the foreground chain.
+                                tracker.foregroundLastByteCount = newBytes
+                                tracker.foregroundWindowStartAt = nil
+                                tracker.foregroundLastGrowthAt = nil
+                                tracker.foregroundLastCountedGrowthAt = nil
+                                tracker.foregroundGrowthCount = 0
+                            }
+                        }
+                    } else {
+                        tracker.foregroundTranscriptPath = invocation.resultTranscriptPath
+                        tracker.foregroundTranscriptFileID = sample.transcriptFileID
+                        tracker.foregroundLastByteCount = sample.transcriptByteCount
+                        tracker.foregroundWindowStartAt = nil
+                        tracker.foregroundLastGrowthAt = nil
+                        tracker.foregroundLastCountedGrowthAt = nil
+                        tracker.foregroundGrowthCount = 0
+                    }
+                }
+            }
+        } else {
+            tracker.foregroundTranscriptPath = invocation.resultTranscriptPath
+            tracker.foregroundTranscriptFileID = sample.transcriptFileID
+            tracker.foregroundLastByteCount = sample.transcriptByteCount
+            tracker.foregroundWindowStartAt = nil
+            tracker.foregroundLastGrowthAt = nil
+            tracker.foregroundLastCountedGrowthAt = nil
+            tracker.foregroundGrowthCount = 0
+        }
+
+        if verifiedIndependentProgress {
+            let didReset = try await store.resetConsecutiveAutomaticCheckIns(
+                runID: run.id,
+                invocationID: invocation.id,
+                expectedCheckInCount: invocation.checkInCount,
+                expectedLastCheckInAt: invocation.lastCheckInAt,
+                expectedTurnID: invocation.resultTurnID
+            )
+            if didReset {
+                let refreshedFingerprint = stateFingerprint(
+                    for: invocation,
+                    receipt: receipt,
+                    stepAutomaticCheckInCount: stepAutoCheckIns,
+                    consecutiveOverride: 0
+                )
+                let refreshedSample = AgentWorkflowActivitySample(
+                    transcriptByteCount: sample.transcriptByteCount,
+                    transcriptModifiedAt: sample.transcriptModifiedAt,
+                    transcriptFileID: sample.transcriptFileID,
+                    lastAgentActivityAt: sample.lastAgentActivityAt,
+                    paneInputGeneration: sample.paneInputGeneration,
+                    stateFingerprint: refreshedFingerprint
+                )
+                tracker.sample = refreshedSample
+                tracker.backgroundCheckInSettled = false
+                tracker.settledAt = nil
+                tracker.settledTurnID = nil
+                tracker.settledTranscriptPath = nil
+                tracker.settledTranscriptFileID = nil
+                tracker.settledTranscriptModifiedAt = nil
+                tracker.settledCompletionHookStartedAt = nil
+                tracker.settledCompletion = nil
+                tracker.settledTranscriptByteCount = nil
+                tracker.settledBackgroundStopCount = 0
+                tracker.foregroundWindowStartAt = nil
+                tracker.foregroundLastGrowthAt = nil
+                tracker.foregroundLastCountedGrowthAt = nil
+                tracker.foregroundGrowthCount = 0
+            } else if invocation.stalledSince != nil {
+                _ = try await store.clearStalled(runID: run.id, invocationID: invocation.id)
+            }
+        } else if invocation.stalledSince != nil {
+            _ = try await store.clearStalled(runID: run.id, invocationID: invocation.id)
+        }
+    }
+
+    private func reconcileActivityAfterConcurrentChange(
+        runID: UUID,
+        invocationID: UUID,
+        bound: AgentWorkflowInstance,
+        live: AgentWorkflowInstance,
+        configuration: AgentWorkflowStallConfiguration,
+        timestamp: Date
+    ) async throws {
+        let freshArchive = try await store.snapshot()
+        guard
+            let freshRun = freshArchive.runs.first(where: { $0.id == runID }),
+            [.running, .finishing].contains(freshRun.status),
+            freshRun.authorizationExpiresAt > timestamp,
+            let freshCall = freshRun.invocations.first(where: { $0.id == invocationID }),
+            freshCall.round == freshRun.round,
+            freshCall.status == .running,
+            freshCall.nativeTurnID != nil,
+            freshCall.stepTurn?.stopped != true,
+            freshCall.hasAskedQuestion != true,
+            !freshArchive.hasPendingFinalCompletion(for: freshCall) else {
+            activityTrackers.removeValue(forKey: invocationID)
+            return
+        }
+        let freshLive = freshArchive.instances.first(where: { bound.matchesBinding($0) }) ?? live
+        let freshReceipt = freshArchive.pendingReceipts?[invocationID]
+        let freshStepAuto = freshRun.automaticCheckInCount(forNodeID: freshCall.nodeID, round: freshCall.round)
+        let freshFingerprint = stateFingerprint(
+            for: freshCall,
+            receipt: freshReceipt,
+            stepAutomaticCheckInCount: freshStepAuto
+        )
+        let freshSample = await sampleActivity(freshCall, freshLive, freshFingerprint)
+        guard var existing = activityTrackers[invocationID] else {
+            activityTrackers[invocationID] = makeActivityTracker(
+                for: freshCall,
+                receipt: freshReceipt,
+                sample: freshSample,
+                timestamp: timestamp
+            )
+            return
+        }
+        if
+            existing.trackedCheckInCount != (freshCall.checkInCount ?? 0)
+            || existing.trackedLastCheckInAt != freshCall.lastCheckInAt {
+            activityTrackers[invocationID] = makeActivityTracker(
+                for: freshCall,
+                receipt: freshReceipt,
+                sample: freshSample,
+                timestamp: timestamp
+            )
+            if freshCall.stalledSince != nil {
+                _ = try await store.clearStalled(runID: freshRun.id, invocationID: freshCall.id)
+            }
+            return
+        }
+        if existing.sample != freshSample {
+            try await applyActivitySampleChange(
+                tracker: &existing,
+                run: freshRun,
+                invocation: freshCall,
+                receipt: freshReceipt,
+                sample: freshSample,
+                stepAutoCheckIns: freshStepAuto,
+                configuration: configuration,
+                timestamp: timestamp
+            )
+            activityTrackers[invocationID] = existing
+        } else {
+            existing.lastProgressAt = timestamp
+            activityTrackers[invocationID] = existing
+        }
     }
 
     private func checkStalledSteps(at timestamp: Date, instances: [AgentWorkflowInstance]) async throws {
@@ -313,15 +834,33 @@ package actor AgentWorkflowService {
                 trackedIDs.insert(invocation.id)
                 let receipt = archive.pendingReceipts?[invocation.id]
                 let isBackgroundWait = receipt?.backgroundTurn != nil
-                let fingerprint = stateFingerprint(for: invocation, receipt: receipt)
+                let consecutiveAutoCheckIns = invocation.effectiveConsecutiveAutomaticCheckInCount
+                let stepAutoCheckIns = run.automaticCheckInCount(forNodeID: invocation.nodeID, round: invocation.round)
+                let fingerprint = stateFingerprint(
+                    for: invocation,
+                    receipt: receipt,
+                    stepAutomaticCheckInCount: stepAutoCheckIns
+                )
                 let sample = await sampleActivity(invocation, live, fingerprint)
 
-                guard let existing = activityTrackers[invocation.id] else {
-                    activityTrackers[invocation.id] = (sample: sample, lastProgressAt: timestamp)
+                guard var tracker = activityTrackers[invocation.id] else {
+                    activityTrackers[invocation.id] = makeActivityTracker(
+                        for: invocation,
+                        receipt: receipt,
+                        sample: sample,
+                        timestamp: timestamp
+                    )
                     continue
                 }
-                if existing.sample != sample {
-                    activityTrackers[invocation.id] = (sample: sample, lastProgressAt: timestamp)
+                if
+                    tracker.trackedCheckInCount != (invocation.checkInCount ?? 0)
+                    || tracker.trackedLastCheckInAt != invocation.lastCheckInAt {
+                    activityTrackers[invocation.id] = makeActivityTracker(
+                        for: invocation,
+                        receipt: receipt,
+                        sample: sample,
+                        timestamp: timestamp
+                    )
                     incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
                     checkInFailures.removeValue(forKey: invocation.id)
                     if invocation.stalledSince != nil {
@@ -329,9 +868,42 @@ package actor AgentWorkflowService {
                     }
                     continue
                 }
+                if tracker.sample != sample {
+                    try await applyActivitySampleChange(
+                        tracker: &tracker,
+                        run: run,
+                        invocation: invocation,
+                        receipt: receipt,
+                        sample: sample,
+                        stepAutoCheckIns: stepAutoCheckIns,
+                        configuration: configuration,
+                        timestamp: timestamp
+                    )
+                    activityTrackers[invocation.id] = tracker
+                    continue
+                }
                 guard configuration.isEnabled else { continue }
-                let silentFor = timestamp.timeIntervalSince(existing.lastProgressAt)
-                let threshold = configuration.silenceThreshold(isBackgroundWait: isBackgroundWait)
+                let isAlertOnlyPath =
+                    run.definition.requiresApproval(invocation.nodeID)
+                    || run.status == .finishing
+                    || invocation.stepTurn?.completionRequested == true
+                    || invocation.acceptanceDecision != nil
+                    || run.finishRequest?.invocationID == invocation.id
+                    || run.loopExitRequest?.invocationID == invocation.id
+                let maxCheckIns = configuration.effectiveMaxCheckIns
+                let hardMaxCheckIns = configuration.effectiveHardMaxCheckIns
+                let canSendAutomaticCheckIn =
+                    !isAlertOnlyPath
+                    && maxCheckIns > 0
+                    && invocation.checkInPending != true
+                    && consecutiveAutoCheckIns < maxCheckIns
+                    && stepAutoCheckIns < hardMaxCheckIns
+                let silentFor = timestamp.timeIntervalSince(tracker.lastProgressAt)
+                let threshold = configuration.silenceThreshold(
+                    isBackgroundWait: isBackgroundWait,
+                    consecutiveAutomaticCheckIns: consecutiveAutoCheckIns,
+                    canSendAutomaticCheckIn: canSendAutomaticCheckIn
+                )
                 guard silentFor >= threshold, invocation.stalledSince == nil else { continue }
                 if let failure = checkInFailures[invocation.id], failure.resultTurnID == invocation.resultTurnID, timestamp < failure.nextAttemptAt {
                     continue
@@ -347,19 +919,19 @@ package actor AgentWorkflowService {
                     resumedHookStartedAt: receipt?.resumedHookStartedAt,
                     completion: receipt?.completion,
                     backgroundTurn: receipt?.backgroundTurn,
+                    checkInCount: invocation.checkInCount ?? 0,
+                    consecutiveAutomaticCheckInCount: consecutiveAutoCheckIns,
+                    stepAutomaticCheckInCount: stepAutoCheckIns,
+                    hasCheckInCounts: true,
                     transcriptByteCount: sample.transcriptByteCount,
                     transcriptModifiedAt: sample.transcriptModifiedAt,
+                    transcriptFileID: sample.transcriptFileID,
                     hasTranscriptStats: true,
                     paneInputGeneration: sample.paneInputGeneration,
                     lastAgentActivityAt: sample.lastAgentActivityAt,
                     hasAgentActivityExpectation: true
                 )
-                if
-                    run.definition.requiresApproval(invocation.nodeID)
-                    || run.status == .finishing
-                    || invocation.stepTurn?.completionRequested == true
-                    || run.finishRequest?.invocationID == invocation.id
-                    || run.loopExitRequest?.invocationID == invocation.id {
+                if isAlertOnlyPath {
                     let reason: String = if run.definition.requiresApproval(invocation.nodeID) {
                         isBackgroundWait
                             ? "No progress for \(minutes)m on this approved action while waiting on background work. Open the Agent tab to inspect its status."
@@ -372,33 +944,47 @@ package actor AgentWorkflowService {
                     _ = try await recordStall(
                         runID: run.id,
                         invocation: invocation,
+                        bound: bound,
                         live: live,
                         reason: reason,
                         since: timestamp,
                         expectedTurn: expectedTurn,
-                        expectedSample: sample
+                        expectedSample: sample,
+                        configuration: configuration
                     )
                     continue
                 }
 
-                let usedAutoCheckIns = invocation.automaticCheckInCount ?? 0
-                let maxCheckIns = configuration.effectiveMaxCheckIns
-
-                if maxCheckIns > 0, usedAutoCheckIns < maxCheckIns, invocation.checkInPending != true {
+                if canSendAutomaticCheckIn {
                     let verifyPaneActivity: @Sendable () async -> Bool = { [sampleActivity] in
                         let current = await sampleActivity(invocation, live, sample.stateFingerprint)
                         return current.paneInputGeneration == sample.paneInputGeneration
                             && current.lastAgentActivityAt == sample.lastAgentActivityAt
                     }
                     do {
+                        var checkInLive = live
+                        if run.instances.count > 1 || run.definition.normalizedWorkingDirectoryInput != nil {
+                            _ = try await refreshParticipatingDirectoryContext(for: run)
+                            let refreshedArchive = try await store.snapshot()
+                            guard
+                                let refreshedRun = refreshedArchive.runs.first(where: { $0.id == run.id }),
+                                refreshedRun.status == .running,
+                                refreshedRun.controlRevision == run.controlRevision else {
+                                continue
+                            }
+                            if let updatedLive = refreshedArchive.instances.first(where: { bound.matchesBinding($0) }) {
+                                checkInLive = updatedLive
+                            }
+                        }
                         let outcome = try await performCheckIn(
                             invocation,
-                            live,
+                            checkInLive,
                             .init(
                                 silenceMinutes: minutes,
                                 isBackgroundWait: isBackgroundWait,
                                 isAutomatic: true,
                                 maxAutomaticCheckIns: maxCheckIns,
+                                hardMaxAutomaticCheckIns: hardMaxCheckIns,
                                 expectedTurn: expectedTurn,
                                 now: timestamp,
                                 verifyPaneActivity: verifyPaneActivity
@@ -412,16 +998,34 @@ package actor AgentWorkflowService {
                             if
                                 let updatedRun = updatedArchive.runs.first(where: { $0.id == run.id }),
                                 let updatedCall = updatedRun.invocations.first(where: { $0.id == invocation.id }) {
-                                let updatedFingerprint = stateFingerprint(for: updatedCall, receipt: updatedArchive.pendingReceipts?[updatedCall.id])
+                                let updatedReceipt = updatedArchive.pendingReceipts?[updatedCall.id]
+                                let updatedStepAuto = updatedRun.automaticCheckInCount(forNodeID: updatedCall.nodeID, round: updatedCall.round)
+                                let updatedFingerprint = stateFingerprint(
+                                    for: updatedCall,
+                                    receipt: updatedReceipt,
+                                    stepAutomaticCheckInCount: updatedStepAuto
+                                )
                                 let updatedSample = await sampleActivity(updatedCall, live, updatedFingerprint)
-                                activityTrackers[invocation.id] = (sample: updatedSample, lastProgressAt: timestamp)
+                                activityTrackers[invocation.id] = makeActivityTracker(
+                                    for: updatedCall,
+                                    receipt: updatedReceipt,
+                                    sample: updatedSample,
+                                    timestamp: timestamp
+                                )
                             } else {
                                 activityTrackers.removeValue(forKey: invocation.id)
                             }
                         case .stale:
                             checkInFailures.removeValue(forKey: invocation.id)
                             incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
-                            activityTrackers.removeValue(forKey: invocation.id)
+                            try await reconcileActivityAfterConcurrentChange(
+                                runID: run.id,
+                                invocationID: invocation.id,
+                                bound: bound,
+                                live: live,
+                                configuration: configuration,
+                                timestamp: timestamp
+                            )
                         case .incompleteTranscript:
                             checkInFailures.removeValue(forKey: invocation.id)
                             if
@@ -436,19 +1040,23 @@ package actor AgentWorkflowService {
                                 _ = try await recordStall(
                                     runID: run.id,
                                     invocation: invocation,
+                                    bound: bound,
                                     live: live,
                                     reason: reason,
                                     since: timestamp,
                                     expectedTurn: expectedTurn,
-                                    expectedSample: sample
+                                    expectedSample: sample,
+                                    configuration: configuration
                                 )
                             } else {
                                 incompleteTranscriptSnapshots[invocation.id] = (
                                     sample: sample,
                                     resultTurnID: invocation.resultTurnID,
-                                    since: existing.lastProgressAt
+                                    since: tracker.lastProgressAt
                                 )
-                                activityTrackers[invocation.id] = (sample: sample, lastProgressAt: timestamp)
+                                tracker.sample = sample
+                                tracker.lastProgressAt = timestamp
+                                activityTrackers[invocation.id] = tracker
                             }
                         case .superseded:
                             checkInFailures.removeValue(forKey: invocation.id)
@@ -457,20 +1065,30 @@ package actor AgentWorkflowService {
                             let marked = try await recordStall(
                                 runID: run.id,
                                 invocation: invocation,
+                                bound: bound,
                                 live: live,
                                 reason: reason,
                                 since: timestamp,
                                 expectedTurn: expectedTurn.withoutActivitySignals,
-                                expectedSample: nil
+                                expectedSample: nil,
+                                configuration: configuration
                             )
                             if marked {
                                 let updatedArchive = try await store.snapshot()
                                 if
                                     let updatedRun = updatedArchive.runs.first(where: { $0.id == run.id }),
                                     let updatedCall = updatedRun.invocations.first(where: { $0.id == invocation.id }) {
-                                    let updatedFingerprint = stateFingerprint(for: updatedCall, receipt: updatedArchive.pendingReceipts?[updatedCall.id])
+                                    let updatedReceipt = updatedArchive.pendingReceipts?[updatedCall.id]
+                                    let updatedStepAuto = updatedRun.automaticCheckInCount(forNodeID: updatedCall.nodeID, round: updatedCall.round)
+                                    let updatedFingerprint = stateFingerprint(
+                                        for: updatedCall,
+                                        receipt: updatedReceipt,
+                                        stepAutomaticCheckInCount: updatedStepAuto
+                                    )
                                     let updatedSample = await sampleActivity(updatedCall, live, updatedFingerprint)
-                                    activityTrackers[invocation.id] = (sample: updatedSample, lastProgressAt: timestamp)
+                                    tracker.sample = updatedSample
+                                    tracker.lastProgressAt = timestamp
+                                    activityTrackers[invocation.id] = tracker
                                 }
                             }
                         case let .notReady(readiness, _):
@@ -485,11 +1103,13 @@ package actor AgentWorkflowService {
                             _ = try await recordStall(
                                 runID: run.id,
                                 invocation: invocation,
+                                bound: bound,
                                 live: live,
                                 reason: reason,
                                 since: timestamp,
                                 expectedTurn: expectedTurn,
-                                expectedSample: sample
+                                expectedSample: sample,
+                                configuration: configuration
                             )
                         }
                     } catch {
@@ -505,7 +1125,7 @@ package actor AgentWorkflowService {
                             let freshCall = freshRun.invocations.first(where: { $0.id == invocation.id }),
                             freshCall.round == freshRun.round, freshCall.status == .running,
                             !latestArchive.hasPendingFinalCompletion(for: freshCall),
-                            freshCall.checkInPending == true || expectedTurn.matches(invocation: freshCall, receipt: latestReceipt),
+                            freshCall.checkInPending == true || expectedTurn.matches(invocation: freshCall, receipt: latestReceipt, run: freshRun),
                             freshCall.resultTurnID == invocation.resultTurnID,
                             freshCall.resultTranscriptPath == invocation.resultTranscriptPath,
                             latestReceipt?.completion == receipt?.completion,
@@ -513,14 +1133,28 @@ package actor AgentWorkflowService {
                             freshCall.stepTurn?.stopped != true, freshCall.stepTurn?.completionRequested != true,
                             freshCall.hasAskedQuestion != true, freshCall.stalledSince == nil else {
                             checkInFailures.removeValue(forKey: invocation.id)
-                            activityTrackers.removeValue(forKey: invocation.id)
+                            try await reconcileActivityAfterConcurrentChange(
+                                runID: run.id,
+                                invocationID: invocation.id,
+                                bound: bound,
+                                live: live,
+                                configuration: configuration,
+                                timestamp: timestamp
+                            )
                             continue
                         }
                         if freshCall.checkInPending != true {
                             let latestSample = await sampleActivity(freshCall, live, sample.stateFingerprint)
                             if latestSample != sample {
                                 checkInFailures.removeValue(forKey: invocation.id)
-                                activityTrackers[invocation.id] = (sample: latestSample, lastProgressAt: timestamp)
+                                try await reconcileActivityAfterConcurrentChange(
+                                    runID: run.id,
+                                    invocationID: invocation.id,
+                                    bound: bound,
+                                    live: live,
+                                    configuration: configuration,
+                                    timestamp: timestamp
+                                )
                                 continue
                             }
                         }
@@ -528,9 +1162,19 @@ package actor AgentWorkflowService {
                         if freshCall.checkInPending == true {
                             // Launch succeeded or outcome was uncertain; never auto-retry.
                             checkInFailures.removeValue(forKey: invocation.id)
-                            let freshFingerprint = stateFingerprint(for: freshCall, receipt: latestReceipt)
+                            let freshStepAuto = freshRun.automaticCheckInCount(forNodeID: freshCall.nodeID, round: freshCall.round)
+                            let freshFingerprint = stateFingerprint(
+                                for: freshCall,
+                                receipt: latestReceipt,
+                                stepAutomaticCheckInCount: freshStepAuto
+                            )
                             let freshSample = await sampleActivity(freshCall, live, freshFingerprint)
-                            activityTrackers[invocation.id] = (sample: freshSample, lastProgressAt: timestamp)
+                            activityTrackers[invocation.id] = makeActivityTracker(
+                                for: freshCall,
+                                receipt: latestReceipt,
+                                sample: freshSample,
+                                timestamp: timestamp
+                            )
                             continue
                         }
                         let isTransientWriteRejection = error is AgentWorkflowInputNotWritten
@@ -552,36 +1196,49 @@ package actor AgentWorkflowService {
                             _ = try await recordStall(
                                 runID: run.id,
                                 invocation: freshCall,
+                                bound: bound,
                                 live: live,
                                 reason: reason,
                                 since: timestamp,
                                 expectedTurn: expectedTurn,
-                                expectedSample: sample
+                                expectedSample: sample,
+                                configuration: configuration
                             )
                         }
                     }
                 } else {
                     incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
-                    let countLabel = usedAutoCheckIns == 1 ? "1 automatic progress check-in" : "\(usedAutoCheckIns) automatic progress check-ins"
                     let reason: String = if invocation.checkInPending == true {
                         "No response for \(minutes)m after sending a progress check-in. Check background tasks or terminal."
                     } else if maxCheckIns == 0 {
                         isBackgroundWait
                             ? "No progress for \(minutes)m while waiting on background work. Check background tasks or terminal."
                             : "No progress for \(minutes)m. Check the Agent tab."
+                    } else if stepAutoCheckIns >= hardMaxCheckIns {
+                        {
+                            let totalLabel = stepAutoCheckIns == 1 ? "1 automatic progress check-in" : "\(stepAutoCheckIns) automatic progress check-ins"
+                            return isBackgroundWait
+                                ? "No progress for \(minutes)m after reaching the step limit of \(totalLabel) while waiting on background work. Check background tasks or terminal."
+                                : "No progress for \(minutes)m after reaching the step limit of \(totalLabel). Check the Agent tab."
+                        }()
                     } else {
-                        isBackgroundWait
-                            ? "No progress for \(minutes)m after \(countLabel) while waiting on background work. Check background tasks or terminal."
-                            : "No progress for \(minutes)m after \(countLabel). Check the Agent tab."
+                        {
+                            let countLabel = consecutiveAutoCheckIns == 1 ? "1 automatic progress check-in" : "\(consecutiveAutoCheckIns) automatic progress check-ins"
+                            return isBackgroundWait
+                                ? "No progress for \(minutes)m after \(countLabel) while waiting on background work. Check background tasks or terminal."
+                                : "No progress for \(minutes)m after \(countLabel). Check the Agent tab."
+                        }()
                     }
                     _ = try await recordStall(
                         runID: run.id,
                         invocation: invocation,
+                        bound: bound,
                         live: live,
                         reason: reason,
                         since: timestamp,
                         expectedTurn: expectedTurn,
-                        expectedSample: sample
+                        expectedSample: sample,
+                        configuration: configuration
                     )
                 }
             }
@@ -595,18 +1252,27 @@ package actor AgentWorkflowService {
     private func recordStall(
         runID: UUID,
         invocation: AgentWorkflowInvocation,
+        bound: AgentWorkflowInstance,
         live: AgentWorkflowInstance,
         reason: String,
         since: Date,
         expectedTurn: AgentWorkflowTerminalTransport.ExpectedTurn,
-        expectedSample: AgentWorkflowActivitySample?
+        expectedSample: AgentWorkflowActivitySample?,
+        configuration: AgentWorkflowStallConfiguration
     ) async throws -> Bool {
         if let expectedSample {
             let latestSample = await sampleActivity(invocation, live, expectedSample.stateFingerprint)
             if latestSample != expectedSample {
                 checkInFailures.removeValue(forKey: invocation.id)
                 incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
-                activityTrackers[invocation.id] = (sample: latestSample, lastProgressAt: since)
+                try await reconcileActivityAfterConcurrentChange(
+                    runID: runID,
+                    invocationID: invocation.id,
+                    bound: bound,
+                    live: live,
+                    configuration: configuration,
+                    timestamp: since
+                )
                 return false
             }
         }
@@ -618,14 +1284,138 @@ package actor AgentWorkflowService {
             expectedTurn: expectedTurn
         )
         if !marked {
-            activityTrackers.removeValue(forKey: invocation.id)
             incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
+            try await reconcileActivityAfterConcurrentChange(
+                runID: runID,
+                invocationID: invocation.id,
+                bound: bound,
+                live: live,
+                configuration: configuration,
+                timestamp: since
+            )
         }
         return marked
     }
 
+    private enum PendingRetryReconstructionOutcome {
+        case ready([UUID: AgentWorkflowStore.ReconstructedPendingRetry])
+        case deferred(String)
+        case manualContinuation(String)
+        case blocked(String)
+    }
+
+    private func reconstructPendingRetrySources(
+        in run: AgentWorkflowRun,
+        archive: AgentWorkflowArchive,
+        excludingNodeIDs: Set<UUID> = []
+    ) async -> PendingRetryReconstructionOutcome {
+        guard let pendingRetrySources = run.pendingAutomaticRetrySources, !pendingRetrySources.isEmpty else {
+            return .ready([:])
+        }
+        let latestByNode: [UUID: AgentWorkflowInvocation] = run.invocations.reduce(into: [:]) { acc, call in
+            guard call.round == run.round else { return }
+            acc[call.nodeID] = call
+        }
+        let hasGate = await store.hasInputGate
+        var reconstructed: [UUID: AgentWorkflowStore.ReconstructedPendingRetry] = [:]
+        for (nodeID, failedID) in pendingRetrySources where !excludingNodeIDs.contains(nodeID) {
+            guard latestByNode[nodeID]?.status == .pending else { continue }
+            if await store.hasResumedInput(runID: run.id, round: run.round, nodeID: nodeID) {
+                if !(await store.isResumedInputClaimValid(runID: run.id, round: run.round, nodeID: nodeID)) {
+                    return .manualContinuation("Automatic retry stopped because the terminal received manual input. Continue manually after checking the Agent.")
+                }
+                continue
+            }
+            guard hasGate else {
+                return .blocked("Automatic retry authority is unavailable after Host restart. Continue manually.")
+            }
+            if run.automaticRetrySuppressed == true {
+                return .manualContinuation("Automatic retry stopped because the terminal received manual input. Continue manually after checking the Agent.")
+            }
+            guard
+                let failedCall = run.invocations.first(where: { $0.id == failedID }),
+                failedCall.round == run.round,
+                failedCall.nodeID == nodeID,
+                failedCall.status == .failed,
+                failedCall.automaticResumeAttempted != true,
+                let bound = run.instance(for: failedCall) else {
+                return .blocked("The original failed attempt for automatic retry could not be verified after Host restart. Continue manually.")
+            }
+            if bound.hostID == store.hostID, !(await store.isBootInputClaimValid(for: bound.paneID)) {
+                return .manualContinuation("Automatic retry stopped because the terminal received manual input after Host restart. Continue manually after checking the Agent.")
+            }
+            if bound.hostID == store.hostID, let backgroundRecovery {
+                switch await backgroundRecovery.verifyFailedTurnForRetryClaim(
+                    for: failedCall,
+                    in: run,
+                    archive: archive,
+                    allowUnavailableForFeedbackSkip: false
+                ) {
+                case let .verified(live, snapshot, verifyAtCommit):
+                    reconstructed[nodeID] = .init(
+                        nodeID: nodeID,
+                        failedInvocationID: failedID,
+                        bound: bound,
+                        live: live,
+                        transcriptSnapshot: snapshot,
+                        verifyAtCommit: verifyAtCommit
+                    )
+                case let .transient(reason):
+                    return .deferred(reason)
+                case .manualContinuation:
+                    return .manualContinuation("Automatic retry stopped because a newer turn started in \(bound.displayName)'s conversation. Continue manually after checking the Agent.")
+                case let .blocked(reason):
+                    return .blocked(reason)
+                }
+            } else if let live = archive.instances.first(where: { $0.matchesBinding(bound) }) {
+                if let issue = live.capabilityIssue {
+                    return .blocked(issue)
+                } else if live.readiness == .draft || live.readiness == .awaitingHuman || run.hasAskedQuestion(for: bound) {
+                    return .blocked("\(live.displayName) requires your input before continuing automatic retry.")
+                } else {
+                    switch await checkSubsequentManualInputForCall(failedCall, in: run) {
+                    case let .clear(snapshot):
+                        reconstructed[nodeID] = .init(
+                            nodeID: nodeID,
+                            failedInvocationID: failedID,
+                            bound: bound,
+                            live: live,
+                            transcriptSnapshot: snapshot
+                        )
+                    case .unstable:
+                        return .deferred("Waiting for \(live.displayName)'s transcript to stabilize.")
+                    case .manualContinuation:
+                        return .manualContinuation("Automatic retry stopped because a newer turn started in \(bound.displayName)'s conversation. Continue manually after checking the Agent.")
+                    }
+                }
+            } else if archive.instances.contains(where: { $0.agentID == bound.agentID }) {
+                return .blocked("\(bound.displayName)'s process or conversation changed during Host restart. Continue manually.")
+            } else {
+                return .deferred("Waiting for \(bound.displayName) to appear after Host restart.")
+            }
+        }
+        return .ready(reconstructed)
+    }
+
     private func retryFailedRuns(at timestamp: Date) async throws {
-        let archive = try await store.snapshot()
+        var archive = try await store.snapshot()
+        // R8 sibling: settle any persisted `.failed` receipt left over from a crash
+        // on an already-paused non-suppressed run before evaluating retry candidates.
+        for run in archive.runs where run.status == .paused
+            && run.restartRecoveryPending != true
+            && run.automaticRetrySuppressed != true
+            && run.pendingApproval == nil
+            && run.authorizationExpiresAt > timestamp
+            && archive.pendingFailure(in: run) != nil {
+            do {
+                _ = try await recoverResults(run)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                continue
+            }
+        }
+        archive = try await store.snapshot()
         let configuration = await retryConfiguration()
         let candidates = archive.runs.compactMap { run -> (AgentWorkflowRun, AgentWorkflowRetryPolicy.Candidate)? in
             guard
@@ -637,6 +1427,52 @@ package actor AgentWorkflowService {
         retryWaits = retryWaits.filter { eligible.contains($0.key) }
         for (run, candidate) in candidates {
             guard !retrying.contains(run.id) else { continue }
+            // R2 / R8: Persist human-edit suppression immediately on any poll during backoff,
+            // without waiting for the retry delay to expire.
+            if await store.hasInputGate {
+                var humanEditedDuringBackoff = false
+                for call in run.invocations where candidate.invocationIDs.contains(call.id) {
+                    if await store.hasAutomaticResumeClaim(for: call.id) {
+                        if !(await store.isAutomaticResumeClaimValid(for: call.id)) {
+                            humanEditedDuringBackoff = true
+                            break
+                        }
+                    } else if let bound = run.instance(for: call), bound.hostID == store.hostID,
+                              !(await store.isBootInputClaimValid(for: bound.paneID)) {
+                        humanEditedDuringBackoff = true
+                        break
+                    }
+                }
+                if !humanEditedDuringBackoff, let sources = run.pendingAutomaticRetrySources {
+                    for (nodeID, failedID) in sources {
+                        guard
+                            run.invocations.last(where: { $0.nodeID == nodeID && $0.round == run.round })?.status == .pending,
+                            let failedCall = run.invocations.first(where: { $0.id == failedID }),
+                            let bound = run.instance(for: failedCall),
+                            bound.hostID == store.hostID else { continue }
+                        if await store.hasResumedInput(runID: run.id, round: run.round, nodeID: nodeID) {
+                            if !(await store.isResumedInputClaimValid(runID: run.id, round: run.round, nodeID: nodeID)) {
+                                humanEditedDuringBackoff = true
+                                break
+                            }
+                            continue
+                        }
+                        if !(await store.isBootInputClaimValid(for: bound.paneID)) {
+                            humanEditedDuringBackoff = true
+                            break
+                        }
+                    }
+                }
+                if humanEditedDuringBackoff {
+                    retryWaits.removeValue(forKey: run.id)
+                    let latestConfig = await retryConfiguration()
+                    try await store.update(runID: run.id) {
+                        guard AgentWorkflowRetryPolicy.candidate(in: $0.run, configuration: latestConfig) == candidate else { return }
+                        $0.suppressAutomaticRetry()
+                    }
+                    continue
+                }
+            }
             if retryWaits[run.id]?.candidate != candidate {
                 retryWaits[run.id] = (candidate, timestamp.addingTimeInterval(candidate.delay))
             }
@@ -645,6 +1481,123 @@ package actor AgentWorkflowService {
             defer { retrying.remove(run.id) }
             do {
                 var instances = archive.instances
+                var reconstructedPendingRetries: [UUID: AgentWorkflowStore.ReconstructedPendingRetry] = [:]
+                if await store.hasInputGate {
+                    var reconstructionDeferred = false
+                    var reconstructionManual = false
+                    for call in run.invocations where candidate.invocationIDs.contains(call.id) {
+                        if await store.hasAutomaticResumeClaim(for: call.id) {
+                            if !(await store.isAutomaticResumeClaimValid(for: call.id)) {
+                                reconstructionManual = true
+                                break
+                            }
+                            continue
+                        }
+                        guard let bound = run.instance(for: call) else {
+                            reconstructionDeferred = true
+                            break
+                        }
+                        if bound.hostID == store.hostID, !(await store.isBootInputClaimValid(for: bound.paneID)) {
+                            reconstructionManual = true
+                            break
+                        }
+                        if bound.hostID == store.hostID, let backgroundRecovery {
+                            switch await backgroundRecovery.verifyFailedTurnForRetryClaim(
+                                for: call,
+                                in: run,
+                                archive: archive,
+                                allowUnavailableForFeedbackSkip: true
+                            ) {
+                            case let .verified(live, snapshot, verifyAtCommit):
+                                switch try await store.installReconstructedRetryClaim(
+                                    runID: run.id,
+                                    invocationID: call.id,
+                                    expectedRevision: run.revision,
+                                    expectedControlRevision: run.controlRevision,
+                                    bound: bound,
+                                    live: live,
+                                    transcriptSnapshot: snapshot,
+                                    verifyAtCommit: verifyAtCommit
+                                ) {
+                                case .installed:
+                                    break
+                                case .humanEdited:
+                                    reconstructionManual = true
+                                case .rejected:
+                                    reconstructionDeferred = true
+                                }
+                            case .transient:
+                                reconstructionDeferred = true
+                            case .manualContinuation:
+                                reconstructionManual = true
+                            case .blocked:
+                                reconstructionDeferred = true
+                            }
+                        } else if let live = instances.first(where: bound.matchesBinding),
+                                  live.capabilityIssue == nil,
+                                  live.readiness != .draft,
+                                  live.readiness != .awaitingHuman,
+                                  !run.hasAskedQuestion(for: bound) {
+                            switch await checkSubsequentManualInputForCall(call, in: run) {
+                            case let .clear(snapshot):
+                                switch try await store.installReconstructedRetryClaim(
+                                    runID: run.id,
+                                    invocationID: call.id,
+                                    expectedRevision: run.revision,
+                                    expectedControlRevision: run.controlRevision,
+                                    bound: bound,
+                                    live: live,
+                                    transcriptSnapshot: snapshot
+                                ) {
+                                case .installed:
+                                    break
+                                case .humanEdited:
+                                    reconstructionManual = true
+                                case .rejected:
+                                    reconstructionDeferred = true
+                                }
+                            case .unstable:
+                                reconstructionDeferred = true
+                            case .manualContinuation:
+                                reconstructionManual = true
+                            }
+                        } else {
+                            reconstructionDeferred = true
+                        }
+                        if reconstructionDeferred || reconstructionManual {
+                            break
+                        }
+                    }
+                    // R3: Reconstruct and verify any sibling `.pending` retry branches whose
+                    // in-memory `resumedInputs` claim was lost across Host restart.
+                    if !reconstructionDeferred, !reconstructionManual {
+                        let candidateNodeIDs = Set(
+                            run.invocations
+                                .filter { candidate.invocationIDs.contains($0.id) }
+                                .map(\.nodeID)
+                        )
+                        switch await reconstructPendingRetrySources(in: run, archive: archive, excludingNodeIDs: candidateNodeIDs) {
+                        case let .ready(rebuilt):
+                            reconstructedPendingRetries = rebuilt
+                        case .manualContinuation:
+                            reconstructionManual = true
+                        case .deferred, .blocked:
+                            reconstructionDeferred = true
+                        }
+                    }
+                    if reconstructionManual {
+                        retryWaits.removeValue(forKey: run.id)
+                        let latestConfig = await retryConfiguration()
+                        try await store.update(runID: run.id) {
+                            guard AgentWorkflowRetryPolicy.candidate(in: $0.run, configuration: latestConfig) == candidate else { return }
+                            $0.suppressAutomaticRetry()
+                        }
+                        continue
+                    }
+                    if reconstructionDeferred {
+                        continue
+                    }
+                }
                 for call in run.invocations where candidate.invocationIDs.contains(call.id) {
                     guard
                         let bound = run.instance(for: call), let live = instances.first(where: bound.matchesBinding),
@@ -677,7 +1630,12 @@ package actor AgentWorkflowService {
                     continue
                 }
                 retryWaits.removeValue(forKey: run.id)
-                _ = try await resume(runID: run.id, expectedRevision: run.revision, automaticRetry: candidate)
+                _ = try await resume(
+                    runID: run.id,
+                    expectedRevision: run.revision,
+                    automaticRetry: candidate,
+                    reconstructedPendingRetries: reconstructedPendingRetries
+                )
             } catch {
                 try Task.checkCancellation()
                 let configuration = await retryConfiguration()
@@ -696,36 +1654,53 @@ package actor AgentWorkflowService {
         case manualContinuation
     }
 
+    private enum CallManualInputCheck {
+        case clear(AgentWorkflowTranscriptFile.VerifiedTranscriptSnapshot?)
+        case unstable
+        case manualContinuation
+    }
+
+    private func checkSubsequentManualInputForCall(
+        _ call: AgentWorkflowInvocation,
+        in run: AgentWorkflowRun
+    ) async -> CallManualInputCheck {
+        guard let bound = run.instance(for: call) else { return .clear(nil) }
+        let latestStoreTurn = await store.latestConversationTurn(for: bound)
+        let storeHasDifferentTurn = latestStoreTurn.map {
+            $0.nativeTurnID != call.resultTurnID || $0.transcriptPath != call.resultTranscriptPath
+        } ?? false
+        guard
+            let turnID = call.resultTurnID, !turnID.isEmpty,
+            let path = call.resultTranscriptPath, !path.isEmpty else {
+            return storeHasDifferentTurn ? .manualContinuation : .clear(nil)
+        }
+        let provider = await backgroundRecovery?.provider(bound.pluginID)
+        let turn = PluginWorkflowTurn(nativeTurnID: turnID, transcriptPath: path)
+        let prompt = call.stepTurn?.prompt ?? call.submissionText(pluginID: bound.pluginID)
+        switch await AgentWorkflowTranscriptFile.checkRetryContinuation(
+            failedTurn: turn,
+            failedPrompt: prompt,
+            instance: bound,
+            latestStoreTurn: latestStoreTurn,
+            pendingCheckInPrompt: call.pendingCheckInPrompt,
+            lastCheckInAt: call.lastCheckInAt,
+            provider: provider
+        ) {
+        case let .clear(snapshot):
+            return .clear(snapshot)
+        case .unstable:
+            return .unstable
+        case .manualContinuation:
+            return .manualContinuation
+        }
+    }
+
     private func checkSubsequentManualInput(
         in run: AgentWorkflowRun,
         candidate: AgentWorkflowRetryPolicy.Candidate
     ) async -> SubsequentManualInputCheck {
         for call in run.invocations where candidate.invocationIDs.contains(call.id) {
-            guard let bound = run.instance(for: call) else { continue }
-            let latestStoreTurn = await store.latestConversationTurn(for: bound)
-            let storeHasDifferentTurn = latestStoreTurn.map {
-                $0.nativeTurnID != call.resultTurnID || $0.transcriptPath != call.resultTranscriptPath
-            } ?? false
-            guard
-                let turnID = call.resultTurnID, !turnID.isEmpty,
-                let path = call.resultTranscriptPath, !path.isEmpty else {
-                if storeHasDifferentTurn {
-                    return .manualContinuation
-                }
-                continue
-            }
-            let provider = await backgroundRecovery?.provider(bound.pluginID)
-            let turn = PluginWorkflowTurn(nativeTurnID: turnID, transcriptPath: path)
-            let prompt = call.stepTurn?.prompt ?? call.submissionText(pluginID: bound.pluginID)
-            switch await AgentWorkflowTranscriptFile.checkRetryContinuation(
-                failedTurn: turn,
-                failedPrompt: prompt,
-                instance: bound,
-                latestStoreTurn: latestStoreTurn,
-                pendingCheckInPrompt: call.pendingCheckInPrompt,
-                lastCheckInAt: call.lastCheckInAt,
-                provider: provider
-            ) {
+            switch await checkSubsequentManualInputForCall(call, in: run) {
             case .clear:
                 continue
             case .unstable:
@@ -796,11 +1771,11 @@ package actor AgentWorkflowService {
     /// Coalesce complete scans so a late scan cannot overwrite newer process
     /// evidence. A failed scan preserves the existing catalog and run bindings.
     @discardableResult
-    package func refreshInstancesCatalog() async throws -> [AgentWorkflowInstance] {
+    package func refreshInstancesCatalog(forceFresh: Bool = false) async throws -> [AgentWorkflowInstance] {
         do {
-            return try await refreshInstancesCatalogEntries().map(\.instance)
+            return try await refreshInstancesCatalogEntries(forceFresh: forceFresh).map(\.instance)
         } catch let changed as AgentWorkflowCatalogChanged where !changed.observedByPane.isEmpty {
-            return try await refreshInstancesCatalogEntries().map(\.instance)
+            return try await refreshInstancesCatalogEntries(forceFresh: forceFresh).map(\.instance)
         }
     }
 
@@ -817,41 +1792,69 @@ package actor AgentWorkflowService {
         return ids
     }
 
+    package func setOnWaitingForStaleRefresh(_ hook: (@Sendable () -> Void)?) {
+        onWaitingForStaleRefresh = hook
+    }
+
     /// Returns reconciled instances paired atomically with the startup splash
     /// skeleton flag captured by the same scan, avoiding cache-interleaving races.
-    package func refreshInstancesCatalogEntries() async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
-        if let refreshing {
-            return try await refreshing.value
-        }
-        let task = Task { [store, scan, onBusyPending] in
-            func scanAndReconcile() async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
-                try Task.checkCancellation()
-                let previous = try await store.snapshot().instances
-                let observations = try await scan(previous)
-                try Task.checkCancellation()
-                let reconciled = try await store.reconcile(observations)
-                let busyPendingIDs = Self.busyPendingInvocationIDs(in: try await store.snapshot().runs)
-                if !busyPendingIDs.isEmpty {
-                    await onBusyPending(busyPendingIDs)
+    package func refreshInstancesCatalogEntries(forceFresh: Bool = false) async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
+        let minGeneration: UInt64 = forceFresh ? nextRefreshGeneration &+ 1 : 0
+        while true {
+            try Task.checkCancellation()
+            if let active = refreshing {
+                if !forceFresh || active.generation >= minGeneration {
+                    return try await active.task.value
                 }
-                return reconciled.map { instance in
-                    let isSplash = instance.readiness == .ready && observations.contains {
-                        $0.matchesProcess(instance) && $0.readiness == .ready && $0.isStartupSplashSkeleton
+                onWaitingForStaleRefresh?()
+                _ = try? await active.task.value
+                continue
+            }
+            nextRefreshGeneration &+= 1
+            let generation = nextRefreshGeneration
+            let task = Task { [weak self, store, scan, onBusyPending] in
+                func scanAndReconcile() async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
+                    try Task.checkCancellation()
+                    let previous = try await store.snapshot().instances
+                    let observations = try await scan(previous)
+                    try Task.checkCancellation()
+                    let reconciled = try await store.reconcile(observations)
+                    let busyPendingIDs = Self.busyPendingInvocationIDs(in: try await store.snapshot().runs)
+                    if !busyPendingIDs.isEmpty {
+                        await onBusyPending(busyPendingIDs)
                     }
-                    return AgentRuntimeCatalog.SnapshotEntry(instance: instance, isStartupSplashSkeleton: isSplash)
+                    return reconciled.map { instance in
+                        let isSplash = instance.readiness == .ready && observations.contains {
+                            $0.matchesProcess(instance) && $0.readiness == .ready && $0.isStartupSplashSkeleton
+                        }
+                        return AgentRuntimeCatalog.SnapshotEntry(instance: instance, isStartupSplashSkeleton: isSplash)
+                    }
+                }
+                do {
+                    let result: [AgentRuntimeCatalog.SnapshotEntry]
+                    do {
+                        result = try await scanAndReconcile()
+                    } catch let changed as AgentWorkflowCatalogChanged where changed.observedByPane.isEmpty {
+                        // A first receipt can bind the conversation while scanning.
+                        // Retry once from the confirmed identity; never patch readiness.
+                        result = try await scanAndReconcile()
+                    }
+                    await self?.clearRefreshing(generation: generation)
+                    return result
+                } catch {
+                    await self?.clearRefreshing(generation: generation)
+                    throw error
                 }
             }
-            do {
-                return try await scanAndReconcile()
-            } catch let changed as AgentWorkflowCatalogChanged where changed.observedByPane.isEmpty {
-                // A first receipt can bind the conversation while scanning.
-                // Retry once from the confirmed identity; never patch readiness.
-                return try await scanAndReconcile()
-            }
+            refreshing = (generation, task)
+            return try await task.value
         }
-        refreshing = task
-        defer { refreshing = nil }
-        return try await task.value
+    }
+
+    private func clearRefreshing(generation: UInt64) {
+        if refreshing?.generation == generation {
+            refreshing = nil
+        }
     }
 
     package func save(
@@ -859,31 +1862,7 @@ package actor AgentWorkflowService {
         expectedRevision: Int?,
         clearWorkingDirectory: Bool? = nil
     ) async throws -> AgentWorkflowDefinition {
-        // #14: Enforce authoritative same-Room membership on `save` as well as `start`.
-        if let roomID = definition.roomID {
-            let archive = try await store.snapshot()
-            let pool = archive.allInstances
-            var membersToVerify: [WorkspaceRoomMember] = []
-            var seenAgentIDs: Set<AgentID> = []
-            for roleID in definition.agentInstanceIDs {
-                guard definition.agentLaunchSpecs?[roleID] == nil else { continue }
-                if let target = definition.agentTargets?[roleID] {
-                    if seenAgentIDs.insert(target.agentID).inserted {
-                        membersToVerify.append(WorkspaceRoomMember(hostID: target.hostID, paneID: target.agentID.paneID))
-                    }
-                } else if let instance = definition.instance(for: roleID, in: pool) {
-                    if seenAgentIDs.insert(instance.agentID).inserted {
-                        membersToVerify.append(WorkspaceRoomMember(hostID: instance.hostID, paneID: instance.workspacePane.paneID))
-                    }
-                }
-            }
-            if let verifyRoomMembership {
-                try await verifyRoomMembership(roomID, membersToVerify)
-            } else if membersToVerify.contains(where: { $0.hostID != store.hostID }) {
-                throw AgentWorkflowError("Authoritative Room membership verification is unavailable on this Coordinator Host.")
-            }
-        }
-        return try await store.saveDefinition(
+        try await store.saveDefinition(
             definition,
             expectedRevision: expectedRevision,
             clearWorkingDirectory: clearWorkingDirectory
@@ -983,6 +1962,9 @@ package actor AgentWorkflowService {
             ) {
             return existing
         }
+        guard startRoomID != nil else {
+            throw AgentWorkflowStartRejection("Choose a Room before starting this workflow.")
+        }
         // Run attachment and known-owner preflight BEFORE the final authoritative
         // directory snapshot so directory changes during slow preflight cannot bypass
         // confirmation or pin stale directories (R1).
@@ -1004,36 +1986,40 @@ package actor AgentWorkflowService {
         if let localHome = hostHomeDirectory() {
             homeDirectoriesByHostID[store.hostID] = localHome
         }
-        if let resolved = try? preSnapshot.resolvedStartDefinition(
+        let resolvedPre = try preSnapshot.resolvedStartDefinition(
             id: definitionID,
             expectedRevision: expectedRevision,
             presetOptions: presetOptions,
             startRoomID: startRoomID
-        ) {
-            let definition = try resolved.definition.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
-            roomIDForStart = definition.roomID
-            hasRoles = !definition.agentInstanceIDs.isEmpty
-            for participant in definition.agents where definition.agentInstanceIDs.contains(participant.id) {
-                guard definition.agentLaunchSpecs?[participant.id] == nil else { continue }
-                if let target = definition.agentTargets?[participant.id], target.hostID == store.hostID {
-                    try await checkInputOwner(target.agentID)
-                    checkedOwnerIDs.insert(target.agentID)
-                }
+        )
+        roomIDForStart = resolvedPre.normalizedStartRoomID
+        let preDefinition = try resolvedPre.definition.applyingRoleOverrides(
+            bindings: roleBindings,
+            launchSpecs: roleLaunchSpecs,
+            allowsCrossHost: true
+        )
+        hasRoles = !preDefinition.agentInstanceIDs.isEmpty
+        for participant in preDefinition.agents where preDefinition.agentInstanceIDs.contains(participant.id) {
+            guard preDefinition.agentLaunchSpecs?[participant.id] == nil else { continue }
+            if let target = preDefinition.agentTargets?[participant.id], target.hostID == store.hostID {
+                try await checkInputOwner(target.agentID)
+                checkedOwnerIDs.insert(target.agentID)
             }
-            if definition.agentLaunchSpecs?.isEmpty == false {
-                if hasRoles {
-                    _ = try await refreshInstancesCatalog()
-                }
-                let autoCreateSnapshot = try await store.snapshot()
-                autoCreateCapabilities = try await validateAutoCreateRoles(definition, autoCreateSnapshot.instances)
+        }
+        if preDefinition.agentLaunchSpecs?.isEmpty == false {
+            if hasRoles {
+                _ = try await refreshInstancesCatalog(forceFresh: true)
             }
+            let autoCreateSnapshot = try await store.snapshot()
+            autoCreateCapabilities = try await validateAutoCreateRoles(preDefinition, autoCreateSnapshot.instances)
         }
         var needsRoomDirs = false
         var remoteAgentIDsByHost: [UUID: [AgentID]] = [:]
+        var participatingRemoteHosts: Set<UUID> = []
         var roomMembersToVerify: [WorkspaceRoomMember] = []
         var remoteSessionDirectories: [AgentWorkflowSessionReference: String] = [:]
         if hasRoles {
-            _ = try await refreshInstancesCatalog()
+            _ = try await refreshInstancesCatalog(forceFresh: true)
             // Refresh participating remote Hosts for cross-Host Room workflows BEFORE membership & reservation.
             if let roomID = roomIDForStart {
                 let midSnapshot = try await store.snapshot()
@@ -1043,11 +2029,37 @@ package actor AgentWorkflowService {
                     presetOptions: presetOptions,
                     startRoomID: startRoomID
                 ) {
-                    let definition = try resolved.definition.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
+                    let definition = try resolved.definition.applyingRoleOverrides(
+                        bindings: roleBindings,
+                        launchSpecs: roleLaunchSpecs,
+                        allowsCrossHost: true
+                    )
                     let remoteHostIDs = Self.participatingRemoteHostIDs(in: definition, localHostID: store.hostID)
+                    participatingRemoteHosts.formUnion(remoteHostIDs)
                     if !remoteHostIDs.isEmpty {
                         guard let remotePeerClient else {
                             throw AgentWorkflowStartRejection("Cross-Host Room workflow execution is unavailable on this Coordinator Host.")
+                        }
+                        if let reentryNodeID = definition.loopReentrySourceNodeID,
+                           let qaRoleID = definition.nodes.first(where: { $0.id == reentryNodeID })?.agentInstanceID {
+                            let qaHostID: UUID? = if let spec = definition.agentLaunchSpecs?[qaRoleID] {
+                                spec.hostID ?? store.hostID
+                            } else if let target = definition.agentTargets?[qaRoleID] {
+                                target.hostID
+                            } else {
+                                nil
+                            }
+                            if let qaHostID, qaHostID != store.hostID {
+                                do {
+                                    try await remotePeerClient.validateAcceptanceSupport(qaHostID)
+                                } catch is CancellationError {
+                                    throw CancellationError()
+                                } catch let rejection as AgentWorkflowStartRejection {
+                                    throw rejection
+                                } catch {
+                                    throw AgentWorkflowStartRejection(error.localizedDescription)
+                                }
+                            }
                         }
                         for remoteHostID in remoteHostIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
                             let response: RemoteWorkflowResponse
@@ -1063,7 +2075,8 @@ package actor AgentWorkflowService {
                             _ = try await store.reconcileRemote(
                                 hostID: remoteHostID,
                                 roomID: roomID,
-                                instances: response.instances ?? []
+                                instances: response.instances ?? [],
+                                homeDirectory: response.homeDirectory
                             )
                             if let home = response.homeDirectory, !home.isEmpty {
                                 homeDirectoriesByHostID[remoteHostID] = home
@@ -1088,15 +2101,19 @@ package actor AgentWorkflowService {
                 presetOptions: presetOptions,
                 startRoomID: startRoomID
             ) {
-                let definition = try resolved.definition.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
+                let definition = try resolved.definition.applyingRoleOverrides(
+                    bindings: roleBindings,
+                    launchSpecs: roleLaunchSpecs,
+                    allowsCrossHost: true
+                )
                 needsRoomDirs = Self.needsRoomSessionDirectories(definition)
-                let catalogPool = definition.roomID != nil ? postSnapshot.allInstances : postSnapshot.instances
+                participatingRemoteHosts.formUnion(Self.participatingRemoteHostIDs(in: definition, localHostID: store.hostID))
+                let catalogPool = !participatingRemoteHosts.isEmpty ? postSnapshot.allInstances : postSnapshot.instances
                 var localAgentIDs: Set<AgentID> = []
                 for participant in definition.agents where definition.agentInstanceIDs.contains(participant.id) {
                     if let spec = definition.agentLaunchSpecs?[participant.id] {
                         if spec.effectiveMode == .fork,
-                           case let .agent(forkTarget) = spec.forkSource,
-                           definition.roomID != nil {
+                           case let .agent(forkTarget) = spec.forkSource {
                             roomMembersToVerify.append(
                                 WorkspaceRoomMember(hostID: forkTarget.hostID, paneID: forkTarget.agentID.paneID)
                             )
@@ -1113,12 +2130,10 @@ package actor AgentWorkflowService {
                         } else {
                             remoteAgentIDsByHost[instance.hostID, default: []].append(instance.agentID)
                         }
-                        if definition.roomID != nil {
-                            roomMembersToVerify.append(
-                                WorkspaceRoomMember(hostID: instance.hostID, paneID: instance.workspacePane.paneID)
-                            )
-                        }
-                    } else if let target = definition.agentTargets?[participant.id], definition.roomID != nil {
+                        roomMembersToVerify.append(
+                            WorkspaceRoomMember(hostID: instance.hostID, paneID: instance.workspacePane.paneID)
+                        )
+                    } else if let target = definition.agentTargets?[participant.id] {
                         roomMembersToVerify.append(
                             WorkspaceRoomMember(hostID: target.hostID, paneID: target.agentID.paneID)
                         )
@@ -1132,13 +2147,42 @@ package actor AgentWorkflowService {
                 }
             }
             if checkedLegacyOwner {
-                _ = try await refreshInstancesCatalog()
+                _ = try await refreshInstancesCatalog(forceFresh: true)
             }
         }
-        // Fresh authoritative Room membership verification (rejects offline cache & stale/moved Agents).
-        // #15: Pre-commit deterministic rejections throw `AgentWorkflowStartRejection` so StartView clears `pendingStart`.
+        // D1/D6 Room membership verification:
+        // - Cross-Host runs require fresh authoritative Relay/Primary verification (rejects offline cache).
+        // - Single-Host local runs verify against the local/cached Room snapshot (offline read-only cache
+        //   permits existing confirmed members while still rejecting ungrouped Agents).
+        var resolvedRoomName: String?
         if let roomID = roomIDForStart {
-            if let verifyRoomMembership {
+            let isCrossHostStart = !participatingRemoteHosts.isEmpty || !remoteAgentIDsByHost.isEmpty
+            if isCrossHostStart {
+                if let verifyRoomMembership {
+                    do {
+                        try await verifyRoomMembership(roomID, roomMembersToVerify)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch let rejection as AgentWorkflowStartRejection {
+                        throw rejection
+                    } catch {
+                        throw AgentWorkflowStartRejection(error.localizedDescription)
+                    }
+                    resolvedRoomName = await roomDisplayName?(roomID)
+                } else {
+                    throw AgentWorkflowStartRejection("Authoritative Room membership verification is unavailable on this Coordinator Host.")
+                }
+            } else if let verifyLocalRoomMembership {
+                do {
+                    resolvedRoomName = try await verifyLocalRoomMembership(roomID, roomMembersToVerify)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let rejection as AgentWorkflowStartRejection {
+                    throw rejection
+                } catch {
+                    throw AgentWorkflowStartRejection(error.localizedDescription)
+                }
+            } else if let verifyRoomMembership {
                 do {
                     try await verifyRoomMembership(roomID, roomMembersToVerify)
                 } catch is CancellationError {
@@ -1148,8 +2192,9 @@ package actor AgentWorkflowService {
                 } catch {
                     throw AgentWorkflowStartRejection(error.localizedDescription)
                 }
-            } else if !remoteAgentIDsByHost.isEmpty {
-                throw AgentWorkflowStartRejection("Authoritative Room membership verification is unavailable on this Coordinator Host.")
+                resolvedRoomName = await roomDisplayName?(roomID)
+            } else {
+                resolvedRoomName = await roomDisplayName?(roomID)
             }
         }
         let currentPaneSnapshot: AgentWorkflowLivePaneSnapshot = if needsRoomDirs {
@@ -1211,7 +2256,8 @@ package actor AgentWorkflowService {
                 confirmedDirectoryFingerprint: confirmedDirectoryFingerprint,
                 forbiddenAutoCreateDirectory: forbiddenAutoCreateDirectory,
                 presetOptions: presetOptions,
-                startRoomID: startRoomID
+                startRoomID: startRoomID,
+                startRoomName: resolvedRoomName
             )
         } catch {
             if remotePeerClient != nil {
@@ -1250,271 +2296,980 @@ package actor AgentWorkflowService {
         return hosts
     }
 
+    @discardableResult
+    private func commitFailRestartRecovery(
+        run: AgentWorkflowRun,
+        reason: String,
+        suppressAutomaticRetry: Bool,
+        latchDecision: Bool = true
+    ) async -> Bool {
+        let persisted = try? await store.failRestartRecovery(
+            runID: run.id,
+            expectedRevision: run.revision,
+            expectedControlRevision: run.controlRevision,
+            reason: reason,
+            suppressAutomaticRetry: suppressAutomaticRetry
+        )
+        if persisted != nil {
+            restartRecoveryGraceDeadlines.removeValue(forKey: run.id)
+            pendingFailedRestartRecovery.removeValue(forKey: run.id)
+            return true
+        }
+        if let latest = try? await store.snapshot().runs.first(where: { $0.id == run.id }),
+           !(latest.status == .paused && latest.restartRecoveryPending == true) {
+            restartRecoveryGraceDeadlines.removeValue(forKey: run.id)
+            pendingFailedRestartRecovery.removeValue(forKey: run.id)
+            return true
+        }
+        if latchDecision {
+            pendingFailedRestartRecovery[run.id] = (reason, suppressAutomaticRetry)
+        }
+        return false
+    }
+
+    private func expireRestartRecoveryGraceIfNeeded(
+        in runs: [AgentWorkflowRun],
+        at timestamp: Date,
+        reason: String
+    ) async throws {
+        let pendingRuns = runs.filter { $0.status == .paused && $0.restartRecoveryPending == true }
+        let pendingIDs = Set(pendingRuns.map(\.id))
+        restartRecoveryGraceDeadlines = restartRecoveryGraceDeadlines.filter { pendingIDs.contains($0.key) }
+        pendingFailedRestartRecovery = pendingFailedRestartRecovery.filter { pendingIDs.contains($0.key) }
+        for run in pendingRuns {
+            let deadline = restartRecoveryGraceDeadlines[run.id] ?? timestamp.addingTimeInterval(startupGraceWindow)
+            restartRecoveryGraceDeadlines[run.id] = deadline
+            guard timestamp >= deadline else { continue }
+            _ = await commitFailRestartRecovery(
+                run: run,
+                reason: reason,
+                suppressAutomaticRetry: false
+            )
+        }
+    }
+
+    private func recoverRestartedRuns(
+        at timestamp: Date,
+        instances: [AgentWorkflowInstance]
+    ) async throws {
+        let initialArchive = try await store.snapshot()
+        let pendingRuns = initialArchive.runs.filter { $0.status == .paused && $0.restartRecoveryPending == true }
+        let pendingIDs = Set(pendingRuns.map(\.id))
+        restartRecoveryGraceDeadlines = restartRecoveryGraceDeadlines.filter { pendingIDs.contains($0.key) }
+        pendingFailedRestartRecovery = pendingFailedRestartRecovery.filter { pendingIDs.contains($0.key) }
+        for candidate in pendingRuns {
+            guard recoveringRestartRuns.insert(candidate.id).inserted else { continue }
+            defer { recoveringRestartRuns.remove(candidate.id) }
+            try Task.checkCancellation()
+
+            let deadline = restartRecoveryGraceDeadlines[candidate.id] ?? timestamp.addingTimeInterval(startupGraceWindow)
+            restartRecoveryGraceDeadlines[candidate.id] = deadline
+            let graceExpired = timestamp >= deadline
+
+            var archive = try await store.snapshot()
+            guard
+                var run = archive.runs.first(where: { $0.id == candidate.id }),
+                run.status == .paused,
+                run.restartRecoveryPending == true else {
+                restartRecoveryGraceDeadlines.removeValue(forKey: candidate.id)
+                pendingFailedRestartRecovery.removeValue(forKey: candidate.id)
+                continue
+            }
+
+            // R7: If a prior fail-closed / grace-expiry commit failed to persist (disk error or
+            // revision conflict), preserve that decision and retry persisting pause before any recovery.
+            if let latched = pendingFailedRestartRecovery[run.id] {
+                _ = await commitFailRestartRecovery(
+                    run: run,
+                    reason: latched.reason,
+                    suppressAutomaticRetry: latched.suppressRetry
+                )
+                continue
+            }
+
+            // Immediate fail-closed checks that never benefit from waiting out startup grace.
+            if run.authorizationExpiresAt <= timestamp {
+                _ = await commitFailRestartRecovery(
+                    run: run,
+                    reason: "Workflow authorization expired. No further tasks will be sent.",
+                    suppressAutomaticRetry: false
+                )
+                continue
+            }
+            if run.pendingApproval != nil {
+                _ = await commitFailRestartRecovery(
+                    run: run,
+                    reason: "Waiting for human approval.",
+                    suppressAutomaticRetry: true
+                )
+                continue
+            }
+            if let blockedReason = run.provisionedRoles?.values.compactMap(\.forkCopyBlockedReason).first {
+                _ = await commitFailRestartRecovery(
+                    run: run,
+                    reason: blockedReason,
+                    suppressAutomaticRetry: true
+                )
+                continue
+            }
+
+            // R10: Require the plugin ingress socket to be listening before opening recovery/dispatch.
+            if !(await isIngressReady()) {
+                if graceExpired {
+                    _ = await commitFailRestartRecovery(
+                        run: run,
+                        reason: "Host restarted, but the plugin ingress socket did not start during startup recovery. Restart CtrlX or continue manually; nothing was sent.",
+                        suppressAutomaticRetry: false
+                    )
+                }
+                continue
+            }
+
+            // Step A (D4): Explicit remote Participant reconciliation before opening scheduling.
+            if run.effectiveRoomID != nil, run.isCrossHost {
+                let remoteStatus: RemoteRunReconciliationStatus
+                do {
+                    remoteStatus = try await reconcileRemoteRun(run, at: timestamp, scheduleOnActive: false)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if graceExpired {
+                        _ = await commitFailRestartRecovery(
+                            run: run,
+                            reason: "Remote reconciliation failed during Host startup recovery: \(error.localizedDescription)",
+                            suppressAutomaticRetry: false
+                        )
+                    }
+                    continue
+                }
+                archive = try await store.snapshot()
+                guard
+                    let refreshedRun = archive.runs.first(where: { $0.id == run.id }),
+                    refreshedRun.status == .paused,
+                    refreshedRun.restartRecoveryPending == true else {
+                    restartRecoveryGraceDeadlines.removeValue(forKey: run.id)
+                    pendingFailedRestartRecovery.removeValue(forKey: run.id)
+                    continue
+                }
+                run = refreshedRun
+                switch remoteStatus {
+                case .ready:
+                    break
+                case let .unrecoverable(reason):
+                    _ = await commitFailRestartRecovery(
+                        run: run,
+                        reason: reason,
+                        suppressAutomaticRetry: true
+                    )
+                    continue
+                case let .waitingForReconnect(reason):
+                    if graceExpired {
+                        _ = await commitFailRestartRecovery(
+                            run: run,
+                            reason: "\(reason) Verify remote Agents before continuing; nothing was resent.",
+                            suppressAutomaticRetry: false
+                        )
+                    }
+                    continue
+                }
+            }
+
+            // Step B (D2 + R8): Settle any completed / failed / interrupted local turns via native transcript recovery
+            // BEFORE checking residual pendingFailure so persisted `.failed` receipts enter the normal retry policy.
+            let hadLocalActiveWork = archive.pendingFailure(in: run) != nil || run.invocations.contains { call in
+                call.round == run.round
+                    && [.writing, .awaitingAcceptance, .uncertain, .running].contains(call.status)
+                    && run.instance(for: call)?.hostID == store.hostID
+            }
+            if hadLocalActiveWork {
+                do {
+                    _ = try await recoverResults(run)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch is AgentWorkflowInspectionUnavailable {
+                    if graceExpired {
+                        _ = await commitFailRestartRecovery(
+                            run: run,
+                            reason: "Host restarted, and Agent inspection remained unavailable during startup recovery. Check the Agent before continuing; nothing was resent.",
+                            suppressAutomaticRetry: false
+                        )
+                    }
+                    continue
+                } catch {
+                    let latestArchive = try await store.snapshot()
+                    let latestRun = latestArchive.runs.first(where: { $0.id == run.id }) ?? run
+                    let waitingForLocalDiscovery = !graceExpired && latestRun.invocations.contains { call in
+                        guard
+                            call.round == latestRun.round,
+                            [.uncertain, .awaitingAcceptance, .running].contains(call.status),
+                            let bound = latestRun.instance(for: call),
+                            bound.hostID == store.hostID else { return false }
+                        let alive = !(backgroundRecovery?.originalProcessHasExited(bound) ?? true)
+                        return alive && !latestArchive.instances.contains(where: { $0.agentID == bound.agentID })
+                    }
+                    if waitingForLocalDiscovery {
+                        continue
+                    }
+                    _ = await commitFailRestartRecovery(
+                        run: latestRun,
+                        reason: error.localizedDescription,
+                        suppressAutomaticRetry: true
+                    )
+                    continue
+                }
+                archive = try await store.snapshot()
+                guard
+                    let postRecoverRun = archive.runs.first(where: { $0.id == run.id }),
+                    postRecoverRun.status == .paused,
+                    postRecoverRun.restartRecoveryPending == true else {
+                    restartRecoveryGraceDeadlines.removeValue(forKey: run.id)
+                    pendingFailedRestartRecovery.removeValue(forKey: run.id)
+                    continue
+                }
+                run = postRecoverRun
+                // R7: Isolate per-run synchronizeEvents errors so one run's pending receipt
+                // verification never aborts recovery of sibling runs or downstream monitoring.
+                var syncFailed = false
+                for call in run.invocations where call.round == run.round
+                    && [.running, .uncertain, .awaitingAcceptance].contains(call.status)
+                    && run.instance(for: call)?.hostID == store.hostID {
+                    do {
+                        try await synchronizeEvents(call.id)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if graceExpired {
+                            _ = await commitFailRestartRecovery(
+                                run: run,
+                                reason: error.localizedDescription,
+                                suppressAutomaticRetry: true
+                            )
+                        }
+                        syncFailed = true
+                        break
+                    }
+                }
+                if syncFailed {
+                    continue
+                }
+                archive = try await store.snapshot()
+                guard
+                    let syncedRun = archive.runs.first(where: { $0.id == run.id }),
+                    syncedRun.status == .paused,
+                    syncedRun.restartRecoveryPending == true else {
+                    restartRecoveryGraceDeadlines.removeValue(forKey: run.id)
+                    pendingFailedRestartRecovery.removeValue(forKey: run.id)
+                    continue
+                }
+                run = syncedRun
+            }
+
+            if let failure = archive.pendingFailure(in: run) {
+                _ = await commitFailRestartRecovery(
+                    run: run,
+                    reason: failure.text,
+                    suppressAutomaticRetry: false
+                )
+                continue
+            }
+
+            // Step C (D2 + D3 + Supplemental Ruling #1): All-or-nothing verification of every
+            // active call, approved pre-write action, and pending automatic retry.
+            var resumedBackground: [UUID: AgentWorkflowStore.ResumedBackgroundMonitoring] = [:]
+            var resumedLiveTurns: [UUID: AgentWorkflowStore.ResumedLiveTurnMonitoring] = [:]
+            var reconstructedPendingRetries: [UUID: AgentWorkflowStore.ReconstructedPendingRetry] = [:]
+            var transientWaitReason: String?
+            var fatalPause: (reason: String, suppressRetry: Bool)?
+
+            let latestByNode: [UUID: AgentWorkflowInvocation] = run.invocations.reduce(into: [:]) { acc, call in
+                guard call.round == run.round else { return }
+                acc[call.nodeID] = call
+            }
+            if let failedCall = latestByNode.values.first(where: { $0.status == .failed }) {
+                fatalPause = (failedCall.issue ?? "A step failed during Host restart recovery.", false)
+            }
+
+            if fatalPause == nil {
+                let unfinished = run.invocations.filter {
+                    $0.round == run.round && [.writing, .awaitingAcceptance, .uncertain, .running].contains($0.status)
+                }
+                for call in unfinished {
+                    guard let bound = run.instance(for: call) else {
+                        fatalPause = ("Missing Agent binding after Host restart. Verify the workflow before continuing.", true)
+                        break
+                    }
+                    if bound.hostID != store.hostID {
+                        guard call.status == .running else {
+                            fatalPause = (call.issue ?? "\(bound.displayName): Remote step could not be verified after Host restart. Nothing was resent.", true)
+                            break
+                        }
+                        let remoteCatalog = archive.remoteInstancesByHost?[bound.hostID] ?? []
+                        if let liveRemote = remoteCatalog.first(where: { $0.agentID == bound.agentID }) {
+                            guard liveRemote.matchesBinding(bound), liveRemote.capabilityIssue == nil else {
+                                fatalPause = ("\(bound.displayName): Remote Agent process or conversation changed during Host restart. Inspect its terminal before continuing; nothing was resent.", true)
+                                break
+                            }
+                        } else {
+                            transientWaitReason = transientWaitReason ?? "Waiting for remote Agent \(bound.displayName) to appear on Participant Host after restart."
+                        }
+                        continue
+                    }
+                    if call.interruptedTurnID != nil, call.interruptionContinued != true {
+                        fatalPause = (call.issue ?? "\(bound.displayName) was interrupted and requires human review before continuing.", true)
+                        break
+                    }
+                    if let backgroundRecovery {
+                        switch await backgroundRecovery.verifyRestartRecoveryCall(for: call, in: run, archive: archive) {
+                        case let .background(proof):
+                            resumedBackground[call.id] = proof
+                        case let .liveTurn(proof):
+                            resumedLiveTurns[call.id] = proof
+                        case let .transientUnavailable(reason):
+                            transientWaitReason = transientWaitReason ?? reason
+                        case let .mustPause(reason):
+                            fatalPause = (reason, true)
+                        }
+                    } else {
+                        let isMultiTurnRunning = call.status == .running
+                            && run.isMultiTurnStep(for: call)
+                            && call.stepTurn?.completionRequested != true
+                        if isMultiTurnRunning, instances.contains(where: { $0.matchesBinding(bound) && $0.capabilityIssue == nil }) {
+                            continue
+                        }
+                        fatalPause = (call.issue ?? "Host restarted. Verify the native turn before continuing; do not resend.", true)
+                    }
+                    if fatalPause != nil {
+                        break
+                    }
+                }
+            }
+
+            // Supplemental Ruling #1: Approved action with zero writes started before restart.
+            if fatalPause == nil {
+                let pool = run.isCrossHost ? archive.allInstances : archive.instances
+                for nodeID in run.activeNodeIDs where run.definition.requiresApproval(nodeID) {
+                    let latest = latestByNode[nodeID]
+                    guard latest == nil || latest?.status == .pending else { continue }
+                    guard let request = run.approvalRequest(for: nodeID), let approval = request.approval, approval.approved == true else {
+                        continue
+                    }
+                    guard timestamp < approval.expiresAt, timestamp < run.authorizationExpiresAt else {
+                        fatalPause = ("The approved action expired during Host restart. Review a fresh proposal in a new run.", true)
+                        break
+                    }
+                    guard let candidateLive = pool.first(where: { approval.matches($0) }) else {
+                        let isLocal = approval.target.hostID == store.hostID
+                        let hasOtherOnAgent = pool.contains { $0.agentID == approval.target.agentID }
+                        let exited = isLocal && (backgroundRecovery?.originalProcessHasExited(approval.target) ?? false)
+                        if !graceExpired, !hasOtherOnAgent, !exited {
+                            transientWaitReason = transientWaitReason ?? "Waiting for approved target \(approval.target.displayName) after Host restart."
+                            continue
+                        }
+                        fatalPause = ("The approved target Agent, directory, or conversation changed during Host restart. Nothing was sent.", true)
+                        break
+                    }
+                    var verifiedLive = candidateLive
+                    if verifiedLive.hostID == store.hostID, let backgroundRecovery {
+                        do {
+                            verifiedLive = try await backgroundRecovery.liveActiveSession(candidateLive)
+                        } catch is AgentWorkflowInspectionUnavailable {
+                            transientWaitReason = transientWaitReason ?? "Waiting for approved target \(approval.target.displayName) inspection after Host restart."
+                            continue
+                        } catch {
+                            fatalPause = (error.localizedDescription, true)
+                            break
+                        }
+                    }
+                    guard approval.matches(verifiedLive), verifiedLive.capabilityIssue == nil else {
+                        fatalPause = ("The approved target Agent, directory, or conversation changed during Host restart. Nothing was sent.", true)
+                        break
+                    }
+                    if let pendingCall = latest {
+                        do {
+                            try run.validateApprovedAction(pendingCall, instance: verifiedLive, now: timestamp)
+                        } catch {
+                            fatalPause = (error.localizedDescription, true)
+                            break
+                        }
+                    }
+                    do {
+                        let verifyRemote: (@Sendable (UUID, UUID, String, String) async throws -> Void)? = if let remotePeerClient {
+                            { hostID, roomID, directory, manifest in
+                                try await remotePeerClient.verifyCandidate(hostID, roomID, directory, manifest)
+                            }
+                        } else {
+                            nil
+                        }
+                        try await run.verifyCandidate(for: request, verifyRemote: verifyRemote)
+                    } catch {
+                        if approval.target.hostID != store.hostID,
+                           AgentWorkflowResultRecovery.isTransientRemoteVerificationError(error) {
+                            transientWaitReason = transientWaitReason ?? error.localizedDescription
+                            continue
+                        }
+                        fatalPause = (error.localizedDescription, true)
+                        break
+                    }
+                }
+            }
+
+            // D3: Reconstruct verified input authority for `.pending` automatic retries across restart.
+            if fatalPause == nil, let pendingRetrySources = run.pendingAutomaticRetrySources, !pendingRetrySources.isEmpty {
+                switch await reconstructPendingRetrySources(in: run, archive: archive) {
+                case let .ready(rebuilt):
+                    reconstructedPendingRetries = rebuilt
+                case let .deferred(reason):
+                    transientWaitReason = transientWaitReason ?? reason
+                case let .manualContinuation(reason):
+                    fatalPause = (reason, true)
+                case let .blocked(reason):
+                    fatalPause = (reason, true)
+                }
+            }
+
+            if let fatal = fatalPause {
+                _ = await commitFailRestartRecovery(
+                    run: run,
+                    reason: fatal.reason,
+                    suppressAutomaticRetry: fatal.suppressRetry
+                )
+                continue
+            }
+            if let waitReason = transientWaitReason {
+                if graceExpired {
+                    _ = await commitFailRestartRecovery(
+                        run: run,
+                        reason: "\(waitReason) Verify the Agent before continuing; nothing was resent.",
+                        suppressAutomaticRetry: false
+                    )
+                }
+                continue
+            }
+
+            // Step D: Atomic commit-boundary recovery, passive monitoring re-attach (zero resumeStep), and schedule.
+            let finalResumedBackground = resumedBackground
+            let finalResumedLiveTurns = resumedLiveTurns
+            let finalReconstructedPendingRetries = reconstructedPendingRetries
+            let processHasExited: @Sendable (AgentWorkflowInstance) -> Bool = if let backgroundRecovery {
+                backgroundRecovery.originalProcessHasExited
+            } else {
+                { _ in false }
+            }
+            let cachedHomes = await store.cachedHomeDirectories()
+            let recoveryLocalHome = hostHomeDirectory() ?? cachedHomes.local
+            var recoverySessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+            if Self.needsRoomSessionDirectories(run.definition), let snap = try? await livePaneSnapshot() {
+                recoverySessionDirectories = snap.sessionDirectories
+            }
+            let recoveredRun: AgentWorkflowRun
+            do {
+                recoveredRun = try await store.completeRestartRecovery(
+                    runID: run.id,
+                    expectedRevision: run.revision,
+                    expectedControlRevision: run.controlRevision,
+                    now: now(),
+                    resumedBackgroundMonitoring: finalResumedBackground,
+                    resumedLiveTurnMonitoring: finalResumedLiveTurns,
+                    reconstructedPendingRetries: finalReconstructedPendingRetries,
+                    originalProcessHasExited: processHasExited,
+                    hostHomeDirectory: recoveryLocalHome,
+                    homeDirectoriesByHostID: cachedHomes.remote,
+                    sessionDirectories: recoverySessionDirectories
+                )
+            } catch {
+                let latestArchive = try? await store.snapshot()
+                let latestRun = latestArchive?.runs.first(where: { $0.id == run.id })
+                guard let latestRun, latestRun.status == .paused, latestRun.restartRecoveryPending == true else {
+                    restartRecoveryGraceDeadlines.removeValue(forKey: run.id)
+                    pendingFailedRestartRecovery.removeValue(forKey: run.id)
+                    continue
+                }
+                let remoteIdentityChanged = latestRun.invocations.contains { call in
+                    guard
+                        call.round == latestRun.round,
+                        call.status == .running,
+                        let bound = latestRun.instance(for: call),
+                        bound.hostID != store.hostID,
+                        let liveRemote = latestArchive?.remoteInstancesByHost?[bound.hostID]?.first(where: { $0.agentID == bound.agentID }) else {
+                        return false
+                    }
+                    return !liveRemote.matchesBinding(bound) || liveRemote.capabilityIssue != nil
+                }
+                if remoteIdentityChanged || graceExpired {
+                    _ = await commitFailRestartRecovery(
+                        run: latestRun,
+                        reason: error.localizedDescription,
+                        suppressAutomaticRetry: remoteIdentityChanged
+                    )
+                }
+                continue
+            }
+            restartRecoveryGraceDeadlines.removeValue(forKey: run.id)
+            pendingFailedRestartRecovery.removeValue(forKey: run.id)
+            if recoveredRun.status.isTerminal {
+                await handleRunCompleted(recoveredRun.id)
+                continue
+            }
+            guard [.running, .finishing].contains(recoveredRun.status) else { continue }
+            do {
+                try await resumeMonitoring(recoveredRun)
+            } catch {
+                _ = try? await store.update(runID: recoveredRun.id) {
+                    guard [.running, .finishing].contains($0.run.status), $0.run.controlRevision == recoveredRun.controlRevision else { return }
+                    $0.pause(reason: "Could not resume Agent monitoring after Host restart: \(error.localizedDescription)")
+                }
+                continue
+            }
+            let currentAfterMonitor = try await store.snapshot().runs.first(where: { $0.id == recoveredRun.id }) ?? recoveredRun
+            guard currentAfterMonitor.controlRevision == recoveredRun.controlRevision else { continue }
+            await schedule(recoveredRun.id)
+        }
+    }
+
+    private func involvedRemoteHostIDs(for run: AgentWorkflowRun) -> Set<UUID> {
+        var hosts = Self.participatingRemoteHostIDs(in: run.definition, localHostID: store.hostID)
+        for instance in run.instances where instance.hostID != store.hostID {
+            hosts.insert(instance.hostID)
+        }
+        if let roles = run.provisionedRoles {
+            for record in roles.values {
+                let targetHost = record.hostID ?? run.definition.hostID
+                if targetHost != store.hostID {
+                    hosts.insert(targetHost)
+                }
+            }
+        }
+        return hosts
+    }
+
     /// Reconciles remote Participant Host invocation snapshots back into the Coordinator
     /// ledger, polls remote catalogs for `.pending` remote steps waiting on readiness (#9),
     /// and retries pending remote reservation releases until confirmed (#8).
     package func reconcileRemoteRuns() async throws {
-        guard let remotePeerClient else { return }
+        guard remotePeerClient != nil else { return }
         let timestamp = now()
         await drainPendingRemoteReleases(at: timestamp)
 
         let archive = try await store.snapshot()
-        // #1/#9: Refresh remote catalogs scoped to each active Run's reserved snapshot when
-        // `.pending` remote invocations wait on `.unavailable` / `.busy` Agents so they recover
-        // even if a member was moved to another Project after the Run started.
-        for run in archive.runs where run.definition.roomID != nil && (run.status == .running || run.status == .finishing) {
-            guard let roomID = run.definition.roomID else { continue }
-            var pendingRemoteHosts: Set<UUID> = []
-            for invocation in run.invocations where invocation.round == run.round && invocation.status == .pending {
-                guard
-                    let bound = run.instance(for: invocation),
-                    bound.hostID != store.hostID,
-                    bound.readiness == .unavailable || bound.readiness == .busy else { continue }
-                pendingRemoteHosts.insert(bound.hostID)
+        for run in archive.runs where run.effectiveRoomID != nil && run.isCrossHost && !run.status.isTerminal && run.restartRecoveryPending != true {
+            _ = try await reconcileRemoteRun(run, at: timestamp, scheduleOnActive: true)
+        }
+    }
+
+    package func reconcileRemoteRun(
+        _ initialRun: AgentWorkflowRun,
+        at timestamp: Date,
+        scheduleOnActive: Bool
+    ) async throws -> RemoteRunReconciliationStatus {
+        guard let roomID = initialRun.effectiveRoomID else { return .ready }
+        let involvedRemoteHosts = involvedRemoteHostIDs(for: initialRun)
+        guard !involvedRemoteHosts.isEmpty else { return .ready }
+        guard let remotePeerClient else {
+            return .unrecoverable("Cross-Host Room workflow peer client is unavailable on this Host.")
+        }
+        if let blocked = initialRun.provisionedRoles?.values.first(where: {
+            ($0.hostID ?? initialRun.definition.hostID) != store.hostID && $0.forkCopyBlockedReason != nil
+        })?.forkCopyBlockedReason {
+            return .unrecoverable(blocked)
+        }
+
+        var waitingReason: String?
+        let isRecovering = initialRun.restartRecoveryPending == true
+        var refreshedRemoteHosts: Set<UUID> = []
+
+        // #1/#9 + D4: Refresh remote catalogs for active `.pending` remote steps AND, during
+        // restart recovery, for all involved remote Participant Hosts (including unbound auto-create roles).
+        if initialRun.status == .running || initialRun.status == .finishing || isRecovering {
+            var hostsToRefresh: Set<UUID> = []
+            if isRecovering {
+                hostsToRefresh = involvedRemoteHosts
+            } else {
+                for invocation in initialRun.invocations where invocation.round == initialRun.round && invocation.status == .pending {
+                    guard
+                        let bound = initialRun.instance(for: invocation),
+                        bound.hostID != store.hostID,
+                        bound.readiness == .unavailable || bound.readiness == .busy else { continue }
+                    hostsToRefresh.insert(bound.hostID)
+                }
             }
             var refreshedAny = false
-            for remoteHostID in pendingRemoteHosts {
-                if let catalogResp = try? await remotePeerClient.catalog(remoteHostID, roomID, run.id) {
-                    let scopedIDs = Set(run.instances.filter { $0.hostID == remoteHostID }.map(\.agentID))
-                    _ = try? await store.reconcileRemote(
+            for remoteHostID in hostsToRefresh {
+                do {
+                    let catalogResp = try await remotePeerClient.catalog(remoteHostID, roomID, initialRun.id)
+                    let scopedIDs = Set(initialRun.instances.filter { $0.hostID == remoteHostID }.map(\.agentID))
+                    _ = try await store.reconcileRemote(
                         hostID: remoteHostID,
                         roomID: roomID,
                         instances: catalogResp.instances ?? [],
-                        scopedAgentIDs: scopedIDs
+                        scopedAgentIDs: scopedIDs,
+                        homeDirectory: catalogResp.homeDirectory
                     )
                     refreshedAny = true
+                    refreshedRemoteHosts.insert(remoteHostID)
+                } catch {
+                    if isRecovering {
+                        waitingReason = waitingReason ?? "Waiting for remote Participant Host to reconnect."
+                    }
                 }
             }
-            if refreshedAny {
-                await schedule(run.id)
+            if refreshedAny, scheduleOnActive {
+                await schedule(initialRun.id)
             }
         }
 
-        let currentArchive = try await store.snapshot()
-        for run in currentArchive.runs where run.definition.roomID != nil && !run.status.isTerminal {
-            let remoteCalls = run.invocations.filter { invocation in
-                guard invocation.round == run.round else { return false }
-                guard [.awaitingAcceptance, .running, .uncertain].contains(invocation.status) else { return false }
-                guard let bound = run.instance(for: invocation) else { return false }
-                return bound.hostID != store.hostID
+        let postRefreshArchive = try await store.snapshot()
+        guard let run = postRefreshArchive.runs.first(where: { $0.id == initialRun.id }), !run.status.isTerminal else {
+            return .ready
+        }
+        let remoteCalls = run.invocations.filter { invocation in
+            guard invocation.round == run.round else { return false }
+            guard [.awaitingAcceptance, .running, .uncertain].contains(invocation.status) else { return false }
+            guard let bound = run.instance(for: invocation) else { return false }
+            return bound.hostID != store.hostID
+        }
+        for invocation in remoteCalls {
+            guard let bound = run.instance(for: invocation) else { continue }
+            let remoteSnapshot: RemoteWorkflowInvocationSnapshot
+            do {
+                remoteSnapshot = try await remotePeerClient.invocationStatus(bound.hostID, run.id, invocation.id)
+            } catch {
+                // Transient disconnect/offline: preserve current state; never blind resend.
+                waitingReason = waitingReason ?? "Waiting for remote Participant Host (\(bound.displayName)) to reconnect."
+                continue
             }
-            for invocation in remoteCalls {
-                guard let bound = run.instance(for: invocation) else { continue }
-                let remoteSnapshot: RemoteWorkflowInvocationSnapshot
-                do {
-                    remoteSnapshot = try await remotePeerClient.invocationStatus(bound.hostID, run.id, invocation.id)
-                } catch {
-                    // Transient disconnect/offline: preserve current state; never blind resend.
+            // R4: For remote `.running` snapshots during restart recovery, verify live process &
+            // conversation identity against both `remoteSnapshot.instance` and the refreshed remote catalog.
+            // Already-settled `.succeeded` results remain recoverable even if the remote Agent exited afterward.
+            if isRecovering, remoteSnapshot.status == .running {
+                let snapshotMatchesProcess = remoteSnapshot.instance.matchesProcess(bound)
+                let snapshotMatchesConversation = bound.conversationID.isEmpty
+                    || remoteSnapshot.instance.conversationID == bound.conversationID
+                guard snapshotMatchesProcess, snapshotMatchesConversation, remoteSnapshot.instance.capabilityIssue == nil else {
+                    return .unrecoverable("\(bound.displayName): Remote Agent process or conversation changed during Host restart. Inspect its terminal before continuing; nothing was resent.")
+                }
+                guard refreshedRemoteHosts.contains(bound.hostID) else {
+                    waitingReason = waitingReason ?? "Waiting for remote Participant Host (\(bound.displayName)) catalog refresh."
                     continue
                 }
-                var fetchedResultText: String?
-                if remoteSnapshot.status == .succeeded {
-                    do {
-                        fetchedResultText = try await remotePeerClient.fetchFullResultText(
-                            hostID: bound.hostID,
-                            runID: run.id,
-                            invocationID: invocation.id
-                        )
-                    } catch {
-                        continue
-                    }
+                let liveCatalog = postRefreshArchive.remoteInstancesByHost?[bound.hostID] ?? []
+                guard let liveRemote = liveCatalog.first(where: { $0.agentID == bound.agentID }) else {
+                    waitingReason = waitingReason ?? "Waiting for remote Agent \(bound.displayName) to appear on Participant Host after restart."
+                    continue
                 }
-                var candidateVerified = false
-                if let resultText = fetchedResultText, remoteSnapshot.status == .succeeded {
-                    do {
-                        let verifyRemote: (@Sendable (UUID, UUID, String, String) async throws -> Void) = { hostID, roomID, directory, manifest in
-                            try await remotePeerClient.verifyCandidate(hostID, roomID, directory, manifest)
-                        }
-                        candidateVerified = try await run.verifyCandidateResult(
-                            resultText,
-                            fromNode: invocation.nodeID,
-                            invocationID: invocation.id,
-                            verifyRemote: verifyRemote
-                        )
-                    } catch {
-                        if let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID {
-                            _ = try? await store.update(runID: run.id) { execution in
-                                let instance = execution.run.instance(for: invocation) ?? bound
-                                try execution.fail(
-                                    invocationID: invocation.id,
-                                    instance: instance,
-                                    nativeTurnID: turnID,
-                                    reason: error.localizedDescription
-                                )
-                            }
-                        }
-                        continue
-                    }
+                let expectedConversation = bound.conversationID.isEmpty ? remoteSnapshot.instance.conversationID : bound.conversationID
+                guard
+                    liveRemote.matchesProcess(bound),
+                    expectedConversation.isEmpty || liveRemote.conversationID == expectedConversation,
+                    liveRemote.capabilityIssue == nil else {
+                    return .unrecoverable("\(bound.displayName): Remote Agent exited, restarted, or switched conversations during Host restart. Inspect its terminal before continuing; nothing was resent.")
                 }
-                let finalResultText = fetchedResultText
-                let finalCandidateVerified = candidateVerified
-                let updatedRun: AgentWorkflowRun = try await store.update(runID: run.id) { execution in
-                    guard let currentCall = execution.run.invocations.first(where: { $0.id == invocation.id }) else { return }
-                    guard !currentCall.status.isTerminal else { return }
-                    var instance = execution.run.instance(for: currentCall) ?? bound
-                    let bindFirst = instance.conversationID.isEmpty && !remoteSnapshot.instance.conversationID.isEmpty
-                    if bindFirst {
-                        instance.conversationID = remoteSnapshot.instance.conversationID
-                    }
-                    let shouldReconcileAccept = !(
-                        currentCall.status == .uncertain
-                            && remoteSnapshot.status == .uncertain
-                            && currentCall.nativeTurnID == remoteSnapshot.nativeTurnID
+            }
+            var fetchedResultText: String?
+            if remoteSnapshot.status == .succeeded {
+                do {
+                    fetchedResultText = try await remotePeerClient.fetchFullResultText(
+                        hostID: bound.hostID,
+                        runID: run.id,
+                        invocationID: invocation.id
                     )
-                    if shouldReconcileAccept,
-                       let nativeTurnID = remoteSnapshot.nativeTurnID, !nativeTurnID.isEmpty,
-                       currentCall.nativeTurnID == nil || currentCall.status == .awaitingAcceptance || currentCall.status == .uncertain {
-                        do {
-                            try execution.accept(
+                } catch {
+                    waitingReason = waitingReason ?? "Could not fetch the full remote result from \(bound.displayName) yet."
+                    continue
+                }
+            }
+            var candidateVerified = false
+            if let resultText = fetchedResultText, remoteSnapshot.status == .succeeded {
+                do {
+                    let verifyRemote: (@Sendable (UUID, UUID, String, String) async throws -> Void) = { hostID, roomID, directory, manifest in
+                        try await remotePeerClient.verifyCandidate(hostID, roomID, directory, manifest)
+                    }
+                    candidateVerified = try await run.verifyCandidateResult(
+                        resultText,
+                        fromNode: invocation.nodeID,
+                        invocationID: invocation.id,
+                        verifyRemote: verifyRemote
+                    )
+                } catch {
+                    if AgentWorkflowResultRecovery.isTransientRemoteVerificationError(error) {
+                        waitingReason = waitingReason ?? "Waiting to verify remote release candidate (\(error.localizedDescription))."
+                        continue
+                    }
+                    if let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID {
+                        _ = try? await store.update(runID: run.id) { execution in
+                            let instance = execution.run.instance(for: invocation) ?? bound
+                            try execution.fail(
                                 invocationID: invocation.id,
                                 instance: instance,
-                                nativeTurnID: nativeTurnID,
-                                transcriptPath: remoteSnapshot.transcriptPath,
-                                bindFirstConversation: bindFirst
+                                nativeTurnID: turnID,
+                                reason: error.localizedDescription
                             )
-                        } catch {
-                            onFailure("Remote accept reconciliation failed for run \(run.id.uuidString): \(error.localizedDescription)")
                         }
                     }
-                    var refreshedInstance = execution.run.instance(for: currentCall) ?? instance
-                    // #5: Mirror subsequent multi-turn `stepTurn` transitions (e.g. T1 -> T2),
-                    // `stepTurn.stopped`, and `hasAskedQuestion` BEFORE requesting completion or success.
-                    if let remoteStepTurn = remoteSnapshot.stepTurn {
-                        let currentStep = execution.run.invocations.first(where: { $0.id == invocation.id })?.stepTurn
-                        if currentStep?.id != remoteStepTurn.id || currentStep?.transcriptPath != remoteStepTurn.transcriptPath {
-                            var turnToObserve = remoteStepTurn
-                            turnToObserve.completionRequested = false
-                            turnToObserve.stopped = false
-                            do {
-                                _ = try execution.observeStepTurn(
-                                    invocationID: invocation.id,
-                                    instance: refreshedInstance,
-                                    turn: turnToObserve,
-                                    confirmsContinuation: true
-                                )
-                            } catch {
-                                onFailure("Remote step turn sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
-                            }
-                            refreshedInstance = execution.run.invocations.first(where: { $0.id == invocation.id })
-                                .flatMap { execution.run.instance(for: $0) } ?? refreshedInstance
-                        }
-                    }
-                    if
-                        remoteSnapshot.hasAskedQuestion,
-                        execution.run.invocations.first(where: { $0.id == invocation.id })?.hasAskedQuestion != true {
-                        execution.recordQuestion(instance: refreshedInstance)
-                    }
-                    if
-                        remoteSnapshot.stepTurn?.completionRequested == true,
-                        execution.run.invocations.first(where: { $0.id == invocation.id })?.stepTurn?.completionRequested != true {
-                        do {
-                            try execution.requestStepCompletion(
-                                invocationID: invocation.id,
-                                instance: refreshedInstance,
-                                turnID: remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID,
-                                now: now()
-                            )
-                        } catch {
-                            onFailure("Remote step completion sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
-                        }
-                    }
-                    if let loopExit = remoteSnapshot.loopExitRequest, execution.run.loopExitRequest == nil {
-                        do {
-                            try execution.requestFinish(
-                                invocationID: invocation.id,
-                                instance: refreshedInstance,
-                                reason: loopExit.reason,
-                                now: loopExit.requestedAt,
-                                exitsLoop: true
-                            )
-                        } catch {
-                            onFailure("Remote loop-exit sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
-                        }
-                    }
-                    if let finish = remoteSnapshot.finishRequest, execution.run.finishRequest == nil {
-                        do {
-                            try execution.requestFinish(
-                                invocationID: invocation.id,
-                                instance: refreshedInstance,
-                                reason: finish.reason,
-                                now: finish.requestedAt,
-                                exitsLoop: false
-                            )
-                        } catch {
-                            onFailure("Remote finish sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
-                        }
-                    }
-                    if
-                        let remoteStepTurn = remoteSnapshot.stepTurn, remoteStepTurn.stopped,
-                        execution.run.invocations.first(where: { $0.id == invocation.id })?.stepTurn?.stopped != true {
-                        do {
-                            try execution.stopStepTurn(invocationID: invocation.id, turnID: remoteStepTurn.id)
-                        } catch {
-                            onFailure("Remote step stop sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
-                        }
-                    }
-                    if remoteSnapshot.status == .succeeded, let text = finalResultText {
-                        let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID ?? "remote-turn"
-                        let result = AgentWorkflowResult(
+                    return .unrecoverable(error.localizedDescription)
+                }
+            }
+            let finalResultText = fetchedResultText
+            let finalCandidateVerified = candidateVerified
+            let updatedRun: AgentWorkflowRun = try await store.update(runID: run.id) { execution in
+                guard let currentCall = execution.run.invocations.first(where: { $0.id == invocation.id }) else { return }
+                guard !currentCall.status.isTerminal else { return }
+                var instance = execution.run.instance(for: currentCall) ?? bound
+                let bindFirst = instance.conversationID.isEmpty && !remoteSnapshot.instance.conversationID.isEmpty
+                if bindFirst {
+                    instance.conversationID = remoteSnapshot.instance.conversationID
+                }
+                let shouldReconcileAccept = !(
+                    currentCall.status == .uncertain
+                        && remoteSnapshot.status == .uncertain
+                        && currentCall.nativeTurnID == remoteSnapshot.nativeTurnID
+                ) && !(
+                    run.status == .paused
+                        && !isRecovering
+                        && currentCall.status == .uncertain
+                        && remoteSnapshot.status == .running
+                )
+                if shouldReconcileAccept,
+                   let nativeTurnID = remoteSnapshot.nativeTurnID, !nativeTurnID.isEmpty,
+                   currentCall.nativeTurnID == nil || currentCall.status == .awaitingAcceptance || currentCall.status == .uncertain {
+                    do {
+                        try execution.accept(
                             invocationID: invocation.id,
-                            nativeTurnID: turnID,
-                            text: text,
-                            completedAt: remoteSnapshot.resultCompletedAt ?? now(),
-                            candidateVerified: finalCandidateVerified ? true : nil
+                            instance: instance,
+                            nativeTurnID: nativeTurnID,
+                            transcriptPath: remoteSnapshot.transcriptPath,
+                            bindFirstConversation: bindFirst
                         )
-                        do {
-                            _ = try execution.succeed(result, instance: refreshedInstance, now: now())
-                        } catch {
-                            onFailure("Remote success sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
+                    } catch {
+                        onFailure("Remote accept reconciliation failed for run \(run.id.uuidString): \(error.localizedDescription)")
+                    }
+                }
+                var refreshedInstance = execution.run.instance(for: currentCall) ?? instance
+                // #5: Mirror subsequent multi-turn `stepTurn` transitions (e.g. T1 -> T2),
+                // `stepTurn.stopped`, and `hasAskedQuestion` BEFORE requesting completion or success.
+                if let remoteStepTurn = remoteSnapshot.stepTurn {
+                    let currentStep = execution.run.invocations.first(where: { $0.id == invocation.id })?.stepTurn
+                    if currentStep?.id != remoteStepTurn.id || currentStep?.transcriptPath != remoteStepTurn.transcriptPath {
+                        // R3: If Participant interrupted T1 and advanced to a distinct new turn T2
+                        // (even if the intermediate `.uncertain` poll was coalesced), clear the
+                        // superseded turn's completion/decision flags before observing T2.
+                        if
+                            let currentStep,
+                            !remoteStepTurn.id.isEmpty,
+                            currentStep.id != remoteStepTurn.id,
+                            currentStep.completionRequested
+                                || execution.run.invocations.first(where: { $0.id == invocation.id })?.acceptanceDecision != nil
+                                || execution.run.finishRequest?.invocationID == invocation.id
+                                || execution.run.loopExitRequest?.invocationID == invocation.id {
+                            execution.revokeRemoteStepCompletion(invocationID: invocation.id)
                         }
-                    } else if remoteSnapshot.status == .failed {
-                        let reason = remoteSnapshot.issue ?? "Remote Participant Host Agent failed."
-                        if let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID, !turnID.isEmpty {
+                        var turnToObserve = remoteStepTurn
+                        turnToObserve.completionRequested = false
+                        turnToObserve.stopped = false
+                        do {
+                            _ = try execution.observeStepTurn(
+                                invocationID: invocation.id,
+                                instance: refreshedInstance,
+                                turn: turnToObserve,
+                                confirmsContinuation: true
+                            )
+                        } catch {
+                            onFailure("Remote step turn sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
+                        }
+                        refreshedInstance = execution.run.invocations.first(where: { $0.id == invocation.id })
+                            .flatMap { execution.run.instance(for: $0) } ?? refreshedInstance
+                    }
+                }
+                if
+                    remoteSnapshot.hasAskedQuestion,
+                    execution.run.invocations.first(where: { $0.id == invocation.id })?.hasAskedQuestion != true {
+                    execution.recordQuestion(instance: refreshedInstance)
+                }
+                let isAcceptanceVerificationStep = execution.run.definition.isLoopReentrySource(currentCall.nodeID)
+                var acceptanceSyncFailure: String?
+                if isAcceptanceVerificationStep {
+                    if let remoteDecision = remoteSnapshot.acceptanceDecision {
+                        let existingDecision = execution.run.invocations.first(where: { $0.id == invocation.id })?.acceptanceDecision
+                        if existingDecision != remoteDecision {
+                            let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID
                             do {
-                                try execution.fail(
-                                    invocationID: invocation.id,
-                                    instance: refreshedInstance,
-                                    nativeTurnID: turnID,
-                                    reason: reason
-                                )
+                                switch remoteDecision.outcome {
+                                case .passed:
+                                    try execution.requestStepCompletion(
+                                        invocationID: invocation.id,
+                                        instance: refreshedInstance,
+                                        turnID: turnID,
+                                        now: remoteDecision.decidedAt
+                                    )
+                                case .returnToLoop:
+                                    try execution.requestLoopReentry(
+                                        invocationID: invocation.id,
+                                        instance: refreshedInstance,
+                                        turnID: turnID,
+                                        reason: remoteDecision.reason ?? "",
+                                        now: remoteDecision.decidedAt
+                                    )
+                                }
                             } catch {
+                                acceptanceSyncFailure = error.localizedDescription
+                                onFailure("Remote acceptance decision sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
+                            }
+                        }
+                    } else if remoteSnapshot.status == .succeeded {
+                        acceptanceSyncFailure = "Remote Participant Host reported acceptance verification finished without a verified pass or return-to-loop decision. Update CtrlX on that Host or inspect the QA tab before continuing; nothing was delivered."
+                    }
+                } else if
+                    remoteSnapshot.stepTurn?.completionRequested == true,
+                    execution.run.invocations.first(where: { $0.id == invocation.id })?.stepTurn?.completionRequested != true {
+                    do {
+                        try execution.requestStepCompletion(
+                            invocationID: invocation.id,
+                            instance: refreshedInstance,
+                            turnID: remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID,
+                            now: now()
+                        )
+                    } catch {
+                        onFailure("Remote step completion sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
+                    }
+                }
+                if let loopExit = remoteSnapshot.loopExitRequest, execution.run.loopExitRequest == nil {
+                    do {
+                        try execution.requestFinish(
+                            invocationID: invocation.id,
+                            instance: refreshedInstance,
+                            reason: loopExit.reason,
+                            now: loopExit.requestedAt,
+                            exitsLoop: true
+                        )
+                    } catch {
+                        onFailure("Remote loop-exit sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
+                    }
+                }
+                if let finish = remoteSnapshot.finishRequest, execution.run.finishRequest == nil {
+                    do {
+                        try execution.requestFinish(
+                            invocationID: invocation.id,
+                            instance: refreshedInstance,
+                            reason: finish.reason,
+                            now: finish.requestedAt,
+                            exitsLoop: false
+                        )
+                    } catch {
+                        onFailure("Remote finish sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
+                    }
+                }
+                if
+                    let remoteStepTurn = remoteSnapshot.stepTurn, remoteStepTurn.stopped,
+                    execution.run.invocations.first(where: { $0.id == invocation.id })?.stepTurn?.stopped != true {
+                    do {
+                        try execution.stopStepTurn(invocationID: invocation.id, turnID: remoteStepTurn.id)
+                    } catch {
+                        onFailure("Remote step stop sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
+                    }
+                }
+                if let acceptanceSyncFailure {
+                    let latestCall = execution.run.invocations.first(where: { $0.id == invocation.id })
+                    if latestCall?.status == .running {
+                        let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID ?? latestCall?.resultTurnID
+                        execution.waitForResult(invocationID: invocation.id, turnID: turnID, reason: acceptanceSyncFailure)
+                        if execution.run.invocations.first(where: { $0.id == invocation.id })?.status != .uncertain {
+                            execution.pause(reason: acceptanceSyncFailure)
+                        }
+                    } else {
+                        execution.pause(reason: acceptanceSyncFailure)
+                    }
+                } else if remoteSnapshot.status == .succeeded, let text = finalResultText {
+                    let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID ?? "remote-turn"
+                    let result = AgentWorkflowResult(
+                        invocationID: invocation.id,
+                        nativeTurnID: turnID,
+                        text: text,
+                        completedAt: remoteSnapshot.resultCompletedAt ?? now(),
+                        candidateVerified: finalCandidateVerified ? true : nil
+                    )
+                    do {
+                        _ = try execution.succeed(result, instance: refreshedInstance, now: now())
+                    } catch {
+                        onFailure("Remote success sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
+                        if isAcceptanceVerificationStep {
+                            execution.pause(reason: error.localizedDescription)
+                        }
+                    }
+                } else if remoteSnapshot.status == .failed {
+                    let reason = remoteSnapshot.issue ?? "Remote Participant Host Agent failed."
+                    if let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID, !turnID.isEmpty {
+                        do {
+                            try execution.fail(
+                                invocationID: invocation.id,
+                                instance: refreshedInstance,
+                                nativeTurnID: turnID,
+                                reason: reason
+                            )
+                        } catch {
+                            execution.pause(reason: reason)
+                        }
+                    } else {
+                        execution.pause(reason: reason)
+                    }
+                } else if remoteSnapshot.status == .uncertain {
+                    if
+                        remoteSnapshot.stepTurn?.completionRequested != true,
+                        remoteSnapshot.acceptanceDecision == nil,
+                        remoteSnapshot.finishRequest == nil,
+                        remoteSnapshot.loopExitRequest == nil {
+                        execution.revokeRemoteStepCompletion(invocationID: invocation.id)
+                    }
+                    let latestCall = execution.run.invocations.first(where: { $0.id == invocation.id })
+                    if latestCall?.status != .uncertain {
+                        let reason = remoteSnapshot.issue ?? "Remote Participant Host step became uncertain. Inspect the Agent terminal before continuing."
+                        // #4: `.running -> .uncertain` (e.g. unverified Stop transcript or
+                        // interrupted remote turn) uses `waitForResult` so Coordinator pauses
+                        // and exposes uncertain recovery instead of ignoring `.running`.
+                        if latestCall?.status == .running {
+                            let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID ?? latestCall?.resultTurnID
+                            execution.waitForResult(invocationID: invocation.id, turnID: turnID, reason: reason)
+                            if execution.run.invocations.first(where: { $0.id == invocation.id })?.status != .uncertain {
                                 execution.pause(reason: reason)
                             }
                         } else {
-                            execution.pause(reason: reason)
-                        }
-                    } else if remoteSnapshot.status == .uncertain {
-                        let latestCall = execution.run.invocations.first(where: { $0.id == invocation.id })
-                        if latestCall?.status != .uncertain {
-                            let reason = remoteSnapshot.issue ?? "Remote Participant Host step became uncertain. Inspect the Agent terminal before continuing."
-                            // #4: `.running -> .uncertain` (e.g. unverified Stop transcript or
-                            // interrupted remote turn) uses `waitForResult` so Coordinator pauses
-                            // and exposes uncertain recovery instead of ignoring `.running`.
-                            if latestCall?.status == .running {
-                                let turnID = remoteSnapshot.stepTurn?.id ?? remoteSnapshot.nativeTurnID ?? latestCall?.resultTurnID
-                                execution.waitForResult(invocationID: invocation.id, turnID: turnID, reason: reason)
-                                if execution.run.invocations.first(where: { $0.id == invocation.id })?.status != .uncertain {
-                                    execution.pause(reason: reason)
-                                }
-                            } else {
-                                do {
-                                    try execution.writeUncertain(invocationID: invocation.id, reason: reason)
-                                } catch {
-                                    onFailure("Remote uncertain sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
-                                }
+                            do {
+                                try execution.writeUncertain(invocationID: invocation.id, reason: reason)
+                            } catch {
+                                onFailure("Remote uncertain sync failed for run \(run.id.uuidString): \(error.localizedDescription)")
                             }
                         }
                     }
                 }
-                if updatedRun.status.isTerminal {
-                    await enqueuePendingRemoteReleases(for: updatedRun)
-                    await drainPendingRemoteReleases(at: now())
-                    await drainPendingAutoRecycles()
-                } else if updatedRun.status == AgentWorkflowRunStatus.running || updatedRun.status == AgentWorkflowRunStatus.finishing {
-                    await schedule(updatedRun.id)
+            }
+            if updatedRun.status.isTerminal {
+                await enqueuePendingRemoteReleases(for: updatedRun)
+                await drainPendingRemoteReleases(at: timestamp)
+                await drainPendingAutoRecycles()
+            } else if scheduleOnActive, updatedRun.status == .running || updatedRun.status == .finishing {
+                await schedule(updatedRun.id)
+            }
+            switch remoteSnapshot.status {
+            case .uncertain:
+                return .unrecoverable(remoteSnapshot.issue ?? "\(bound.displayName): Remote Participant Host reported an uncertain step. Inspect its terminal before continuing; nothing was resent.")
+            case .failed:
+                return .unrecoverable(remoteSnapshot.issue ?? "Remote Participant Host Agent failed.")
+            case .awaitingAcceptance, .writing:
+                waitingReason = waitingReason ?? "Waiting for remote Participant Host to confirm delivery to \(bound.displayName)."
+            case .running, .succeeded:
+                let latestStatus = updatedRun.invocations.first(where: { $0.id == invocation.id })?.status
+                if latestStatus == .uncertain {
+                    return .unrecoverable(updatedRun.issue ?? "\(bound.displayName): Could not reconcile remote step state after Host restart. Inspect its terminal before continuing.")
                 }
+                if remoteSnapshot.status == .succeeded, updatedRun.status == .paused, latestStatus != .succeeded {
+                    return .unrecoverable(updatedRun.issue ?? "\(bound.displayName): Could not verify remote step completion. Inspect its terminal before continuing.")
+                }
+            case .pending, .cancelled:
+                break
             }
         }
+        if let waitingReason {
+            return .waitingForReconnect(waitingReason)
+        }
+        return .ready
     }
 
     private func rollbackUncommittedStartReservations(runID: UUID, hosts: [UUID]) async {
@@ -1564,7 +3319,7 @@ package actor AgentWorkflowService {
     /// backed durably by `AgentWorkflowArchive.pendingRemoteReleases` so releases survive `deleteRun`
     /// and Coordinator restarts (#8a/#8b). Authorization expiry never drops a pending release.
     private func drainPendingRemoteReleases(at _: Date, allowingInFlightRollbackFor rollbackRunID: UUID? = nil) async {
-        guard let remotePeerClient else { return }
+        guard remotePeerClient != nil else { return }
         if let persisted = try? await store.pendingRemoteReleases() {
             for (runID, hosts) in persisted where !hosts.isEmpty {
                 pendingRemoteReleases[runID, default: []].formUnion(hosts)
@@ -1573,7 +3328,7 @@ package actor AgentWorkflowService {
         }
         if let archive = try? await store.snapshot() {
             for run in archive.runs where
-                run.definition.roomID != nil
+                run.isCrossHost
                     && run.status.isTerminal
                     && !releasedReservationRunIDs.contains(run.id) {
                 let hosts = remoteHostIDs(in: run)
@@ -1662,6 +3417,79 @@ package actor AgentWorkflowService {
         }
     }
 
+    package struct DirectoryRefreshContext: Sendable {
+        package let hostHomeDirectory: String?
+        package let homeDirectoriesByHostID: [UUID: String]
+        package let sessionDirectories: [AgentWorkflowSessionReference: String]
+
+        package init(
+            hostHomeDirectory: String?,
+            homeDirectoriesByHostID: [UUID: String],
+            sessionDirectories: [AgentWorkflowSessionReference: String]
+        ) {
+            self.hostHomeDirectory = hostHomeDirectory
+            self.homeDirectoriesByHostID = homeDirectoriesByHostID
+            self.sessionDirectories = sessionDirectories
+        }
+    }
+
+    package func refreshParticipatingDirectoryContext(for run: AgentWorkflowRun) async throws -> DirectoryRefreshContext {
+        let localHome = hostHomeDirectory()
+        var homeDirectoriesByHostID: [UUID: String] = [:]
+        if let localHome {
+            homeDirectoriesByHostID[store.hostID] = localHome
+        }
+        var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+        if !run.instances.isEmpty || run.provisionedRoles?.isEmpty == false || run.definition.agentLaunchSpecs?.isEmpty == false {
+            try await refreshInstancesCatalog(forceFresh: true)
+            var remoteHostIDs = Self.participatingRemoteHostIDs(in: run.definition, localHostID: store.hostID)
+            remoteHostIDs.formUnion(run.instances.map(\.hostID).filter { $0 != store.hostID })
+            if let provisioned = run.provisionedRoles {
+                remoteHostIDs.formUnion(provisioned.values.compactMap(\.hostID).filter { $0 != store.hostID })
+            }
+            if !remoteHostIDs.isEmpty {
+                guard let roomID = run.effectiveRoomID, let remotePeerClient else {
+                    throw AgentWorkflowError("Cross-Host Room workflow execution is unavailable on this Coordinator Host.")
+                }
+                for remoteHostID in remoteHostIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+                    let remoteCatalog = try await remotePeerClient.catalog(remoteHostID, roomID, run.id)
+                    let scopedIDs = Set(run.instances.filter { $0.hostID == remoteHostID }.map(\.agentID))
+                    if !scopedIDs.isEmpty {
+                        _ = try await store.reconcileRemote(
+                            hostID: remoteHostID,
+                            roomID: roomID,
+                            instances: remoteCatalog.instances ?? [],
+                            scopedAgentIDs: scopedIDs,
+                            homeDirectory: remoteCatalog.homeDirectory
+                        )
+                    } else if let home = remoteCatalog.homeDirectory, !home.isEmpty {
+                        await store.recordRemoteHomeDirectory(home, for: remoteHostID)
+                    }
+                    if let home = remoteCatalog.homeDirectory, !home.isEmpty {
+                        homeDirectoriesByHostID[remoteHostID] = home
+                    }
+                    for session in remoteCatalog.launchCatalog?.sessions ?? [] {
+                        let ref = AgentWorkflowSessionReference(session.identity)
+                        if sessionDirectories[ref] == nil {
+                            sessionDirectories[ref] = session.directory
+                        }
+                    }
+                }
+            }
+            if Self.needsRoomSessionDirectories(run.definition) {
+                let snap = try await livePaneSnapshot()
+                for (ref, dir) in snap.sessionDirectories where sessionDirectories[ref] == nil {
+                    sessionDirectories[ref] = dir
+                }
+            }
+        }
+        return DirectoryRefreshContext(
+            hostHomeDirectory: localHome,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
+            sessionDirectories: sessionDirectories
+        )
+    }
+
     package func decideApproval(runID: UUID, invocationID: UUID, expectedRevision: Int, approve: Bool, operatorName: String = "Host") async throws -> AgentWorkflowRun {
         guard
             let original = try await store.snapshot().runs.first(where: { $0.id == runID }),
@@ -1670,6 +3498,8 @@ package actor AgentWorkflowService {
             throw AgentWorkflowError("The approval changed. Reload the workflow.")
         }
         let instance: AgentWorkflowInstance?
+        let liveInstancesForApproval: [AgentWorkflowInstance]?
+        let directoryContext: DirectoryRefreshContext?
         if approve {
             guard approval.expiresAt > now() else { throw AgentWorkflowError("This approval expired. Review a new proposal.") }
             let verifyRemote: (@Sendable (UUID, UUID, String, String) async throws -> Void)?
@@ -1681,24 +3511,19 @@ package actor AgentWorkflowService {
                 verifyRemote = nil
             }
             try await original.verifyCandidate(for: request, verifyRemote: verifyRemote)
+            let refreshedContext = try await refreshParticipatingDirectoryContext(for: original)
+            directoryContext = refreshedContext
             if approval.target.hostID == store.hostID {
-                instance = try await refreshInstancesCatalog().first(where: approval.matches)
                 try await checkInputOwner(approval.target.agentID)
-            } else if let roomID = original.definition.roomID, let remotePeerClient {
-                let remoteCatalog = try await remotePeerClient.catalog(approval.target.hostID, roomID, original.id)
-                let scopedIDs = Set(original.instances.filter { $0.hostID == approval.target.hostID }.map(\.agentID))
-                let remoteInstances = try await store.reconcileRemote(
-                    hostID: approval.target.hostID,
-                    roomID: roomID,
-                    instances: remoteCatalog.instances ?? [],
-                    scopedAgentIDs: scopedIDs
-                )
-                instance = remoteInstances.first(where: approval.matches)
-            } else {
-                instance = nil
             }
+            let latestArchive = try await store.snapshot()
+            let allLive = original.isCrossHost ? latestArchive.allInstances : latestArchive.instances
+            liveInstancesForApproval = allLive
+            instance = allLive.first(where: approval.matches)
         } else {
             instance = nil
+            liveInstancesForApproval = nil
+            directoryContext = nil
         }
         let scannedReadiness: (busy: Set<UUID>, ready: Set<UUID>) = if approve {
             ([], [])
@@ -1711,7 +3536,17 @@ package actor AgentWorkflowService {
             busyAutoRecycleRoleIDs: scannedReadiness.busy,
             readyAutoRecycleRoleIDs: scannedReadiness.ready
         ) {
-            try $0.decideApproval(id: invocationID, approve: approve, live: instance, now: now(), operatorName: operatorName)
+            try $0.decideApproval(
+                id: invocationID,
+                approve: approve,
+                live: instance,
+                now: now(),
+                operatorName: operatorName,
+                instances: liveInstancesForApproval,
+                hostHomeDirectory: directoryContext?.hostHomeDirectory ?? hostHomeDirectory(),
+                homeDirectoriesByHostID: directoryContext?.homeDirectoriesByHostID ?? [:],
+                sessionDirectories: directoryContext?.sessionDirectories ?? [:]
+            )
         }
         if approve {
             await schedule(run.id)
@@ -1749,21 +3584,15 @@ package actor AgentWorkflowService {
         guard call.continuationTurnID != turn.id else {
             throw AgentWorkflowError("A completion reminder was already sent for this turn. Check the Agent tab.")
         }
-        let targetBound = original.instance(for: call)
-        if let targetBound, targetBound.hostID != store.hostID, let roomID = original.definition.roomID, let remotePeerClient {
-            let remoteCatalog = try await remotePeerClient.catalog(targetBound.hostID, roomID, original.id)
-            let scopedIDs = Set(original.instances.filter { $0.hostID == targetBound.hostID }.map(\.agentID))
-            _ = try await store.reconcileRemote(
-                hostID: targetBound.hostID,
-                roomID: roomID,
-                instances: remoteCatalog.instances ?? [],
-                scopedAgentIDs: scopedIDs
-            )
-        } else {
-            _ = try await refreshInstancesCatalog()
-        }
+        let directoryContext = try await refreshParticipatingDirectoryContext(for: original)
         let latest = try await store.snapshot()
-        let pool = original.definition.roomID != nil ? latest.allInstances : latest.instances
+        let pool = original.isCrossHost ? latest.allInstances : latest.instances
+        if
+            let current = latest.runs.first(where: { $0.id == runID }),
+            current.status == .paused,
+            let issue = current.issue, !issue.isEmpty {
+            throw AgentWorkflowError(issue)
+        }
         guard
             let current = latest.runs.first(where: { $0.id == runID }), current.status == .running,
             current.controlRevision == original.controlRevision,
@@ -1776,7 +3605,7 @@ package actor AgentWorkflowService {
             throw AgentWorkflowError("\(agent.displayName) is not ready to receive input yet.")
         }
         if agent.hostID != store.hostID {
-            try await sendRemoteRemindStep(run: current, invocation: active, agent: agent)
+            try await sendRemoteRemindStep(run: current, invocation: active, agent: agent, directoryContext: directoryContext)
         } else {
             try await resumeStep(active, agent)
         }
@@ -1786,14 +3615,24 @@ package actor AgentWorkflowService {
     private func sendRemoteRemindStep(
         run: AgentWorkflowRun,
         invocation: AgentWorkflowInvocation,
-        agent: AgentWorkflowInstance
+        agent: AgentWorkflowInstance,
+        directoryContext: DirectoryRefreshContext? = nil
     ) async throws {
-        guard let roomID = run.definition.roomID, let remotePeerClient else {
+        guard let roomID = run.effectiveRoomID, let remotePeerClient else {
             throw AgentWorkflowError("Remote workflow control is unavailable on this Coordinator Host.")
         }
         let prompt = AgentWorkflowPrompt.continuation(definition: run.definition, nodeID: invocation.nodeID, invocationID: invocation.id)
+        let cachedHomes = await store.cachedHomeDirectories()
+        let localHome = directoryContext?.hostHomeDirectory ?? cachedHomes.local ?? hostHomeDirectory()
+        let remoteHomes = cachedHomes.remote.merging(directoryContext?.homeDirectoriesByHostID ?? [:]) { _, fresh in fresh }
         try await store.update(runID: run.id) { execution in
-            try execution.beginContinuation(invocation, instance: agent, now: now())
+            try execution.beginContinuation(
+                invocation,
+                instance: agent,
+                now: now(),
+                hostHomeDirectory: localHome,
+                homeDirectoriesByHostID: remoteHomes
+            )
         }
         do {
             _ = try await remotePeerClient.controlInvocation(
@@ -1801,7 +3640,7 @@ package actor AgentWorkflowService {
                 roomID,
                 run.id,
                 invocation.id,
-                .remindStep(prompt: prompt)
+                .remindStep(prompt: prompt, expectedWorkingDirectory: agent.workingDirectory)
             )
         } catch let error as AgentWorkflowInputNotWritten {
             _ = try? await store.update(runID: run.id) { try $0.continuationNotWritten(invocation) }
@@ -1833,8 +3672,9 @@ package actor AgentWorkflowService {
         }
         guard
             original.finishRequest?.invocationID != call.id,
-            original.loopExitRequest?.invocationID != call.id else {
-            throw AgentWorkflowError("This step already requested workflow completion or loop exit. Pause the workflow to review its saved reply instead.")
+            original.loopExitRequest?.invocationID != call.id,
+            call.acceptanceDecision == nil else {
+            throw AgentWorkflowError("This step already requested workflow completion, loop exit, or loop return. Pause the workflow to review its saved reply instead.")
         }
         guard call.hasAskedQuestion != true else {
             throw AgentWorkflowError("Answer the Agent's open question in its tab instead.")
@@ -1854,23 +3694,21 @@ package actor AgentWorkflowService {
             completionHookStartedAt: initialReceipt?.completionHookStartedAt,
             resumedHookStartedAt: initialReceipt?.resumedHookStartedAt,
             completion: initialReceipt?.completion,
-            backgroundTurn: initialReceipt?.backgroundTurn
+            backgroundTurn: initialReceipt?.backgroundTurn,
+            checkInCount: call.checkInCount ?? 0,
+            consecutiveAutomaticCheckInCount: call.effectiveConsecutiveAutomaticCheckInCount,
+            stepAutomaticCheckInCount: original.automaticCheckInCount(forNodeID: call.nodeID, round: call.round),
+            hasCheckInCounts: true
         )
-        let targetBound = original.instance(for: call)
-        if let targetBound, targetBound.hostID != store.hostID, let roomID = original.definition.roomID, let remotePeerClient {
-            let remoteCatalog = try await remotePeerClient.catalog(targetBound.hostID, roomID, original.id)
-            let scopedIDs = Set(original.instances.filter { $0.hostID == targetBound.hostID }.map(\.agentID))
-            _ = try await store.reconcileRemote(
-                hostID: targetBound.hostID,
-                roomID: roomID,
-                instances: remoteCatalog.instances ?? [],
-                scopedAgentIDs: scopedIDs
-            )
-        } else {
-            _ = try await refreshInstancesCatalog()
-        }
+        let directoryContext = try await refreshParticipatingDirectoryContext(for: original)
         let latest = try await store.snapshot()
-        let pool = original.definition.roomID != nil ? latest.allInstances : latest.instances
+        let pool = original.isCrossHost ? latest.allInstances : latest.instances
+        if
+            let current = latest.runs.first(where: { $0.id == runID }),
+            current.status == .paused,
+            let issue = current.issue, !issue.isEmpty {
+            throw AgentWorkflowError(issue)
+        }
         guard
             let current = latest.runs.first(where: { $0.id == runID }), current.status == .running,
             current.controlRevision == original.controlRevision,
@@ -1884,12 +3722,28 @@ package actor AgentWorkflowService {
             !latest.hasPendingFinalCompletion(for: active),
             current.finishRequest?.invocationID != active.id,
             current.loopExitRequest?.invocationID != active.id,
+            active.acceptanceDecision == nil,
             active.resultTurnID == expectedTurn.resultTurnID,
             active.resultTranscriptPath == expectedTurn.transcriptPath,
             activeReceipt?.completionHookStartedAt == expectedTurn.completionHookStartedAt,
             activeReceipt?.resumedHookStartedAt == expectedTurn.resumedHookStartedAt,
             activeReceipt?.completion == expectedTurn.completion,
             activeReceipt?.backgroundTurn == expectedTurn.backgroundTurn else {
+            if activityTrackers[active.id] != nil {
+                let bound = current.instance(for: active) ?? agent
+                do {
+                    try await reconcileActivityAfterConcurrentChange(
+                        runID: runID,
+                        invocationID: active.id,
+                        bound: bound,
+                        live: agent,
+                        configuration: await stallConfiguration(),
+                        timestamp: now()
+                    )
+                } catch {
+                    onFailure("Could not reconcile workflow activity after stale manual check-in: \(error.localizedDescription)")
+                }
+            }
             throw AgentWorkflowError("This step already progressed to a newer turn. Reload before checking progress.")
         }
         guard agent.readiness != .unavailable, agent.readiness != .awaitingHuman, agent.readiness != .draft else {
@@ -1904,7 +3758,7 @@ package actor AgentWorkflowService {
             max(1, Int((now().timeIntervalSince($0.lastProgressAt) / 60).rounded(.down)))
         }
         if agent.hostID != store.hostID {
-            guard let roomID = current.definition.roomID, let remotePeerClient else {
+            guard let roomID = current.effectiveRoomID, let remotePeerClient else {
                 throw AgentWorkflowError("Remote workflow control is unavailable on this Coordinator Host.")
             }
             let prompt = AgentWorkflowPrompt.progressCheckIn(
@@ -1914,32 +3768,48 @@ package actor AgentWorkflowService {
                 silenceMinutes: silenceMinutes,
                 isBackgroundWait: isBackgroundWait
             )
-            let rollbackBox = Mutex<AgentWorkflowExecution.CheckInRollback?>(nil)
-            _ = try await store.update(runID: runID) { execution in
-                let captured = try execution.beginCheckIn(
-                    invocationID: active.id,
-                    instance: agent,
-                    prompt: prompt,
-                    isAutomatic: false,
-                    maxAutomaticCheckIns: nil,
-                    now: now()
-                )
-                rollbackBox.withLock { $0 = captured }
-            }
+            let cachedHomes = await store.cachedHomeDirectories()
+            let localHome = directoryContext.hostHomeDirectory ?? cachedHomes.local ?? hostHomeDirectory()
+            let remoteHomes = cachedHomes.remote.merging(directoryContext.homeDirectoriesByHostID) { _, fresh in fresh }
+            let rollback = try await store.beginRemoteCheckIn(
+                runID: runID,
+                invocationID: active.id,
+                instance: agent,
+                prompt: prompt,
+                expectedTurn: expectedTurn,
+                now: now(),
+                hostHomeDirectory: localHome,
+                homeDirectoriesByHostID: remoteHomes
+            )
             do {
                 _ = try await remotePeerClient.controlInvocation(
                     agent.hostID,
                     roomID,
                     runID,
                     active.id,
-                    .checkIn(prompt: prompt)
+                    .checkIn(prompt: prompt, expectedWorkingDirectory: agent.workingDirectory)
                 )
+                do {
+                    _ = try await store.update(runID: runID) {
+                        try $0.confirmManualCheckInWritten(invocationID: active.id, rollback: rollback)
+                    }
+                } catch {
+                    onFailure("Could not save the confirmed manual check-in outcome: \(error.localizedDescription)")
+                    throw error
+                }
                 checkInFailures.removeValue(forKey: active.id)
                 incompleteTranscriptSnapshots.removeValue(forKey: active.id)
                 activityTrackers.removeValue(forKey: active.id)
             } catch let error as AgentWorkflowInputNotWritten {
-                if let rollback = rollbackBox.withLock({ $0 }) {
-                    _ = try? await store.update(runID: runID) { try $0.checkInNotWritten(invocationID: active.id, rollback: rollback) }
+                do {
+                    _ = try await store.update(runID: runID) {
+                        try $0.checkInNotWritten(invocationID: active.id, rollback: rollback)
+                    }
+                } catch let rollbackError {
+                    onFailure("Could not save the rolled-back workflow check-in state: \(rollbackError.localizedDescription)")
+                    throw AgentWorkflowError(
+                        "The remote progress check-in was rejected (\(error.localizedDescription)), and saving the rollback failed: \(rollbackError.localizedDescription)"
+                    )
                 }
                 throw error
             }
@@ -1963,7 +3833,19 @@ package actor AgentWorkflowService {
         case .stale:
             checkInFailures.removeValue(forKey: active.id)
             incompleteTranscriptSnapshots.removeValue(forKey: active.id)
-            activityTrackers.removeValue(forKey: active.id)
+            let bound = current.instance(for: active) ?? agent
+            do {
+                try await reconcileActivityAfterConcurrentChange(
+                    runID: runID,
+                    invocationID: active.id,
+                    bound: bound,
+                    live: agent,
+                    configuration: await stallConfiguration(),
+                    timestamp: now()
+                )
+            } catch {
+                onFailure("Could not reconcile workflow activity after stale manual check-in: \(error.localizedDescription)")
+            }
             throw AgentWorkflowError("This step already progressed to a newer turn. Reload before checking progress.")
         case .incompleteTranscript:
             throw AgentWorkflowError("The Agent's native transcript is incomplete. Check its terminal directly before checking progress.")
@@ -2031,12 +3913,14 @@ package actor AgentWorkflowService {
             if let backgroundRecovery {
                 let status = await backgroundRecovery.backgroundReplyStatus(for: call, in: current, receipt: receipt, turn: bgTurn, bound: original, archive: archive)
                 switch status {
-                case .provenSuperseded:
+                case .provenSuperseded,
+                     .unadoptableRequiresRetry:
                     allowSupersededBackgroundTurn = true
                 case .liveBackgroundWorkActive:
                     throw AgentWorkflowError("This step still has active background work in progress. Wait for it to finish or stop the background task before marking it for retry.")
                 case .verifiable,
                      .temporarilyUnreviewable,
+                     .inspectionUnavailable,
                      .unavailableOrIncomplete:
                     throw AgentWorkflowError("Review the saved background reply or wait for the original Agent process to become idle or exit before marking this step for retry.")
                 }
@@ -2045,15 +3929,16 @@ package actor AgentWorkflowService {
             }
         }
         if original.hostID != store.hostID {
-            if let roomID = current.definition.roomID, let remotePeerClient {
+            if let roomID = current.effectiveRoomID, let remotePeerClient {
                 if let remoteCatalog = try? await remotePeerClient.catalog(original.hostID, roomID, current.id) {
                     let scopedIDs = Set(current.instances.filter { $0.hostID == original.hostID }.map(\.agentID))
+                    let freshRemoteInstances = remoteCatalog.instances ?? []
                     let remoteInstances = (try? await store.reconcileRemote(
                         hostID: original.hostID,
                         roomID: roomID,
-                        instances: remoteCatalog.instances ?? [],
+                        instances: freshRemoteInstances,
                         scopedAgentIDs: scopedIDs
-                    )) ?? []
+                    )) ?? freshRemoteInstances
                     if
                         let live = remoteInstances.first(where: { $0.matchesBinding(original) || $0.matchesConversation(original) || ($0.agentID == original.agentID && $0.pluginID == original.pluginID) }),
                         live.capabilityIssue != nil || !AgentWorkflowResultRecovery.isIdleForOperatorAction(live.readiness) {
@@ -2089,7 +3974,14 @@ package actor AgentWorkflowService {
         )
     }
 
-    package func resume(runID: UUID, expectedRevision: Int, roundLimit: Int? = nil, authorizationExpiresAt: Date? = nil, automaticRetry: AgentWorkflowRetryPolicy.Candidate? = nil) async throws -> AgentWorkflowRun {
+    package func resume(
+        runID: UUID,
+        expectedRevision: Int,
+        roundLimit: Int? = nil,
+        authorizationExpiresAt: Date? = nil,
+        automaticRetry: AgentWorkflowRetryPolicy.Candidate? = nil,
+        reconstructedPendingRetries: [UUID: AgentWorkflowStore.ReconstructedPendingRetry] = [:]
+    ) async throws -> AgentWorkflowRun {
         let configuration = await retryConfiguration()
         guard
             var original = try await store.snapshot().runs.first(where: { $0.id == runID }),
@@ -2102,7 +3994,7 @@ package actor AgentWorkflowService {
             // so an offline, revoked, or conflicted remote Host keeps the Run paused safely, and
             // compensate by releasing any already-renewed Hosts if the Run became terminal concurrently.
             var attemptedRenewedHosts: [UUID] = []
-            if let roomID = original.definition.roomID {
+            if let roomID = original.effectiveRoomID {
                 let remoteAgentsByHost = Dictionary(
                     grouping: original.instances.filter { $0.hostID != store.hostID },
                     by: \.hostID
@@ -2155,23 +4047,9 @@ package actor AgentWorkflowService {
         guard original.authorizationExpiresAt > now() else {
             throw AgentWorkflowError("This workflow authorization has expired. Open the run and renew authorization before continuing.")
         }
-        if !original.instances.isEmpty || original.provisionedRoles?.isEmpty == false {
-            try await refreshInstancesCatalog()
-            if let roomID = original.definition.roomID, let remotePeerClient {
-                let remoteHostIDs = Set(original.instances.map(\.hostID).filter { $0 != store.hostID })
-                for remoteHostID in remoteHostIDs {
-                    if let remoteCatalog = try? await remotePeerClient.catalog(remoteHostID, roomID, original.id) {
-                        let scopedIDs = Set(original.instances.filter { $0.hostID == remoteHostID }.map(\.agentID))
-                        _ = try? await store.reconcileRemote(
-                            hostID: remoteHostID,
-                            roomID: roomID,
-                            instances: remoteCatalog.instances ?? [],
-                            scopedAgentIDs: scopedIDs
-                        )
-                    }
-                }
-            }
-        }
+        let directoryContext = try await refreshParticipatingDirectoryContext(for: original)
+        let resumeHomeDirectoriesByHostID = directoryContext.homeDirectoriesByHostID
+        let resumeSessionDirectories = directoryContext.sessionDirectories
         let initialArchive = try await store.snapshot()
         let hadBackgroundTurns = Set(
             original.invocations.compactMap { call in
@@ -2209,7 +4087,7 @@ package actor AgentWorkflowService {
         guard comparable == recovered, verified.invocations.map(\.id) == recovered.invocations.map(\.id) else {
             throw AgentWorkflowError("The workflow changed. Reload before continuing.")
         }
-        let instances = verified.definition.roomID != nil ? preflight.allInstances : preflight.instances
+        let instances = verified.isCrossHost ? preflight.allInstances : preflight.instances
         var reboundInterrupted: [UUID: AgentWorkflowInstance] = [:]
         for call in verified.invocations where call.round == verified.round && call.status == .running && call.interruptedTurnID != nil {
             guard call.interruptionContinued != true || call.stepTurn?.stopped == true else { continue }
@@ -2292,6 +4170,8 @@ package actor AgentWorkflowService {
                 )
             case .verifiable:
                 throw AgentWorkflowError("\(name): The original background task has no verified completion. Open this run's details to review its saved reply. Nothing was resent.")
+            case .unadoptableRequiresRetry:
+                throw AgentWorkflowError("\(name): This acceptance verification step stopped without a verified pass or return-to-loop decision, so its saved reply cannot be adopted. Mark this step for retry to rerun verification, or inspect its terminal; nothing was resent.")
             case .temporarilyUnreviewable:
                 let owner = receipt.resolvedCompletionEvidence(for: turn)?.writer ?? bound
                 let processesExited = backgroundRecovery.originalProcessHasExited(bound) && backgroundRecovery.originalProcessHasExited(owner)
@@ -2302,7 +4182,8 @@ package actor AgentWorkflowService {
                     throw AgentWorkflowError("\(name): The original background task has no verified completion. Restore the original conversation in its Agent tab before reviewing its saved reply. Nothing was resent.")
                 }
                 throw AgentWorkflowError("\(name): The original background task has no verified completion and its saved reply is not ready to review yet. Wait for the Agent to become idle or check its terminal. Nothing was resent.")
-            case .unavailableOrIncomplete,
+            case .inspectionUnavailable,
+                 .unavailableOrIncomplete,
                  .provenSuperseded:
                 throw AgentWorkflowError("\(name): The original background task has no verified completion and its saved reply could not be verified against the native transcript. Check its terminal before continuing; nothing was resent.")
             }
@@ -2315,7 +4196,11 @@ package actor AgentWorkflowService {
             retry: automaticRetry,
             reboundInterrupted: reboundInterrupted,
             resumedBackgroundMonitoring: resumedBackgroundMonitoring,
-            originalProcessHasExited: backgroundRecovery?.originalProcessHasExited ?? { _ in false }
+            reconstructedPendingRetries: reconstructedPendingRetries,
+            originalProcessHasExited: backgroundRecovery?.originalProcessHasExited ?? { _ in false },
+            hostHomeDirectory: hostHomeDirectory(),
+            homeDirectoriesByHostID: resumeHomeDirectoriesByHostID,
+            sessionDirectories: resumeSessionDirectories
         )
         guard run.status != .paused else { return run }
         do {
@@ -2341,8 +4226,9 @@ package actor AgentWorkflowService {
             var attemptedTurn = turn
             var agentName = instance.displayName
             do {
+                let continuationDirContext = try await refreshParticipatingDirectoryContext(for: run)
                 let latest = try await store.snapshot()
-                let latestPool = run.definition.roomID != nil ? latest.allInstances : latest.instances
+                let latestPool = run.isCrossHost ? latest.allInstances : latest.instances
                 guard
                     let current = latest.runs.first(where: { $0.id == runID }), current.status == .running,
                     current.controlRevision == run.controlRevision,
@@ -2355,7 +4241,7 @@ package actor AgentWorkflowService {
                 attemptedTurn = turn
                 agentName = agent.displayName
                 if agent.hostID != store.hostID {
-                    try await sendRemoteRemindStep(run: current, invocation: call, agent: agent)
+                    try await sendRemoteRemindStep(run: current, invocation: call, agent: agent, directoryContext: continuationDirContext)
                 } else {
                     try await resumeStep(call, agent)
                 }
@@ -2390,7 +4276,7 @@ package actor AgentWorkflowService {
                 liveInstances.append(contentsOf: observations.map { $0.instance(hostID: store.hostID, id: UUID()) })
             }
         }
-        if let roomID = run.definition.roomID, let remotePeerClient {
+        if let roomID = run.effectiveRoomID, let remotePeerClient {
             let remoteHostIDs = Set(pending.values.compactMap { role -> UUID? in
                 let targetHostID = role.hostID ?? store.hostID
                 return targetHostID == store.hostID ? nil : targetHostID
@@ -2601,11 +4487,16 @@ package actor AgentWorkflowService {
 
     package func shutdown() async {
         monitoring?.cancel()
-        refreshing?.cancel()
+        refreshing?.task.cancel()
         retryWaits.removeAll()
         await monitoring?.value
         monitoring = nil
-        _ = try? await refreshing?.value
+        _ = try? await refreshing?.task.value
+        do {
+            try await store.flushPendingHumanEdits()
+        } catch {
+            reportMonitorFailure("Could not save workflow human-edit protection before shutdown: \(error.localizedDescription)")
+        }
         await store.shutdownAttachmentUploads()
     }
 }

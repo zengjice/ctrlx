@@ -11,7 +11,7 @@ struct FileBrowserMarkdownDocument {
         guard
             let root = info.markdownImageRoot, root.hasPrefix("/"),
             let document = info.canonicalPath, Self.contains(document, in: root) else {
-            throw FileBrowserError.message("The Host could not verify this document's image directory. Update or reconnect the Host and refresh.")
+            throw FileBrowserError.message("The Host could not verify this document's image folder. Update or reconnect the Host and refresh.")
         }
         let prefix = root == "/" ? root : root + "/"
         let relative = String(document.dropFirst(prefix.count))

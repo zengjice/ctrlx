@@ -122,7 +122,7 @@ public extension RoomNotesAccess {
                     reply = try await send(.read(offset: data.count, revision: chunk.revision), nil)
                 }
             }
-            throw RoomNotesWire.Failure("The Host did not return Room notes.")
+            throw RoomNotesWire.Failure("The Host did not return notes.")
         }
         let extractWriteReply: (RoomNotesReply, Bool, String) throws -> RoomNotesChunk? = { reply, allowCatalog, failure in
             switch reply {
@@ -143,23 +143,23 @@ public extension RoomNotesAccess {
                 return reply
             }
             if case .setStatus = operation, !supportsStatus() {
-                throw RoomNotesWire.Failure("Update the Host Mac to use pending acceptance for Room notes.")
+                throw RoomNotesWire.Failure("Update the Host Mac to use pending acceptance for notes.")
             }
             if case .setReminderDate = operation, !supportsDates() {
-                throw RoomNotesWire.Failure("Update the Host Mac to set Room note reminder dates.")
+                throw RoomNotesWire.Failure("Update the Host Mac to set note reminder dates.")
             }
             if case .setPinned = operation, !supportsPinning() {
-                throw RoomNotesWire.Failure("Update the Host Mac to pin Room notes.")
+                throw RoomNotesWire.Failure("Update the Host Mac to pin notes.")
             }
             if case .setCompleted = operation, !supportsCompletion() {
-                throw RoomNotesWire.Failure("Update the Host Mac to complete Room notes.")
+                throw RoomNotesWire.Failure("Update the Host Mac to complete notes.")
             }
             switch operation {
             case .list,
                  .pinPromotionSource,
                  .unpinPromotionSource: return nil
             case .saveContent:
-                guard supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
+                guard supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in notes.") }
                 let incremental = supportsSync()
                 let data = try await RoomNotesCoding.encodeWrite(operation, incremental: incremental)
                 guard data.count <= RoomNotesWire.maximumContentWriteBytes else { throw RoomNotesWire.Failure("This note is too large to save. Its draft has been kept.") }
@@ -186,7 +186,7 @@ public extension RoomNotesAccess {
                     throw RoomNotesWire.Failure("Update the Host Mac to import notes pending acceptance. Local notes have been kept.")
                 }
                 guard supportsPinning() || notes.allSatisfy({ $0.pinnedAt == nil }) else {
-                    throw RoomNotesWire.Failure("Update the Host Mac to import pinned Room notes. Local notes have been kept.")
+                    throw RoomNotesWire.Failure("Update the Host Mac to import pinned notes. Local notes have been kept.")
                 }
                 let data = try await RoomNotesCoding.encodeImport(notes)
                 let transferID = UUID()
@@ -347,7 +347,7 @@ public extension ViewerRelayClient {
             }
             let response = try await self.sendCommand(request, paneId: "", timeout: timeout).get()
             guard response.success, let reply = response.roomNotes else {
-                throw ViewerRelayClientError.commandFailed(response.error ?? "The Host did not return Room notes.")
+                throw ViewerRelayClientError.commandFailed(response.error ?? "The Host did not return notes.")
             }
             return reply
         }

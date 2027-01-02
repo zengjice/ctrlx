@@ -29,12 +29,43 @@ enum IOSTopLevelTabID: Codable, Hashable, Sendable {
 @MainActor
 extension IOSPaneLinkedTabs {
     func topLevel(stored: [IOSTopLevelTabID]) -> [IOSTopLevelTabID] {
-        PaneLinkedTabs.ordered(windows.map(IOSTopLevelTabID.init(window:)) + items.filter { sourcePaneID($0) == nil }.map(IOSTopLevelTabID.resource), stored: stored)
+        PaneLinkedTabs.ordered(windows.map(IOSTopLevelTabID.init(window:)), stored: stored)
+    }
+
+    /// Picks the first visible resource tab for a resource-only Folder (0 terminal windows),
+    /// respecting shared layout order when available and falling back to canonical
+    /// `Files → Browser → Simulator` order otherwise.
+    func firstResourceSelection(layout: RoomTabLayout?, topLevelOrder: [IOSTopLevelTabID]) -> PaneLinkedTabID? {
+        if let layout {
+            for tab in sharedEntries(layout, topLevelOrder: topLevelOrder).flatMap(\.tabs) {
+                if let resource = items.first(where: { $0.roomTabID == tab }) {
+                    return resource
+                }
+            }
+        }
+        return resourceGroups.first?.items.first
+    }
+
+    /// Keeps `current` if it is still open in a 0-terminal resource-only Folder;
+    /// otherwise selects the first visible resource tab (e.g. after the active resource
+    /// is closed by another device). Returns `nil` when terminals exist or a new
+    /// terminal/Agent creation flow is in flight.
+    func reconciledResourceOnlySelection(
+        current: PaneLinkedTabID?,
+        layout: RoomTabLayout?,
+        topLevelOrder: [IOSTopLevelTabID],
+        isCreatingTerminal: Bool = false
+    ) -> PaneLinkedTabID? {
+        guard windows.isEmpty, !isCreatingTerminal else { return nil }
+        if let current, items.contains(current) {
+            return current
+        }
+        return firstResourceSelection(layout: layout, topLevelOrder: topLevelOrder)
     }
 
     func initialSharedOrder(topLevelOrder: [IOSTopLevelTabID]) -> [RoomTabID] {
         let order = topLevel(stored: topLevelOrder).compactMap(\.roomTabID)
-            + groups.filter { $0.id != nil }.flatMap(\.items).map(\.roomTabID)
+            + resourceGroups.flatMap(\.items).map(\.roomTabID)
         return order.filter { !isPrivateFile($0) }
     }
 
@@ -71,6 +102,21 @@ extension IOSPaneLinkedTabs {
         var reordered = current
         reordered.move(fromOffsets: offsets, toOffset: destination)
         return mergingTopLevelOrder(reordered, into: current, stored: stored)
+    }
+
+    func movingTopLevelResources(_ offsets: IndexSet, to destination: Int, stored: [IOSTopLevelTabID]) -> [IOSTopLevelTabID] {
+        let current = PaneLinkedTabs.ordered(
+            windows.map(IOSTopLevelTabID.init(window:)) + items.map(IOSTopLevelTabID.resource),
+            stored: stored
+        )
+        var resources = current.filter {
+            if case .resource = $0 {
+                return true
+            }
+            return false
+        }
+        resources.move(fromOffsets: offsets, toOffset: destination)
+        return mergingTopLevelOrder(resources, into: current, stored: stored)
     }
 
     func topLevelOrder(for order: [RoomTabID], stored: [IOSTopLevelTabID]) -> [IOSTopLevelTabID] {

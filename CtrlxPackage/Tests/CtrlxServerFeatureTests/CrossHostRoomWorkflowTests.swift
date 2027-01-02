@@ -1,5 +1,6 @@
 @testable import CtrlxCore
 import AppKit
+import CodexPluginCore
 import CryptoKit
 import CSQLite
 import CtrlxCommon
@@ -153,10 +154,13 @@ struct CrossHostRoomWorkflowTests {
         let savedSingle = try await service.handle(
             ManageAgentWorkflows(.save(singleDef, expectedRevision: nil), expectedHostID: hostID, roomWorkflowVersion: nil)
         )
-        #expect(savedSingle.definition?.roomID == nil)
+        #expect(savedSingle.definition?.legacyRoomID == nil)
 
-        // 2. Legacy client cannot save a Project-bound workflow.
-        let projectDef = AgentWorkflowDefinition(
+        // 2. D1: Configurations do not own Rooms and cannot save cross-Host bindings (even with roomWorkflowVersion).
+        let remoteHostID = UUID()
+        let singleRoleID = try #require(singleNode.agentInstanceID)
+        let remoteAgentID = AgentID(hostID: remoteHostID, paneID: UUID())
+        var crossSaveDef = AgentWorkflowDefinition(
             id: UUID(),
             name: "Cross Host",
             hostID: hostID,
@@ -164,49 +168,93 @@ struct CrossHostRoomWorkflowTests {
             edges: [],
             entryNodeID: singleNode.id,
             initialInput: .init(text: "Go"),
-            roomID: projectID
+            participants: [.init(agentInstanceID: singleRoleID, name: "Solo")]
         )
+        crossSaveDef.usesRoles = true
+        crossSaveDef.agentTargets = [
+            singleRoleID: AgentWorkflowTarget(
+                hostID: remoteHostID,
+                windowID: UUID(),
+                paneID: remoteAgentID.paneID
+            ),
+        ]
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await service.handle(
-                ManageAgentWorkflows(.save(projectDef, expectedRevision: nil), expectedHostID: hostID, roomWorkflowVersion: nil)
+                ManageAgentWorkflows(.save(crossSaveDef, expectedRevision: nil), expectedHostID: hostID, roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion)
             )
         }
 
-        // 3. Updated client (roomWorkflowVersion == 1) saves it, then legacy client cannot edit, start, or delete it.
-        let savedProject = try #require(
+        // 3. Updated client starts a single-Host Room Run (visible to legacy v16) and a cross-Host Room Run (gated from legacy v16).
+        let savedDef = try #require(savedSingle.definition)
+        let singleRoomRun = try #require(
             try await service.handle(
                 ManageAgentWorkflows(
-                    .save(projectDef, expectedRevision: nil),
+                    .start(
+                        definitionID: savedDef.id,
+                        expectedRevision: savedDef.revision,
+                        requestID: UUID(),
+                        authorizationExpiresAt: now.addingTimeInterval(3_600),
+                        startRoomID: projectID
+                    ),
                     expectedHostID: hostID,
                     roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
                 )
-            ).definition
+            ).run
         )
-        #expect(savedProject.roomID == projectID)
+        #expect(singleRoomRun.summary.roomID == projectID)
+        #expect(singleRoomRun.summary.isCrossHost != true)
+        // Single-Host Room Run stays readable by legacy v16 clients!
+        let legacySingleRead = try await service.handle(
+            ManageAgentWorkflows(.run(singleRoomRun.summary.id), expectedHostID: hostID, roomWorkflowVersion: nil)
+        )
+        #expect(legacySingleRead.run?.summary.id == singleRoomRun.summary.id)
 
+        // End single-Host run, then start a genuinely cross-Host Run on the same Room-agnostic definition.
+        _ = try await service.end(runID: singleRoomRun.summary.id, expectedRevision: singleRoomRun.summary.revision)
+        let remoteObs = makeObservation(pid: 99, runtimeID: "rt-rem", paneID: "%9", paneUUID: remoteAgentID.paneID, displayName: "Remote B", workingDirectory: "/work/b")
+        let remoteInst = remoteObs.instance(hostID: remoteHostID, id: UUID())
+        var roleDef = AgentWorkflowDefinition(
+            id: UUID(),
+            name: "Role Flow",
+            hostID: hostID,
+            nodes: [AgentWorkflowNode(name: "Run", agentInstanceID: singleRoleID, input: .init(text: "Go"))],
+            edges: [],
+            entryNodeID: UUID(),
+            participants: [.init(agentInstanceID: singleRoleID, name: "Worker")]
+        )
+        roleDef.entryNodeID = roleDef.nodes[0].id
+        roleDef.usesRoles = true
+        let savedRoleDef = try await store.saveDefinition(roleDef, expectedRevision: nil)
+        _ = try await store.reconcileRemote(hostID: remoteHostID, roomID: projectID, instances: [remoteInst])
+        let crossRun = try await store.start(
+            definitionID: savedRoleDef.id,
+            expectedRevision: savedRoleDef.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [singleRoleID: remoteInst.target],
+            startRoomID: projectID
+        )
+        #expect(crossRun.isCrossHost)
+        // Legacy v16 client MUST be blocked from inspecting or controlling the cross-Host Run!
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await service.handle(
-                ManageAgentWorkflows(
-                    .start(
-                        definitionID: savedProject.id,
-                        expectedRevision: savedProject.revision,
-                        requestID: UUID(),
-                        authorizationExpiresAt: now.addingTimeInterval(3_600)
-                    ),
-                    expectedHostID: hostID,
-                    roomWorkflowVersion: nil
-                )
+                ManageAgentWorkflows(.run(crossRun.id), expectedHostID: hostID, roomWorkflowVersion: nil)
             )
         }
         await #expect(throws: AgentWorkflowError.self) {
             _ = try await service.handle(
-                ManageAgentWorkflows(
-                    .deleteDefinition(savedProject.id, expectedRevision: savedProject.revision),
-                    expectedHostID: hostID,
-                    roomWorkflowVersion: nil
-                )
+                ManageAgentWorkflows(.pause(crossRun.id, expectedRevision: crossRun.revision), expectedHostID: hostID, roomWorkflowVersion: nil)
             )
         }
+        let legacyRuns = try await service.handle(
+            ManageAgentWorkflows(.runs(offset: 0), expectedHostID: hostID, roomWorkflowVersion: nil)
+        )
+        #expect(legacyRuns.runs?.items.contains { $0.id == crossRun.id } == false)
+        let modernRuns = try await service.handle(
+            ManageAgentWorkflows(.runs(offset: 0), expectedHostID: hostID, roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion)
+        )
+        #expect(modernRuns.runs?.items.contains { $0.id == crossRun.id && $0.isCrossHost == true } == true)
     }
 
     @Test
@@ -274,8 +322,7 @@ struct CrossHostRoomWorkflowTests {
             participants: [
                 AgentWorkflowParticipant(agentInstanceID: roleA, name: "Dev"),
                 AgentWorkflowParticipant(agentInstanceID: roleB, name: "Rev"),
-            ],
-            roomID: projectID
+            ]
         )
         crossDef.template = .init(scenarioID: "review-loop", version: 1)
         crossDef.usesRoles = true
@@ -285,11 +332,11 @@ struct CrossHostRoomWorkflowTests {
             instances: [instA1, instB1],
             homeDirectoriesByHostID: [hostA: "/Users/alice", hostB: "/Users/bob"]
         )
-        #expect(!crossResult.requiresConfirmation)
+        #expect(!crossResult.blocksStart)
         #expect(!crossResult.hasCrossRoleMismatch)
         #expect(crossResult.roles.filter(\.differsFromPeers).isEmpty)
 
-        // Two roles on Host A in different directories -> MUST require confirmation
+        // Two roles on Host A in different directories -> MUST block start
         let n3 = AgentWorkflowNode(name: "Dev2", agentInstanceID: roleA2)
         var sameHostDef = AgentWorkflowDefinition(
             name: "SameHostMismatch",
@@ -305,8 +352,7 @@ struct CrossHostRoomWorkflowTests {
                 AgentWorkflowParticipant(agentInstanceID: roleA, name: "Dev"),
                 AgentWorkflowParticipant(agentInstanceID: roleA2, name: "Dev2"),
                 AgentWorkflowParticipant(agentInstanceID: roleB, name: "Rev"),
-            ],
-            roomID: projectID
+            ]
         )
         sameHostDef.template = .init(scenarioID: "review-loop", version: 1)
         sameHostDef.usesRoles = true
@@ -317,11 +363,12 @@ struct CrossHostRoomWorkflowTests {
             homeDirectoriesByHostID: [hostA: "/Users/alice", hostB: "/Users/bob"]
         )
         let mismatchedRoleIDs = Set(mismatchResult.roles.filter(\.differsFromPeers).map(\.roleID))
-        #expect(mismatchResult.requiresConfirmation)
+        #expect(mismatchResult.blocksStart)
         #expect(mismatchResult.hasCrossRoleMismatch)
         #expect(mismatchedRoleIDs.contains(roleA))
         #expect(mismatchedRoleIDs.contains(roleA2))
         #expect(!mismatchedRoleIDs.contains(roleB))
+        _ = projectID
     }
 
     @Test
@@ -501,11 +548,9 @@ struct CrossHostRoomWorkflowTests {
             participants: [
                 AgentWorkflowParticipant(agentInstanceID: roleA, name: "Dev A"),
                 AgentWorkflowParticipant(agentInstanceID: roleB, name: "Rev B"),
-            ],
-            roomID: projectID
+            ]
         )
         def.usesRoles = true
-        def.agentTargets = [roleA: instA.target, roleB: instB.target]
         let savedDef = try #require(
             try await serviceA.handle(
                 ManageAgentWorkflows(.save(def, expectedRevision: nil), expectedHostID: hostA, roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion)
@@ -521,7 +566,9 @@ struct CrossHostRoomWorkflowTests {
                         definitionID: savedDef.id,
                         expectedRevision: savedDef.revision,
                         requestID: runID,
-                        authorizationExpiresAt: now.addingTimeInterval(3_600)
+                        authorizationExpiresAt: now.addingTimeInterval(3_600),
+                        roleBindings: [roleA: instA.target, roleB: instB.target],
+                        startRoomID: projectID
                     ),
                     expectedHostID: hostA,
                     roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
@@ -566,7 +613,8 @@ struct CrossHostRoomWorkflowTests {
                 definitionID: savedDef.id,
                 expectedRevision: savedDef.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
         }
 
@@ -725,18 +773,18 @@ struct CrossHostRoomWorkflowTests {
             edges: [.init(source: nB.id, target: nC.id)],
             entryNodeID: nB.id,
             initialInput: .init(text: "Run"),
-            participants: [.init(agentInstanceID: roleB, name: "B"), .init(agentInstanceID: roleC, name: "C")],
-            roomID: projectID
+            participants: [.init(agentInstanceID: roleB, name: "B"), .init(agentInstanceID: roleC, name: "C")]
         )
         rollbackDef.usesRoles = true
-        rollbackDef.agentTargets = [roleB: instB.target, roleC: instC.target]
         let def = try await serviceA.save(rollbackDef, expectedRevision: nil)
         await #expect(throws: AgentWorkflowStartRejection.self) {
             _ = try await serviceA.start(
                 definitionID: def.id,
                 expectedRevision: def.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                roleBindings: [roleB: instB.target, roleC: instC.target],
+                startRoomID: projectID
             )
         }
         // Host B's reservation MUST have been rolled back!
@@ -985,7 +1033,8 @@ struct CrossHostRoomWorkflowTests {
                 expectedRevision: def.revision,
                 requestID: UUID(),
                 now: now,
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
         }
 
@@ -996,7 +1045,8 @@ struct CrossHostRoomWorkflowTests {
             expectedRevision: def.revision,
             requestID: UUID(),
             now: now,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         await #expect(throws: AgentWorkflowStartRejection.self) {
             _ = try await delegatedB.reserve(
@@ -1128,8 +1178,13 @@ struct CrossHostRoomWorkflowTests {
         let submittedImageCount = LockIsolated(0)
         let configuredModels = LockIsolated<[AgentModelSelection]>([])
         let controlPromptCount = LockIsolated(0)
+        let submittedDirs = LockIsolated<[String]>([])
+        let dropControlReplyOnce = LockIsolated(false)
+        let clock = LockIsolated(now)
         let releaseShouldFailOnce = LockIsolated(true)
         let provisionedBindIDs = LockIsolated<[UUID]>([])
+        let liveBPDirBox = LockIsolated(instBP.workingDirectory)
+        let inspectBPDirOverrideBox = LockIsolated<String?>(nil)
 
         let callerA = DelegatedWorkflowCaller(pairID: "pair-A", publicKey: "key-A", keyID: "kid-A")
         let runtimeB = AgentWorkflowDelegatedRuntime(
@@ -1144,9 +1199,25 @@ struct CrossHostRoomWorkflowTests {
                 provisionedBindIDs.withValue { $0.append(pid) }
             },
             localOccupiedAgents: { [] },
-            refreshCatalog: { [instBP, instBQ] },
-            inspectInput: { $0 },
-            inspectForFollowUp: { $0 },
+            refreshCatalog: {
+                var liveBP = instBP
+                liveBP.workingDirectory = liveBPDirBox.value
+                return [liveBP, instBQ]
+            },
+            inspectInput: { input in
+                var inspected = input
+                if inspected.agentID == instBP.agentID {
+                    inspected.workingDirectory = inspectBPDirOverrideBox.value ?? liveBPDirBox.value
+                }
+                return inspected
+            },
+            inspectForFollowUp: { input in
+                var inspected = input
+                if inspected.agentID == instBP.agentID {
+                    inspected.workingDirectory = inspectBPDirOverrideBox.value ?? liveBPDirBox.value
+                }
+                return inspected
+            },
             loadModels: { inst, _ in
                 AgentModelSnapshot(
                     runtimeID: inst.processRuntimeID,
@@ -1159,8 +1230,9 @@ struct CrossHostRoomWorkflowTests {
             configureModel: { _, selection, _ in
                 configuredModels.withValue { $0.append(selection) }
             },
-            submit: { _, file, images, beforeWrite, _ in
+            submit: { live, file, images, beforeWrite, _ in
                 try beforeWrite { }
+                submittedDirs.withValue { $0.append(live.workingDirectory) }
                 let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
                 if text.contains("complete-step") || text.contains("progress") || text.contains("Continue") {
                     controlPromptCount.withValue { $0 += 1 }
@@ -1174,14 +1246,14 @@ struct CrossHostRoomWorkflowTests {
                 return AgentWorkflowProvisionedResult(instance: instBP, launchedModelSelection: nil)
             },
             verifyReplyOverride: { event, _ in event.text },
-            now: { now }
+            now: { clock.value }
         )
         let agentServiceB = AgentWorkflowAgentService(
             store: storeB,
             delegatedStore: delegatedB,
             inspect: { _ in instBP },
             synchronizeEvents: { _ in },
-            now: { now }
+            now: { clock.value }
         )
 
         // #6: Remote `.provisionRole` succeeds, reserves agent, and binds member to Project P
@@ -1257,7 +1329,34 @@ struct CrossHostRoomWorkflowTests {
                 try #require(try await runtimeB.handle(.invocationResultText(runID: runID, invocationID: invID, offset: offset), caller: callerA).resultText)
             },
             controlInvocation: { _, pid, runID, invID, action in
-                try #require(try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA).invocation)
+                // Round 8 #1: Route through production-equivalent `CommandResponseMessage` JSON
+                // encode/decode (`AppCoordinator.swift` + `AppCoordinator+RoomWorkflows.swift`) so
+                // thrown Swift error types are flattened while structured `inputNotWrittenReason`
+                // survives wire serialization.
+                let wireMessage: CommandResponseMessage
+                do {
+                    if dropControlReplyOnce.withValue({ flag -> Bool in
+                        if flag {
+                            flag = false
+                            return true
+                        }
+                        return false
+                    }) {
+                        _ = try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA)
+                        throw AgentWorkflowError("Simulated disconnect after Participant Host wrote follow-up.")
+                    }
+                    let remote = try await runtimeB.handle(.controlInvocation(roomID: pid, runID: runID, invocationID: invID, action: action), caller: callerA)
+                    var workflow = AgentWorkflowResponse(hostID: hostB)
+                    workflow.remoteWorkflow = remote
+                    wireMessage = CommandResponseMessage(commandId: UUID(), success: true, agentWorkflow: workflow)
+                } catch {
+                    wireMessage = .failure(for: UUID(), error: error.localizedDescription)
+                }
+                let decoded = try JSONDecoder().decode(CommandResponseMessage.self, from: JSONEncoder().encode(wireMessage))
+                guard decoded.success, let workflow = decoded.agentWorkflow, let remote = workflow.remoteWorkflow else {
+                    throw AgentWorkflowError(decoded.error ?? "Participant Host rejected the delegated workflow request.")
+                }
+                return try RemoteAgentWorkflowTransport.decodeControlInvocationResponse(remote)
             },
             provisionRole: { _, req in
                 let res = try await runtimeB.handle(.provisionRole(req), caller: callerA)
@@ -1278,7 +1377,7 @@ struct CrossHostRoomWorkflowTests {
                 write: { inv, inst in await submissionsA.record(agentID: inst.agentID, text: inv.delivery.input.text) }
             ),
             remote: peerClientA,
-            now: { now }
+            now: { clock.value }
         )
         let runnerA = AgentWorkflowRunner(store: storeA, transport: composedA, now: { now }, onFailure: { Issue.record("\($0)") })
         let serviceA = AgentWorkflowService(
@@ -1305,7 +1404,7 @@ struct CrossHostRoomWorkflowTests {
                     ]
                 )
             },
-            now: { now }
+            now: { clock.value }
         )
 
         // #14: `save` rejects binding an Agent from Project Q inside a Project P workflow!
@@ -1325,8 +1424,7 @@ struct CrossHostRoomWorkflowTests {
             nodes: [stepB, stepA],
             edges: [AgentWorkflowEdge(source: stepB.id, target: stepA.id)],
             entryNodeID: stepB.id,
-            participants: [.init(agentInstanceID: roleB, name: "B"), .init(agentInstanceID: roleA, name: "A")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "B"), .init(agentInstanceID: roleA, name: "A")]
         )
         badSaveDef.usesRoles = true
         badSaveDef.agentTargets = [roleB: instBQ.target, roleA: instA.target]
@@ -1337,7 +1435,7 @@ struct CrossHostRoomWorkflowTests {
         // #15: Starting with a moved-out Agent returns structured `startRejection`, NOT generic error!
         var goodDef = badSaveDef
         goodDef.name = "B to A Multi-turn"
-        goodDef.agentTargets = [roleB: instBP.target, roleA: instA.target]
+        goodDef.agentTargets = [roleA: instA.target]
         let savedDef = try await serviceA.save(goodDef, expectedRevision: nil)
 
         let rejectStartResp = try await serviceA.handle(
@@ -1347,7 +1445,8 @@ struct CrossHostRoomWorkflowTests {
                     expectedRevision: savedDef.revision,
                     requestID: UUID(),
                     authorizationExpiresAt: now.addingTimeInterval(3_600),
-                    roleBindings: [roleB: instBQ.target, roleA: instA.target]
+                    roleBindings: [roleB: instBQ.target, roleA: instA.target],
+                    startRoomID: projectP
                 ),
                 expectedHostID: hostA,
                 roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion
@@ -1361,7 +1460,9 @@ struct CrossHostRoomWorkflowTests {
             definitionID: savedDef.id,
             expectedRevision: savedDef.revision,
             requestID: runID,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [roleB: instBP.target, roleA: instA.target],
+            startRoomID: projectP
         )
 
         // #9: Refreshing Project Q's catalog on Host B MUST NOT wipe Project P's running remote Agent!
@@ -1397,6 +1498,52 @@ struct CrossHostRoomWorkflowTests {
         )
         #expect(attResp.error == nil)
 
+        // Round 7 & 8 #1: Host B's sole role legitimately `cd`s `/work/bp` -> `/work/bp-switched` while T1 is running.
+        // Over the production-equivalent `CommandResponseMessage` wire path:
+        // 1. Final inspect drift MUST block remote `checkInStep` (0 writes) AND roll back check-in state so immediate retry succeeds.
+        // 2. A dropped reply after Host B writes MUST NOT roll back `checkInPending`, blocking blind duplicate resends.
+        try await serviceA.reconcileRemoteRuns()
+        liveBPDirBox.setValue("/work/bp-switched")
+        let beforeCheckInCount = controlPromptCount.value
+        #expect(submittedDirs.value == ["/work/bp"])
+        let runDuringT1 = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
+        inspectBPDirOverrideBox.setValue("/work/bp-drifted-at-checkin")
+        await #expect(throws: AgentWorkflowInputNotWritten.self) {
+            _ = try await serviceA.checkInStep(runID: runID, invocationID: callB.id, expectedRevision: runDuringT1.revision)
+        }
+        #expect(controlPromptCount.value == beforeCheckInCount)
+        #expect(submittedDirs.value == ["/work/bp"])
+        let runAfterDriftedCheckIn = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
+        let callAfterDriftedCheckIn = try #require(runAfterDriftedCheckIn.invocations.first { $0.id == callB.id })
+        #expect(callAfterDriftedCheckIn.checkInPending != true)
+        #expect(callAfterDriftedCheckIn.pendingCheckInPrompt == nil)
+        #expect((callAfterDriftedCheckIn.checkInCount ?? 0) == 0)
+
+        inspectBPDirOverrideBox.setValue(nil)
+        _ = try await serviceA.checkInStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterDriftedCheckIn.revision)
+        #expect(controlPromptCount.value == beforeCheckInCount + 1)
+        #expect(submittedDirs.value == ["/work/bp", "/work/bp-switched"])
+
+        // Advance past the 30s manual check-in throttle and drop the wire reply after Host B writes:
+        // Coordinator A receives a plain `AgentWorkflowError` and MUST keep `checkInPending == true`
+        // so an immediate duplicate check-in is blocked with 0 extra writes.
+        clock.withValue { $0 = $0.addingTimeInterval(60) }
+        dropControlReplyOnce.setValue(true)
+        let runBeforeDroppedCheckIn = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.checkInStep(runID: runID, invocationID: callB.id, expectedRevision: runBeforeDroppedCheckIn.revision)
+        }
+        #expect(controlPromptCount.value == beforeCheckInCount + 2)
+        #expect(submittedDirs.value == ["/work/bp", "/work/bp-switched", "/work/bp-switched"])
+        let runAfterDroppedCheckIn = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
+        let callAfterDroppedCheckIn = try #require(runAfterDroppedCheckIn.invocations.first { $0.id == callB.id })
+        #expect(callAfterDroppedCheckIn.checkInPending == true)
+        #expect(callAfterDroppedCheckIn.checkInCount == 2)
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.checkInStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterDroppedCheckIn.revision)
+        }
+        #expect(controlPromptCount.value == beforeCheckInCount + 2)
+
         // #5: T1 stops WITHOUT complete-step -> Coordinator reconciles stopped T1 -> `remindStep` sends remote controlInvocation!
         #expect(await runtimeB.receivePluginEvent(
             PluginEvent(
@@ -1418,10 +1565,25 @@ struct CrossHostRoomWorkflowTests {
         let runAfterSecondT1Stop = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
         #expect(runAfterSecondT1Stop.revision == revAfterFirstT1Stop)
 
-        _ = try await serviceA.remindStep(runID: runID, invocationID: callB.id, expectedRevision: revAfterFirstT1Stop)
-        #expect(controlPromptCount.value >= 1)
+        // Round 7 & 8 #1: Final inspect drift blocks remote `remindStep` (0 writes) AND rolls back
+        // `continuationTurnID` over the real wire path; aligned inspect at `/work/bp-switched` succeeds!
+        inspectBPDirOverrideBox.setValue("/work/bp-drifted-at-remind")
+        await #expect(throws: AgentWorkflowInputNotWritten.self) {
+            _ = try await serviceA.remindStep(runID: runID, invocationID: callB.id, expectedRevision: revAfterFirstT1Stop)
+        }
+        #expect(controlPromptCount.value == beforeCheckInCount + 2)
+        #expect(submittedDirs.value == ["/work/bp", "/work/bp-switched", "/work/bp-switched"])
+        let runAfterDriftedRemind = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
+        #expect(runAfterDriftedRemind.invocations.first(where: { $0.id == callB.id })?.continuationTurnID == nil)
 
-        // T2 submitted -> complete-step -> T2 Stop -> Coordinator reconciles T2 and advances to local Step A (#5)!
+        inspectBPDirOverrideBox.setValue(nil)
+        _ = try await serviceA.remindStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterDriftedRemind.revision)
+        #expect(controlPromptCount.value == beforeCheckInCount + 3)
+        #expect(submittedDirs.value == ["/work/bp", "/work/bp-switched", "/work/bp-switched", "/work/bp-switched"])
+
+        // Round 8 #1: T2 stops WITHOUT complete-step, then remote `remindStep` writes on Host B
+        // and drops its reply over the wire: `continuationTurnID` MUST stay `"T2"` so a duplicate
+        // reminder is blocked with 0 extra writes.
         #expect(await runtimeB.receivePluginEvent(
             PluginEvent(
                 pluginID: "codex",
@@ -1432,18 +1594,54 @@ struct CrossHostRoomWorkflowTests {
             ),
             peer: peerB
         ))
-        let completeT2 = await agentServiceB.handle(
-            JSONRPCRequest(id: "cs-2", method: "workflow.completeStep", params: ["invocationId": .string(callB.id.uuidString)]),
-            peer: peerB
-        )
-        #expect(completeT2.error == nil)
         #expect(await runtimeB.receivePluginEvent(
             PluginEvent(
                 pluginID: "codex",
                 sessionID: instBP.conversationID,
                 state: .idle,
                 tmuxPane: instBP.paneID,
-                workflow: PluginWorkflowEvent(kind: .stopCandidate, nativeTurnID: "T2", transcriptPath: "/tmp/t2.jsonl", text: "Verified on T2")
+                workflow: PluginWorkflowEvent(kind: .stopCandidate, nativeTurnID: "T2", transcriptPath: "/tmp/t2.jsonl", text: "Still verifying")
+            ),
+            peer: peerB
+        ))
+        try await serviceA.reconcileRemoteRuns()
+        let runAfterT2Stop = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
+        dropControlReplyOnce.setValue(true)
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.remindStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterT2Stop.revision)
+        }
+        #expect(controlPromptCount.value == beforeCheckInCount + 4)
+        #expect(submittedDirs.value == ["/work/bp", "/work/bp-switched", "/work/bp-switched", "/work/bp-switched", "/work/bp-switched"])
+        let runAfterDroppedRemind = try #require(try await storeA.snapshot().runs.first { $0.id == runID })
+        #expect(runAfterDroppedRemind.invocations.first(where: { $0.id == callB.id })?.continuationTurnID == "T2")
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.remindStep(runID: runID, invocationID: callB.id, expectedRevision: runAfterDroppedRemind.revision)
+        }
+        #expect(controlPromptCount.value == beforeCheckInCount + 4)
+
+        // T3 submitted -> complete-step -> T3 Stop -> Coordinator reconciles T3 and advances to local Step A (#5)!
+        #expect(await runtimeB.receivePluginEvent(
+            PluginEvent(
+                pluginID: "codex",
+                sessionID: instBP.conversationID,
+                state: .working,
+                tmuxPane: instBP.paneID,
+                workflow: PluginWorkflowEvent(kind: .submitted, nativeTurnID: "T3", transcriptPath: "/tmp/t3.jsonl", text: "Continue")
+            ),
+            peer: peerB
+        ))
+        let completeT3 = await agentServiceB.handle(
+            JSONRPCRequest(id: "cs-3", method: "workflow.completeStep", params: ["invocationId": .string(callB.id.uuidString)]),
+            peer: peerB
+        )
+        #expect(completeT3.error == nil)
+        #expect(await runtimeB.receivePluginEvent(
+            PluginEvent(
+                pluginID: "codex",
+                sessionID: instBP.conversationID,
+                state: .idle,
+                tmuxPane: instBP.paneID,
+                workflow: PluginWorkflowEvent(kind: .stopCandidate, nativeTurnID: "T3", transcriptPath: "/tmp/t3.jsonl", text: "Verified on T3")
             ),
             peer: peerB
         ))
@@ -1471,15 +1669,16 @@ struct CrossHostRoomWorkflowTests {
         try await serviceA.checkActiveRuns()
         #expect(!gateB.isWorkflowReserved(instBP.agentID))
 
-        // #19 / R9: Legacy v16 client (no roomWorkflowVersion, no workflowEnhancementsVersion) lists
-        // definitions & runs cleanly, hiding Room workflows, built-ins, and enhanced configs without error.
+        // #19 / R9 / D1: Legacy v16 client (no roomWorkflowVersion, no workflowEnhancementsVersion)
+        // still sees Room-agnostic custom definitions (while built-ins and enhanced configs stay hidden),
+        // and hides actual cross-Host runs across list/detail/delete endpoints.
         let legacyDefs = try await serviceA.handle(ManageAgentWorkflows(
             .definitions(offset: 0),
             expectedHostID: hostA,
             roomWorkflowVersion: nil,
             workflowEnhancementsVersion: nil
         ))
-        #expect(legacyDefs.definitions?.items.isEmpty == true)
+        #expect(legacyDefs.definitions?.items.map(\.id) == [savedDef.id])
         let legacyRuns = try await serviceA.handle(ManageAgentWorkflows(
             .runs(offset: 0),
             expectedHostID: hostA,
@@ -1596,18 +1795,18 @@ struct CrossHostRoomWorkflowTests {
             nodes: [n1, n2],
             edges: [.init(source: n1.id, target: n2.id)],
             entryNodeID: n1.id,
-            participants: [.init(agentInstanceID: roleA, name: "A"), .init(agentInstanceID: roleB, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleA, name: "A"), .init(agentInstanceID: roleB, name: "B")]
         )
         def.usesRoles = true
-        def.agentTargets = [roleA: instA.target, roleB: instB.target]
         let saved = try await serviceA.save(def, expectedRevision: nil)
         let runID = UUID()
         _ = try await serviceA.start(
             definitionID: saved.id,
             expectedRevision: saved.revision,
             requestID: runID,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [roleA: instA.target, roleB: instB.target],
+            startRoomID: projectP
         )
 
         // Wait for Step 1 to dispatch on A (Step 2 on B has NOT run yet!)
@@ -1653,7 +1852,8 @@ struct CrossHostRoomWorkflowTests {
                 definitionID: saved.id,
                 expectedRevision: saved.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
         }
         await runnerA.shutdown()
@@ -1849,18 +2049,18 @@ struct CrossHostRoomWorkflowTests {
             nodes: [stepB],
             edges: [],
             entryNodeID: stepB.id,
-            participants: [.init(agentInstanceID: roleB, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "B")]
         )
         def.usesRoles = true
-        def.agentTargets = [roleB: instB.target]
         let saved = try await serviceA.save(def, expectedRevision: nil)
         let runID = UUID()
         _ = try await serviceA.start(
             definitionID: saved.id,
             expectedRevision: saved.revision,
             requestID: runID,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [roleB: instB.target],
+            startRoomID: projectP
         )
         try await waitUntil {
             let run = try? await storeA.snapshot().runs.first { $0.id == runID }
@@ -2023,18 +2223,18 @@ struct CrossHostRoomWorkflowTests {
             nodes: [stepB],
             edges: [],
             entryNodeID: stepB.id,
-            participants: [.init(agentInstanceID: roleB, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "B")]
         )
         def.usesRoles = true
-        def.agentTargets = [roleB: instB.target]
         let saved = try await serviceA.save(def, expectedRevision: nil)
         let runID = UUID()
         let started = try await serviceA.start(
             definitionID: saved.id,
             expectedRevision: saved.revision,
             requestID: runID,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [roleB: instB.target],
+            startRoomID: projectP
         )
 
         // Wait until first chunk hits Host B, then pause Run on Coordinator A!
@@ -2142,11 +2342,9 @@ struct CrossHostRoomWorkflowTests {
             nodes: [step1, step2],
             edges: [.init(source: step1.id, target: step2.id)],
             entryNodeID: step1.id,
-            participants: [.init(agentInstanceID: roleB, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "B")]
         )
         def.usesRoles = true
-        def.agentTargets = [roleB: instB.target]
         let saved = try await serviceA.save(def, expectedRevision: nil)
 
         // #8a: First start loses reserve reply -> Host B MUST be rolled back immediately!
@@ -2155,7 +2353,9 @@ struct CrossHostRoomWorkflowTests {
                 definitionID: saved.id,
                 expectedRevision: saved.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: clock.value.addingTimeInterval(600)
+                authorizationExpiresAt: clock.value.addingTimeInterval(600),
+                roleBindings: [roleB: instB.target],
+                startRoomID: projectP
             )
         }
         #expect(!gateB.isWorkflowReserved(instB.agentID))
@@ -2168,7 +2368,9 @@ struct CrossHostRoomWorkflowTests {
             definitionID: saved.id,
             expectedRevision: saved.revision,
             requestID: runID,
-            authorizationExpiresAt: initialExp
+            authorizationExpiresAt: initialExp,
+            roleBindings: [roleB: instB.target],
+            startRoomID: projectP
         )
         try await waitUntil {
             let run = try? await storeA.snapshot().runs.first { $0.id == runID }
@@ -2329,11 +2531,13 @@ struct CrossHostRoomWorkflowTests {
             #expect(followTarget?.workingDirectory == "/Users/bob/backend")
         }
 
-        // 3. #19: Legacy v16 client `acknowledgeCompletedNotifications` skips Project Runs!
+        // 3. #19: Legacy v16 client `acknowledgeCompletedNotifications` skips genuinely cross-Host Runs!
         let hostA = UUID()
         let projectP = UUID()
         let (_, rtA) = makePeer(pid: 851)
         let obsA = makeObservation(pid: 851, runtimeID: rtA, paneID: "%1", displayName: "A", workingDirectory: "/work/a")
+        let obsRemoteAck = makeObservation(pid: 852, runtimeID: "rt-rem-ack", paneID: "%2", displayName: "Remote", workingDirectory: "/work/b")
+        let instRemoteAck = obsRemoteAck.instance(hostID: remoteHost, id: UUID())
         let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("ack.json"), hostID: hostA)
         let instA = try await storeA.reconcile([obsA])[0]
         let runnerA = AgentWorkflowRunner(
@@ -2349,29 +2553,56 @@ struct CrossHostRoomWorkflowTests {
             verifyRoomMembership: { _, _ in },
             now: { now }
         )
-        let nProj = AgentWorkflowNode(name: "P", agentInstanceID: instA.id, input: .init(text: "P"))
-        let defProj = try await serviceA.save(
-            AgentWorkflowDefinition(name: "Proj", hostID: hostA, nodes: [nProj], edges: [], entryNodeID: nProj.id, roomID: projectP),
-            expectedRevision: nil
+        let roleProjRemote = UUID()
+        let nProjRemote = AgentWorkflowNode(name: "PR", agentInstanceID: roleProjRemote, input: .init(text: "PR"))
+        var rawDefProj = AgentWorkflowDefinition(
+            name: "CrossProj",
+            hostID: hostA,
+            nodes: [nProjRemote],
+            edges: [],
+            entryNodeID: nProjRemote.id,
+            participants: [.init(agentInstanceID: roleProjRemote, name: "B")]
         )
-        let projRun = try await serviceA.start(definitionID: defProj.id, expectedRevision: defProj.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600))
-        try await waitUntil { (try? await storeA.snapshot().runs.first { $0.id == projRun.id }?.invocations.first?.status) == .awaitingAcceptance }
-        let projCall = try #require(try await storeA.snapshot().runs.first { $0.id == projRun.id }?.invocations.first)
-        try await runnerA.accepted(runID: projRun.id, invocationID: projCall.id, instance: instA, nativeTurnID: "tp", transcriptPath: "/tmp/tp.jsonl")
-        try await runnerA.succeeded(runID: projRun.id, result: .init(invocationID: projCall.id, nativeTurnID: "tp", text: "Done P", completedAt: now), instance: instA)
+        rawDefProj.usesRoles = true
+        let defProj = try await serviceA.save(rawDefProj, expectedRevision: nil)
+        _ = try await storeA.reconcileRemote(hostID: remoteHost, roomID: projectP, instances: [instRemoteAck])
+        let projRun = try await storeA.start(
+            definitionID: defProj.id,
+            expectedRevision: defProj.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [roleProjRemote: instRemoteAck.target],
+            startRoomID: projectP
+        )
+        #expect(projRun.isCrossHost)
+        _ = try await storeA.update(runID: projRun.id) { execution in
+            let call = try execution.prepareInvocation(nodeID: nProjRemote.id, now: now)
+            try execution.beginWriting(invocationID: call.id, instance: instRemoteAck, now: now)
+            try execution.didWrite(invocationID: call.id)
+            try execution.accept(invocationID: call.id, instance: instRemoteAck, nativeTurnID: "tp", transcriptPath: "/tmp/tp.jsonl")
+            _ = try execution.succeed(.init(invocationID: call.id, nativeTurnID: "tp", text: "Done cross-host", completedAt: now), instance: instRemoteAck, now: now)
+        }
 
         let nReg = AgentWorkflowNode(name: "R", agentInstanceID: instA.id, input: .init(text: "R"))
         let defReg = try await serviceA.save(
             AgentWorkflowDefinition(name: "Reg", hostID: hostA, nodes: [nReg], edges: [], entryNodeID: nReg.id),
             expectedRevision: nil
         )
-        let regRun = try await serviceA.start(definitionID: defReg.id, expectedRevision: defReg.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let regRun = try await serviceA.start(
+            definitionID: defReg.id,
+            expectedRevision: defReg.revision,
+            requestID: UUID(),
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: projectP
+        )
+        #expect(!regRun.isCrossHost)
         try await waitUntil { (try? await storeA.snapshot().runs.first { $0.id == regRun.id }?.invocations.first?.status) == .awaitingAcceptance }
         let regCall = try #require(try await storeA.snapshot().runs.first { $0.id == regRun.id }?.invocations.first)
         try await runnerA.accepted(runID: regRun.id, invocationID: regCall.id, instance: instA, nativeTurnID: "tr", transcriptPath: "/tmp/tr.jsonl")
         try await runnerA.succeeded(runID: regRun.id, result: .init(invocationID: regCall.id, nativeTurnID: "tr", text: "Done R", completedAt: now), instance: instA)
 
-        // Legacy v16 batch ack MUST acknowledge ONLY regRun and leave projRun unread!
+        // Legacy v16 batch ack MUST acknowledge ONLY single-Host regRun and leave cross-Host projRun unread!
         let legacyAck = try await serviceA.handle(
             ManageAgentWorkflows(.acknowledgeCompletedNotifications(upToSequence: 999), expectedHostID: hostA, roomWorkflowVersion: nil)
         )
@@ -2380,7 +2611,7 @@ struct CrossHostRoomWorkflowTests {
         #expect(snapAfterLegacy.notification(for: regRun.id)?.viewedAt != nil)
         #expect(snapAfterLegacy.notification(for: projRun.id)?.viewedAt == nil)
 
-        // Modern v1 batch ack acknowledges the remaining Project Run!
+        // Modern v1 batch ack acknowledges the remaining cross-Host Room Run!
         let modernAck = try await serviceA.handle(
             ManageAgentWorkflows(.acknowledgeCompletedNotifications(upToSequence: 999), expectedHostID: hostA, roomWorkflowVersion: AgentWorkflowWire.roomWorkflowVersion)
         )
@@ -2428,25 +2659,24 @@ struct CrossHostRoomWorkflowTests {
             nodes: [nAuto],
             edges: [],
             entryNodeID: nAuto.id,
-            participants: [.init(agentInstanceID: roleAutoB, name: "AutoB")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleAutoB, name: "AutoB")]
         )
         defAuto.usesRoles = true
-        defAuto.agentLaunchSpecs = [
-            roleAutoB: AgentWorkflowAgentLaunchSpec(
-                pluginID: "codex",
-                destination: .existingRoom,
-                session: remoteRoomRef,
-                workingDirectory: nil,
-                hostID: remoteHost
-            ),
-        ]
+        let remoteAutoSpec = AgentWorkflowAgentLaunchSpec(
+            pluginID: "codex",
+            destination: .existingRoom,
+            session: remoteRoomRef,
+            workingDirectory: nil,
+            hostID: remoteHost
+        )
         let savedAuto = try await serviceAutoDir.save(defAuto, expectedRevision: nil)
         let startedAuto = try await serviceAutoDir.start(
             definitionID: savedAuto.id,
             expectedRevision: savedAuto.revision,
             requestID: UUID(),
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleLaunchSpecs: [roleAutoB: remoteAutoSpec],
+            startRoomID: projectP
         )
         #expect(startedAuto.pinnedAutoCreateDirectories?[roleAutoB] == "/Users/bob/backend")
 
@@ -2531,18 +2761,18 @@ struct CrossHostRoomWorkflowTests {
             edges: [AgentWorkflowEdge(source: reviewNode.id, target: deliverNode.id)],
             entryNodeID: reviewNode.id,
             loop: AgentWorkflowLoop(finalNodeID: reviewNode.id, maximumRounds: 5, entryNodeID: reviewNode.id, exitNodeID: deliverNode.id),
-            participants: [.init(agentInstanceID: roleB, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "B")]
         )
         loopDef.usesRoles = true
-        loopDef.agentTargets = [roleB: instB.target]
         let savedLoop = try await serviceA.save(loopDef, expectedRevision: nil)
         let loopRunID = UUID()
         _ = try await serviceA.start(
             definitionID: savedLoop.id,
             expectedRevision: savedLoop.revision,
             requestID: loopRunID,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [roleB: instB.target],
+            startRoomID: projectP
         )
         try await waitUntil {
             (try? await storeA.snapshot().runs.first { $0.id == loopRunID }?.invocations.first(where: { $0.nodeID == reviewNode.id })?.status) == .awaitingAcceptance
@@ -2794,20 +3024,19 @@ struct CrossHostRoomWorkflowTests {
             nodes: [stepB],
             edges: [],
             entryNodeID: stepB.id,
-            participants: [.init(agentInstanceID: roleB, name: "AutoB")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "AutoB")]
         )
         def.usesRoles = true
-        def.agentLaunchSpecs = [
-            roleB: AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/b", hostID: hostB),
-        ]
+        let autoSpecB = AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/b", hostID: hostB)
         let saved = try await serviceA.save(def, expectedRevision: nil)
         let runID = UUID()
         _ = try await serviceA.start(
             definitionID: saved.id,
             expectedRevision: saved.revision,
             requestID: runID,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleLaunchSpecs: [roleB: autoSpecB],
+            startRoomID: projectP
         )
 
         // Wait until Coordinator persisted `provisionedRoles[roleB]` AND Host B suspended inside `provisionRole`
@@ -2905,23 +3134,21 @@ struct CrossHostRoomWorkflowTests {
             nodes: [stepB],
             edges: [],
             entryNodeID: stepB.id,
-            participants: [.init(agentInstanceID: roleB, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "B")]
         )
         def.usesRoles = true
-        def.agentTargets = [roleB: instB.target]
         let saved = try await serviceA.save(def, expectedRevision: nil)
         let reqID = UUID()
         let expiresAt = now.addingTimeInterval(3_600)
 
         let start1 = Task {
-            try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: reqID, authorizationExpiresAt: expiresAt)
+            try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: reqID, authorizationExpiresAt: expiresAt, roleBindings: [roleB: instB.target], startRoomID: projectP)
         }
         try await waitUntil { reserveEntered.value }
 
         // Retry with the exact same `requestID` while attempt 1 is still in flight!
         let start2 = Task {
-            try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: reqID, authorizationExpiresAt: expiresAt)
+            try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: reqID, authorizationExpiresAt: expiresAt, roleBindings: [roleB: instB.target], startRoomID: projectP)
         }
         try await Task.sleep(for: .milliseconds(40))
         releaseReserve.continuation.yield()
@@ -3005,14 +3232,12 @@ struct CrossHostRoomWorkflowTests {
             nodes: [stepB],
             edges: [],
             entryNodeID: stepB.id,
-            participants: [.init(agentInstanceID: roleB, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "B")]
         )
         def.usesRoles = true
-        def.agentTargets = [roleB: instB.target]
         let saved = try await serviceA1.save(def, expectedRevision: nil)
         let runID = UUID()
-        let started = try await serviceA1.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: runID, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let started = try await serviceA1.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: runID, authorizationExpiresAt: now.addingTimeInterval(3_600), roleBindings: [roleB: instB.target], startRoomID: projectP)
         #expect(gateB.isWorkflowReserved(instB.agentID))
 
         hostBOffline.setValue(true)
@@ -3140,18 +3365,18 @@ struct CrossHostRoomWorkflowTests {
             nodes: [nA, nB],
             edges: [.init(source: nA.id, target: nB.id)],
             entryNodeID: nA.id,
-            participants: [.init(agentInstanceID: roleA, name: "A"), .init(agentInstanceID: roleB, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleA, name: "A"), .init(agentInstanceID: roleB, name: "B")]
         )
         def.usesRoles = true
-        def.agentTargets = [roleA: instA.target, roleB: instB.target]
         let saved = try await serviceA.save(def, expectedRevision: nil)
         let runID = UUID()
         _ = try await serviceA.start(
             definitionID: saved.id,
             expectedRevision: saved.revision,
             requestID: runID,
-            authorizationExpiresAt: clock.value.addingTimeInterval(600)
+            authorizationExpiresAt: clock.value.addingTimeInterval(600),
+            roleBindings: [roleA: instA.target, roleB: instB.target],
+            startRoomID: projectP
         )
         try await waitUntil {
             (try? await storeA.snapshot().runs.first { $0.id == runID }?.invocations.first(where: { $0.nodeID == nA.id })?.status) == .awaitingAcceptance
@@ -3200,7 +3425,9 @@ struct CrossHostRoomWorkflowTests {
                 definitionID: saved.id,
                 expectedRevision: saved.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: clock.value.addingTimeInterval(1_800)
+                authorizationExpiresAt: clock.value.addingTimeInterval(1_800),
+                roleBindings: [roleA: instA.target, roleB: instB.target],
+                startRoomID: projectP
             )
         }
         await runnerA.shutdown()
@@ -3296,14 +3523,12 @@ struct CrossHostRoomWorkflowTests {
             nodes: [nB, nC],
             edges: [.init(source: nB.id, target: nC.id)],
             entryNodeID: nB.id,
-            participants: [.init(agentInstanceID: roleB, name: "B"), .init(agentInstanceID: roleC, name: "C")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "B"), .init(agentInstanceID: roleC, name: "C")]
         )
         def.usesRoles = true
-        def.agentTargets = [roleB: instB.target, roleC: instC.target]
         let saved = try await serviceA.save(def, expectedRevision: nil)
         let runID = UUID()
-        let started = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: runID, authorizationExpiresAt: now.addingTimeInterval(600))
+        let started = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: runID, authorizationExpiresAt: now.addingTimeInterval(600), roleBindings: [roleB: instB.target, roleC: instC.target], startRoomID: projectP)
         let paused = try await serviceA.pause(runID: runID, expectedRevision: started.revision)
 
         pauseSecondHostRenewal.setValue(true)
@@ -3407,14 +3632,12 @@ struct CrossHostRoomWorkflowTests {
             nodes: [stepB],
             edges: [],
             entryNodeID: stepB.id,
-            participants: [.init(agentInstanceID: roleB, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "B")]
         )
         def.usesRoles = true
-        def.agentTargets = [roleB: instB.target]
         let saved = try await serviceA.save(def, expectedRevision: nil)
         let runID = UUID()
-        _ = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: runID, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        _ = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: runID, authorizationExpiresAt: now.addingTimeInterval(3_600), roleBindings: [roleB: instB.target], startRoomID: projectP)
 
         try await waitUntil { inspectEntered.value }
         await allowed.revokeAll()
@@ -3621,14 +3844,12 @@ struct CrossHostRoomWorkflowTests {
             nodes: [stepB],
             edges: [],
             entryNodeID: stepB.id,
-            participants: [.init(agentInstanceID: roleB, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "B")]
         )
         def.usesRoles = true
-        def.agentTargets = [roleB: instB.target]
         let saved = try await serviceA.save(def, expectedRevision: nil)
         let runID = UUID()
-        _ = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: runID, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        _ = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: runID, authorizationExpiresAt: now.addingTimeInterval(3_600), roleBindings: [roleB: instB.target], startRoomID: projectP)
 
         // Wait until `beforeWrite` has actually launched terminal write, then revoke!
         try await waitUntil { beforeWriteCompleted.value }
@@ -3730,24 +3951,22 @@ struct CrossHostRoomWorkflowTests {
             nodes: [stepB],
             edges: [],
             entryNodeID: stepB.id,
-            participants: [.init(agentInstanceID: roleB, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "B")]
         )
         def.usesRoles = true
-        def.agentTargets = [roleB: instB.target]
         let saved = try await serviceA.save(def, expectedRevision: nil)
         let reqID = UUID()
         let expiresAt = now.addingTimeInterval(3_600)
 
         // 1. Attempt 1 loses reserve reply AND rollback fails while Host B is offline -> pending release stays queued!
         await #expect(throws: AgentWorkflowStartRejection.self) {
-            _ = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: reqID, authorizationExpiresAt: expiresAt)
+            _ = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: reqID, authorizationExpiresAt: expiresAt, roleBindings: [roleB: instB.target], startRoomID: projectP)
         }
         #expect(try await storeA.pendingRemoteReleases()[reqID] == [hostB])
 
         // 2. Host B reconnects, client retries with same `requestID` BEFORE next drain -> commits active Run!
         releaseOffline.setValue(false)
-        let committed = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: reqID, authorizationExpiresAt: expiresAt)
+        let committed = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: reqID, authorizationExpiresAt: expiresAt, roleBindings: [roleB: instB.target], startRoomID: projectP)
         #expect(committed.id == reqID)
         #expect(try await storeA.pendingRemoteReleases()[reqID] == nil)
 
@@ -3853,7 +4072,7 @@ struct CrossHostRoomWorkflowTests {
         )
         #expect(gateB.isWorkflowReserved(instB.agentID))
         await #expect(throws: AgentWorkflowStartRejection.self) {
-            _ = try await storeB.start(definitionID: localDef.id, expectedRevision: localDef.revision, requestID: UUID(), now: clock.value, authorizationExpiresAt: clock.value.addingTimeInterval(3_600))
+            _ = try await storeB.start(definitionID: localDef.id, expectedRevision: localDef.revision, requestID: UUID(), now: clock.value, authorizationExpiresAt: clock.value.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         }
 
         // Advance clock past expiry WITHOUT restarting Host B or writing to delegatedB!
@@ -3864,7 +4083,8 @@ struct CrossHostRoomWorkflowTests {
             expectedRevision: localDef.revision,
             requestID: UUID(),
             now: clock.value,
-            authorizationExpiresAt: clock.value.addingTimeInterval(3_600)
+            authorizationExpiresAt: clock.value.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         #expect(localStarted.status == .running)
 
@@ -3905,7 +4125,7 @@ struct CrossHostRoomWorkflowTests {
         clock.withValue { $0 = $0.addingTimeInterval(700) }
         #expect(gateB.isWorkflowReserved(instB.agentID))
         await #expect(throws: AgentWorkflowStartRejection.self) {
-            _ = try await storeB.start(definitionID: localDef.id, expectedRevision: localDef.revision, requestID: UUID(), now: clock.value, authorizationExpiresAt: clock.value.addingTimeInterval(3_600))
+            _ = try await storeB.start(definitionID: localDef.id, expectedRevision: localDef.revision, requestID: UUID(), now: clock.value, authorizationExpiresAt: clock.value.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         }
     }
 
@@ -4033,16 +4253,14 @@ struct CrossHostRoomWorkflowTests {
 
         let role1 = UUID()
         let n1 = AgentWorkflowNode(name: "S1", agentInstanceID: role1, input: .init(text: "One"))
-        var def1 = AgentWorkflowDefinition(name: "Def1", hostID: hostA, nodes: [n1], edges: [], entryNodeID: n1.id, participants: [.init(agentInstanceID: role1, name: "B1")], roomID: projectP)
+        var def1 = AgentWorkflowDefinition(name: "Def1", hostID: hostA, nodes: [n1], edges: [], entryNodeID: n1.id, participants: [.init(agentInstanceID: role1, name: "B1")])
         def1.usesRoles = true
-        def1.agentTargets = [role1: instB1.target]
         let saved1 = try await serviceA.save(def1, expectedRevision: nil)
 
         let role2 = UUID()
         let n2 = AgentWorkflowNode(name: "S2", agentInstanceID: role2, input: .init(text: "Two"))
-        var def2 = AgentWorkflowDefinition(name: "Def2", hostID: hostA, nodes: [n2], edges: [], entryNodeID: n2.id, participants: [.init(agentInstanceID: role2, name: "B2")], roomID: projectP)
+        var def2 = AgentWorkflowDefinition(name: "Def2", hostID: hostA, nodes: [n2], edges: [], entryNodeID: n2.id, participants: [.init(agentInstanceID: role2, name: "B2")])
         def2.usesRoles = true
-        def2.agentTargets = [role2: instB2.target]
         let saved2 = try await serviceA.save(def2, expectedRevision: nil)
 
         let runS = UUID()
@@ -4051,10 +4269,10 @@ struct CrossHostRoomWorkflowTests {
 
         // 1. Both runS and runR lose reserve reply while rollback sees Host B offline -> both queued!
         await #expect(throws: AgentWorkflowStartRejection.self) {
-            _ = try await serviceA.start(definitionID: saved1.id, expectedRevision: saved1.revision, requestID: runS, authorizationExpiresAt: expiresAt)
+            _ = try await serviceA.start(definitionID: saved1.id, expectedRevision: saved1.revision, requestID: runS, authorizationExpiresAt: expiresAt, roleBindings: [role1: instB1.target], startRoomID: projectP)
         }
         await #expect(throws: AgentWorkflowStartRejection.self) {
-            _ = try await serviceA.start(definitionID: saved2.id, expectedRevision: saved2.revision, requestID: runR, authorizationExpiresAt: expiresAt)
+            _ = try await serviceA.start(definitionID: saved2.id, expectedRevision: saved2.revision, requestID: runR, authorizationExpiresAt: expiresAt, roleBindings: [role2: instB2.target], startRoomID: projectP)
         }
         let queued = try await storeA.pendingRemoteReleases()
         #expect(queued[runS] == [hostB])
@@ -4070,6 +4288,7 @@ struct CrossHostRoomWorkflowTests {
         let suspendedID = try #require(firstDrainedRunID.value)
         let retriedID = (suspendedID == runS) ? runR : runS
         let retriedDef = (retriedID == runS) ? saved1 : saved2
+        let retriedBindings = (retriedID == runS) ? [role1: instB1.target] : [role2: instB2.target]
         let retriedAgent = (retriedID == runS) ? instB1.agentID : instB2.agentID
         let releasedAgent = (suspendedID == runS) ? instB1.agentID : instB2.agentID
 
@@ -4078,7 +4297,9 @@ struct CrossHostRoomWorkflowTests {
             definitionID: retriedDef.id,
             expectedRevision: retriedDef.revision,
             requestID: retriedID,
-            authorizationExpiresAt: expiresAt
+            authorizationExpiresAt: expiresAt,
+            roleBindings: retriedBindings,
+            startRoomID: projectP
         )
         #expect(committed.id == retriedID)
 
@@ -4215,7 +4436,8 @@ struct CrossHostRoomWorkflowTests {
             expectedRevision: localDef.revision,
             requestID: UUID(),
             now: clock.value,
-            authorizationExpiresAt: clock.value.addingTimeInterval(3_600)
+            authorizationExpiresAt: clock.value.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         #expect(localRun.status == .running)
 
@@ -4486,17 +4708,15 @@ struct CrossHostRoomWorkflowTests {
             nodes: [node],
             edges: [],
             entryNodeID: node.id,
-            participants: [.init(agentInstanceID: role, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: role, name: "B")]
         )
         def.usesRoles = true
-        def.agentTargets = [role: instB.target]
         let saved = try await serviceA.save(def, expectedRevision: nil)
         let expiresAt = now.addingTimeInterval(3_600)
 
         // Sub-case A: On-wire release for run1 SUCCEEDS on Host B while same-requestID retry waits behind it.
         await #expect(throws: AgentWorkflowStartRejection.self) {
-            _ = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: run1, authorizationExpiresAt: expiresAt)
+            _ = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: run1, authorizationExpiresAt: expiresAt, roleBindings: [role: instB.target], startRoomID: projectP)
         }
         #expect(try await storeA.pendingRemoteReleases()[run1] == [hostB])
 
@@ -4507,7 +4727,7 @@ struct CrossHostRoomWorkflowTests {
 
         // Launch concurrent same-requestID retry while releaseReservation(run1) is still on the wire!
         let retry1 = Task {
-            try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: run1, authorizationExpiresAt: expiresAt)
+            try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: run1, authorizationExpiresAt: expiresAt, roleBindings: [role: instB.target], startRoomID: projectP)
         }
         try await Task.sleep(for: .milliseconds(60))
         #expect(reserveCountDuringSuspend.value == 0)
@@ -4530,7 +4750,7 @@ struct CrossHostRoomWorkflowTests {
         dropReserveReplies.setValue(true)
         releaseBehavior.setValue(.offline)
         await #expect(throws: AgentWorkflowStartRejection.self) {
-            _ = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: run2, authorizationExpiresAt: expiresAt)
+            _ = try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: run2, authorizationExpiresAt: expiresAt, roleBindings: [role: instB.target], startRoomID: projectP)
         }
         #expect(try await storeA.pendingRemoteReleases()[run2] == [hostB])
 
@@ -4540,7 +4760,7 @@ struct CrossHostRoomWorkflowTests {
         try await waitUntil { activeReleaseRunID.value == run2 }
 
         let retry2 = Task {
-            try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: run2, authorizationExpiresAt: expiresAt)
+            try await serviceA.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: run2, authorizationExpiresAt: expiresAt, roleBindings: [role: instB.target], startRoomID: projectP)
         }
         try await Task.sleep(for: .milliseconds(60))
         #expect(reserveCountDuringSuspend.value == 0)
@@ -4665,18 +4885,18 @@ struct CrossHostRoomWorkflowTests {
             nodes: [stepB],
             edges: [],
             entryNodeID: stepB.id,
-            participants: [.init(agentInstanceID: roleB, name: "B")],
-            roomID: projectP
+            participants: [.init(agentInstanceID: roleB, name: "B")]
         )
         def.usesRoles = true
-        def.agentTargets = [roleB: instB.target]
         let saved = try await serviceA.save(def, expectedRevision: nil)
         let runID = UUID()
         _ = try await serviceA.start(
             definitionID: saved.id,
             expectedRevision: saved.revision,
             requestID: runID,
-            authorizationExpiresAt: clock.value.addingTimeInterval(3_600)
+            authorizationExpiresAt: clock.value.addingTimeInterval(3_600),
+            roleBindings: [roleB: instB.target],
+            startRoomID: projectP
         )
 
         try await waitUntil {
@@ -4779,7 +4999,8 @@ struct CrossHostRoomWorkflowTests {
             expectedRevision: localDef.revision,
             requestID: UUID(),
             now: clock.value,
-            authorizationExpiresAt: clock.value.addingTimeInterval(3_600)
+            authorizationExpiresAt: clock.value.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         )
         #expect(localRun.status == .running)
     }
@@ -5166,17 +5387,17 @@ struct CrossHostRoomWorkflowTests {
                     .init(source: stepB.id, target: join.id),
                 ],
                 entryNodeID: startNode.id,
-                participants: [.init(agentInstanceID: roleA, name: "A"), .init(agentInstanceID: roleB, name: "B")],
-                roomID: projectP
+                participants: [.init(agentInstanceID: roleA, name: "A"), .init(agentInstanceID: roleB, name: "B")]
             )
             def.usesRoles = true
-            def.agentTargets = [roleA: instA.target, roleB: instB.target]
             let saved = try await serviceA.save(def, expectedRevision: nil)
             let started = try await serviceA.start(
                 definitionID: saved.id,
                 expectedRevision: saved.revision,
                 requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                roleBindings: [roleA: instA.target, roleB: instB.target],
+                startRoomID: projectP
             )
 
             // Prepare both parallel invocations: Local Step A accepted + active background work, Remote Step B `.running` on Host B.
@@ -6037,6 +6258,1045 @@ struct CrossHostRoomWorkflowTests {
         }
     }
 
+    // MARK: - AC4: Cross-Host Restart Auto-Recovery
+
+    @Test("AC4: Coordinator restart waits for delayed Participant reconnect, handles chunk fetch failure, and settles without blind resend", arguments: ["still-running", "succeeded-chunk-retry"])
+    func coordinatorRestartReconcilesDelayedRemoteReconnectAndChunkFetch(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-ac4-reconnect-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostA = UUID(), hostB = UUID(), roomID = UUID()
+        let (_, rtA) = makePeer(pid: 601)
+        let (_, rtB) = makePeer(pid: 602)
+        let obsA = makeObservation(pid: 601, runtimeID: rtA, paneID: "%1", displayName: "Local A", workingDirectory: "/work/a")
+        let obsB = makeObservation(pid: 602, runtimeID: rtB, paneID: "%2", displayName: "Remote B", workingDirectory: "/work/b")
+
+        let clock = LockIsolated(now)
+        let ledgerURL = root.appendingPathComponent("coord.json")
+        let storeA = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        let instA = try await storeA.reconcile([obsA])[0]
+        let instB = obsB.instance(hostID: hostB, id: UUID())
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: roomID, instances: [instB])
+
+        let roleB = UUID()
+        let roleA = UUID()
+        let step1 = AgentWorkflowNode(name: "Remote Step", agentInstanceID: roleB)
+        let step2 = AgentWorkflowNode(name: "Local Followup", agentInstanceID: roleA)
+        var def = AgentWorkflowDefinition(
+            name: "Cross-Host Recovery",
+            hostID: hostA,
+            nodes: [step1, step2],
+            edges: [.init(source: step1.id, target: step2.id)],
+            entryNodeID: step1.id,
+            initialInput: .init(text: "Run cross-host task"),
+            participants: [
+                .init(agentInstanceID: roleB, name: "Remote B"),
+                .init(agentInstanceID: roleA, name: "Local A"),
+            ]
+        )
+        def.usesRoles = true
+        def.agentTargets = [roleA: instA.target]
+        let savedDef = try await storeA.saveDefinition(def, expectedRevision: nil)
+        let run = try await storeA.start(
+            definitionID: savedDef.id,
+            expectedRevision: savedDef.revision,
+            requestID: UUID(),
+            now: clock.value,
+            authorizationExpiresAt: clock.value.addingTimeInterval(3_600),
+            roleBindings: [roleB: instB.target, roleA: instA.target],
+            startRoomID: roomID
+        )
+        let call1 = try await storeA.update(runID: run.id) { execution in
+            let created = try execution.prepareInvocation(nodeID: step1.id, now: clock.value)
+            try execution.beginWriting(invocationID: created.id, instance: instB, now: clock.value)
+            try execution.didWrite(invocationID: created.id)
+            try execution.accept(invocationID: created.id, instance: instB, nativeTurnID: "remote-turn-1", transcriptPath: "/tmp/remote.jsonl")
+        }.invocations[0]
+
+        // Simulate Coordinator Host restart
+        let restartedStore = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        let restored = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+        #expect(restored.status == .paused && restored.restartRecoveryPending == true)
+        #expect(restored.invocations[0].status == .uncertain)
+
+        let peerOnline = LockIsolated(false)
+        let failChunkFetch = LockIsolated(mode == "succeeded-chunk-retry")
+        let scheduled = LockIsolated<[UUID]>([])
+        let peerClient = RemoteWorkflowPeerClient(
+            catalog: { _, _, _ in
+                guard peerOnline.value else { throw AgentWorkflowError("Peer offline") }
+                var resp = RemoteWorkflowResponse()
+                resp.instances = [instB]
+                return resp
+            },
+            reserve: { _, _, _, _, _ in },
+            releaseReservation: { _, _ in },
+            dispatchInvocation: { _, _ in throw AgentWorkflowError("Must not resend remote invocation during recovery") },
+            invocationStatus: { _, runID, invID in
+                guard peerOnline.value else { throw AgentWorkflowError("Peer offline") }
+                return RemoteWorkflowInvocationSnapshot(
+                    runID: runID,
+                    invocationID: invID,
+                    status: mode == "still-running" ? .running : .succeeded,
+                    instance: instB,
+                    nativeTurnID: "remote-turn-1",
+                    transcriptPath: "/tmp/remote.jsonl",
+                    resultCompletedAt: mode == "succeeded-chunk-retry" ? clock.value : nil,
+                    resultTotalBytes: mode == "succeeded-chunk-retry" ? 18 : nil
+                )
+            },
+            invocationResultText: { _, _, _, _ in
+                if failChunkFetch.value {
+                    throw AgentWorkflowError("Temporary chunk read failure")
+                }
+                return AgentWorkflowTextPage(text: "Remote step answer", nextOffset: nil, totalBytes: 18)
+            },
+            controlInvocation: { _, _, _, _, _ in throw AgentWorkflowError("Unused") },
+            provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
+            verifyCandidate: { _, _, _, _ in }
+        )
+
+        let service = AgentWorkflowService(
+            store: restartedStore,
+            scan: { _ in [obsA] },
+            schedule: { id in scheduled.withValue { $0.append(id) } },
+            remotePeerClient: peerClient,
+            now: { clock.value }
+        )
+
+        // Poll 1: Participant offline -> stays in Recovering within 60s startup grace
+        try await service.checkActiveRuns()
+        let whileOffline = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+        #expect(whileOffline.status == .paused && whileOffline.restartRecoveryPending == true)
+        #expect(scheduled.value.isEmpty)
+
+        // Poll 2 (after 20s): Participant reconnects
+        clock.withValue { $0 = $0.addingTimeInterval(20) }
+        peerOnline.setValue(true)
+        try await service.checkActiveRuns()
+
+        if mode == "succeeded-chunk-retry" {
+            // Chunk fetch failed -> MUST NOT advance downstream or mark completed/running yet!
+            let duringChunkFail = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+            #expect(duringChunkFail.status == .paused && duringChunkFail.restartRecoveryPending == true)
+            #expect(duringChunkFail.invocations[0].result == nil)
+            #expect(scheduled.value.isEmpty)
+
+            // Poll 3 (after another 10s): Chunk fetch succeeds -> settles step 1 and schedules step 2!
+            clock.withValue { $0 = $0.addingTimeInterval(10) }
+            failChunkFetch.setValue(false)
+            try await service.checkActiveRuns()
+            let recovered = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+            #expect(recovered.status == .running && recovered.restartRecoveryPending == nil)
+            #expect(recovered.invocations.first(where: { $0.id == call1.id })?.status == .succeeded)
+            #expect(recovered.invocations.first(where: { $0.id == call1.id })?.result?.text == "Remote step answer")
+            #expect(Set(scheduled.value) == [run.id])
+        } else {
+            let recovered = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+            #expect(recovered.status == .running && recovered.restartRecoveryPending == nil)
+            #expect(recovered.invocations.first(where: { $0.id == call1.id })?.status == .running)
+            #expect(Set(scheduled.value) == [run.id])
+        }
+    }
+
+    @Test("AC4: Participant explicit uncertain pauses immediately; prolonged disconnect fails closed after 60s grace")
+    func coordinatorRestartHandlesExplicitUncertainAndGraceTimeout() async throws {
+        for mode in ["explicit-uncertain", "grace-timeout"] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-ac4-\(mode)-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let hostA = UUID(), hostB = UUID(), roomID = UUID()
+            let (_, rtA) = makePeer(pid: 611)
+            let (_, rtB) = makePeer(pid: 612)
+            let obsA = makeObservation(pid: 611, runtimeID: rtA, paneID: "%1", displayName: "Local A", workingDirectory: "/work/a")
+            let obsB = makeObservation(pid: 612, runtimeID: rtB, paneID: "%2", displayName: "Remote B", workingDirectory: "/work/b")
+
+            let clock = LockIsolated(now)
+            let ledgerURL = root.appendingPathComponent("coord.json")
+            let storeA = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+            _ = try await storeA.reconcile([obsA])
+            let instB = obsB.instance(hostID: hostB, id: UUID())
+            _ = try await storeA.reconcileRemote(hostID: hostB, roomID: roomID, instances: [instB])
+
+            let roleB = UUID()
+            let step1 = AgentWorkflowNode(name: "Remote Step", agentInstanceID: roleB)
+            var def = AgentWorkflowDefinition(
+                name: "Cross-Host FailClosed",
+                hostID: hostA,
+                nodes: [step1],
+                edges: [],
+                entryNodeID: step1.id,
+                initialInput: .init(text: "Task"),
+                participants: [.init(agentInstanceID: roleB, name: "Remote B")]
+            )
+            def.usesRoles = true
+            let savedDef = try await storeA.saveDefinition(def, expectedRevision: nil)
+            let run = try await storeA.start(
+                definitionID: savedDef.id,
+                expectedRevision: savedDef.revision,
+                requestID: UUID(),
+                now: clock.value,
+                authorizationExpiresAt: clock.value.addingTimeInterval(3_600),
+                roleBindings: [roleB: instB.target],
+                startRoomID: roomID
+            )
+            _ = try await storeA.update(runID: run.id) { execution in
+                let created = try execution.prepareInvocation(nodeID: step1.id, now: clock.value)
+                try execution.beginWriting(invocationID: created.id, instance: instB, now: clock.value)
+                try execution.didWrite(invocationID: created.id)
+            }
+
+            let notifications = LockIsolated(0)
+            let restartedStore = AgentWorkflowStore(
+                fileURL: ledgerURL,
+                hostID: hostA,
+                onNotificationPending: { notifications.withValue { $0 += 1 } }
+            )
+            let scheduled = LockIsolated<[UUID]>([])
+            let peerClient = RemoteWorkflowPeerClient(
+                catalog: { _, _, _ in
+                    if mode == "grace-timeout" { throw AgentWorkflowError("Peer offline") }
+                    var resp = RemoteWorkflowResponse()
+                    resp.instances = [instB]
+                    return resp
+                },
+                reserve: { _, _, _, _, _ in },
+                releaseReservation: { _, _ in },
+                dispatchInvocation: { _, _ in throw AgentWorkflowError("Must not resend") },
+                invocationStatus: { _, runID, invID in
+                    if mode == "grace-timeout" { throw AgentWorkflowError("Peer offline") }
+                    return RemoteWorkflowInvocationSnapshot(
+                        runID: runID,
+                        invocationID: invID,
+                        status: .uncertain,
+                        instance: instB,
+                        nativeTurnID: nil,
+                        transcriptPath: nil,
+                        issue: "Participant restarted mid-write."
+                    )
+                },
+                invocationResultText: { _, _, _, _ in throw AgentWorkflowError("Unused") },
+                controlInvocation: { _, _, _, _, _ in throw AgentWorkflowError("Unused") },
+                provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
+                verifyCandidate: { _, _, _, _ in }
+            )
+            let service = AgentWorkflowService(
+                store: restartedStore,
+                scan: { _ in [obsA] },
+                schedule: { id in scheduled.withValue { $0.append(id) } },
+                remotePeerClient: peerClient,
+                now: { clock.value }
+            )
+
+            try await service.checkActiveRuns()
+            if mode == "explicit-uncertain" {
+                // Immediately fails closed on first poll (does not wait 60s!)
+                let failed = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+                #expect(failed.status == .paused && failed.restartRecoveryPending == nil)
+                #expect(failed.issue?.contains("Participant restarted mid-write") == true)
+                #expect(scheduled.value.isEmpty)
+                #expect(notifications.value >= 1)
+            } else {
+                // Still recovering at t=0, no attention notification yet
+                let waiting = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+                #expect(waiting.status == .paused && waiting.restartRecoveryPending == true)
+                #expect(notifications.value == 0)
+
+                // Advance past 60s startup grace -> fails closed with attention notification
+                clock.withValue { $0 = $0.addingTimeInterval(61) }
+                try await service.checkActiveRuns()
+                let timedOut = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+                #expect(timedOut.status == .paused && timedOut.restartRecoveryPending == nil)
+                #expect(scheduled.value.isEmpty)
+                #expect(notifications.value >= 1)
+            }
+        }
+    }
+
+    @Test("AC4: Remote Auto-create role preserves creationID across Coordinator restart and recovers once Participant reconnects")
+    func coordinatorRestartRecoversUnboundRemoteAutoCreateRolePreservingCreationID() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-ac4-autocreate-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostA = UUID(), hostB = UUID(), roomID = UUID(), remoteRoleID = UUID(), creationID = UUID()
+        let (_, rtA) = makePeer(pid: 621)
+        let obsA = makeObservation(pid: 621, runtimeID: rtA, paneID: "%1", displayName: "Local A", workingDirectory: "/work/a")
+
+        let clock = LockIsolated(now)
+        let ledgerURL = root.appendingPathComponent("coord.json")
+        let storeA = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        _ = try await storeA.reconcile([obsA])
+
+        let remoteRole = AgentWorkflowParticipant(agentInstanceID: remoteRoleID, name: "Remote Worker")
+        let step1 = AgentWorkflowNode(name: "Remote Auto Step", agentInstanceID: remoteRoleID)
+        var def = AgentWorkflowDefinition(
+            name: "Remote AutoCreate",
+            hostID: hostA,
+            nodes: [step1],
+            edges: [],
+            entryNodeID: step1.id,
+            initialInput: .init(text: "Build")
+        )
+        def.usesRoles = true
+        def.participants = [remoteRole]
+        let remoteLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec] = [
+            remoteRoleID: AgentWorkflowAgentLaunchSpec(
+                pluginID: "codex",
+                destination: .newRoom,
+                workingDirectory: "/work/remote",
+                hostID: hostB
+            ),
+        ]
+        let savedDef = try await storeA.saveDefinition(def, expectedRevision: nil)
+        let run = try await storeA.start(
+            definitionID: savedDef.id,
+            expectedRevision: savedDef.revision,
+            requestID: UUID(),
+            now: clock.value,
+            authorizationExpiresAt: clock.value.addingTimeInterval(3_600),
+            roleLaunchSpecs: remoteLaunchSpecs,
+            startRoomID: roomID
+        )
+        _ = try await storeA.update(runID: run.id) { execution in
+            _ = try execution.beginProvisioningRole(
+                roleID: remoteRoleID,
+                creationID: creationID,
+                pluginID: "codex",
+                workingDirectory: "/work/remote",
+                now: clock.value
+            )
+        }
+
+        let restartedStore = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        let peerOnline = LockIsolated(false)
+        let scheduled = LockIsolated<[UUID]>([])
+        let peerClient = RemoteWorkflowPeerClient(
+            catalog: { _, _, _ in
+                guard peerOnline.value else { throw AgentWorkflowError("Peer offline") }
+                var resp = RemoteWorkflowResponse()
+                resp.instances = []
+                return resp
+            },
+            reserve: { _, _, _, _, _ in },
+            releaseReservation: { _, _ in },
+            dispatchInvocation: { _, _ in throw AgentWorkflowError("Unused") },
+            invocationStatus: { _, _, _ in throw AgentWorkflowError("Unused") },
+            invocationResultText: { _, _, _, _ in throw AgentWorkflowError("Unused") },
+            controlInvocation: { _, _, _, _, _ in throw AgentWorkflowError("Unused") },
+            provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
+            verifyCandidate: { _, _, _, _ in }
+        )
+        let service = AgentWorkflowService(
+            store: restartedStore,
+            scan: { _ in [obsA] },
+            schedule: { id in scheduled.withValue { $0.append(id) } },
+            remotePeerClient: peerClient,
+            now: { clock.value }
+        )
+
+        // While Participant Host B is offline, stay in Recovering
+        try await service.checkActiveRuns()
+        let waiting = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+        #expect(waiting.status == .paused && waiting.restartRecoveryPending == true)
+        #expect(waiting.provisionedRoles?[remoteRoleID]?.creationID == creationID)
+        #expect(scheduled.value.isEmpty)
+
+        // Once Participant Host B reconnects, automatically recover and schedule provisioning with same creationID
+        peerOnline.setValue(true)
+        clock.withValue { $0 = $0.addingTimeInterval(15) }
+        try await service.checkActiveRuns()
+        let recovered = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+        #expect(recovered.status == .running && recovered.restartRecoveryPending == nil)
+        #expect(recovered.provisionedRoles?[remoteRoleID]?.creationID == creationID)
+        #expect(scheduled.value == [run.id])
+    }
+
+    @Test("R4: Remote .running snapshot verifies live remote catalog identity while already-settled .succeeded remains recoverable", arguments: ["missing-catalog-timeout", "process-switched", "conversation-switched", "succeeded-after-exit"])
+    func r4RemoteRunningSnapshotRequiresLiveIdentityWhileSettledRemainsRecoverable(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r4-\(mode)-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostA = UUID(), hostB = UUID(), roomID = UUID()
+        let (_, rtA) = makePeer(pid: 631)
+        let (_, rtB) = makePeer(pid: 632)
+        let (_, rtB2) = makePeer(pid: 633)
+        let obsA = makeObservation(pid: 631, runtimeID: rtA, paneID: "%1", displayName: "Local A", workingDirectory: "/work/a")
+        let obsB = makeObservation(pid: 632, runtimeID: rtB, paneID: "%2", displayName: "Remote B", workingDirectory: "/work/b")
+
+        let clock = LockIsolated(now)
+        let ledgerURL = root.appendingPathComponent("coord.json")
+        let storeA = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        _ = try await storeA.reconcile([obsA])
+        let instB = obsB.instance(hostID: hostB, id: UUID())
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: roomID, instances: [instB])
+
+        let roleB = UUID()
+        let step1 = AgentWorkflowNode(name: "Remote Step", agentInstanceID: roleB)
+        var def = AgentWorkflowDefinition(
+            name: "R4RemoteIdentity",
+            hostID: hostA,
+            nodes: [step1],
+            edges: [],
+            entryNodeID: step1.id,
+            initialInput: .init(text: "Task"),
+            participants: [.init(agentInstanceID: roleB, name: "Remote B")]
+        )
+        def.usesRoles = true
+        let savedDef = try await storeA.saveDefinition(def, expectedRevision: nil)
+        let run = try await storeA.start(
+            definitionID: savedDef.id,
+            expectedRevision: savedDef.revision,
+            requestID: UUID(),
+            now: clock.value,
+            authorizationExpiresAt: clock.value.addingTimeInterval(3_600),
+            roleBindings: [roleB: instB.target],
+            startRoomID: roomID
+        )
+        let call1 = try await storeA.update(runID: run.id) { execution in
+            let created = try execution.prepareInvocation(nodeID: step1.id, now: clock.value)
+            try execution.beginWriting(invocationID: created.id, instance: instB, now: clock.value)
+            try execution.didWrite(invocationID: created.id)
+            try execution.accept(invocationID: created.id, instance: instB, nativeTurnID: "turn-b", transcriptPath: "/tmp/b.jsonl")
+        }.invocations[0]
+
+        var alteredB = instB
+        if mode == "process-switched" {
+            alteredB = makeObservation(
+                pid: 633, runtimeID: rtB2, paneID: "%2", paneUUID: instB.workspacePane.paneID,
+                displayName: "Remote B", workingDirectory: "/work/b"
+            ).instance(hostID: hostB, id: instB.id)
+        } else if mode == "conversation-switched" {
+            alteredB.conversationID = UUID().uuidString
+        }
+        let catalogInstances: [AgentWorkflowInstance] = switch mode {
+        case "missing-catalog-timeout", "succeeded-after-exit": []
+        default: [alteredB]
+        }
+
+        let restartedStore = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        let scheduled = LockIsolated<[UUID]>([])
+        let peerClient = RemoteWorkflowPeerClient(
+            catalog: { _, _, _ in
+                var resp = RemoteWorkflowResponse()
+                resp.instances = catalogInstances
+                return resp
+            },
+            reserve: { _, _, _, _, _ in },
+            releaseReservation: { _, _ in },
+            dispatchInvocation: { _, _ in throw AgentWorkflowError("Must not resend") },
+            invocationStatus: { _, runID, invID in
+                RemoteWorkflowInvocationSnapshot(
+                    runID: runID,
+                    invocationID: invID,
+                    status: mode == "succeeded-after-exit" ? .succeeded : .running,
+                    instance: instB,
+                    nativeTurnID: "turn-b",
+                    transcriptPath: "/tmp/b.jsonl",
+                    resultCompletedAt: mode == "succeeded-after-exit" ? clock.value : nil,
+                    resultTotalBytes: mode == "succeeded-after-exit" ? 11 : nil
+                )
+            },
+            invocationResultText: { _, _, _, _ in
+                AgentWorkflowTextPage(text: "Remote done", nextOffset: nil, totalBytes: 11)
+            },
+            controlInvocation: { _, _, _, _, _ in throw AgentWorkflowError("Unused") },
+            provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
+            verifyCandidate: { _, _, _, _ in }
+        )
+        let service = AgentWorkflowService(
+            store: restartedStore,
+            scan: { _ in [obsA] },
+            schedule: { id in scheduled.withValue { $0.append(id) } },
+            remotePeerClient: peerClient,
+            now: { clock.value }
+        )
+
+        try await service.checkActiveRuns()
+        switch mode {
+        case "missing-catalog-timeout":
+            // Missing catalog waits within 60s grace and does NOT recover `.running` yet.
+            let waiting = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+            #expect(waiting.status == .paused && waiting.restartRecoveryPending == true)
+            #expect(waiting.invocations[0].status == .uncertain)
+            #expect(scheduled.value.isEmpty)
+            // After 60s grace: fails closed!
+            clock.withValue { $0 = $0.addingTimeInterval(61) }
+            try await service.checkActiveRuns()
+            let expired = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+            #expect(expired.status == .paused && expired.restartRecoveryPending == nil)
+            #expect(scheduled.value.isEmpty)
+        case "process-switched", "conversation-switched":
+            // Identity mismatch pauses IMMEDIATELY without accepting the stale `.running` snapshot!
+            let paused = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+            #expect(paused.status == .paused && paused.restartRecoveryPending == nil)
+            #expect(paused.invocations[0].status == .uncertain)
+            #expect(scheduled.value.isEmpty)
+        default:
+            // Already-settled `.succeeded` result STILL recovers even when remote Agent exited!
+            let completed = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+            #expect(completed.status == .completed && completed.restartRecoveryPending == nil)
+            #expect(completed.invocations.first(where: { $0.id == call1.id })?.result?.text == "Remote done")
+        }
+    }
+
+    @Test("R4: Parallel restart recovery rejects atomic commit when concurrent Room catalog refresh switches remote process during local async inspection")
+    func r4ParallelRecoveryRejectsConcurrentRemoteIdentitySwitchAtCommitBoundary() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r4-parallel-race-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostA = UUID(), hostB = UUID(), roomID = UUID()
+        let (_, rtA) = makePeer(pid: 635)
+        let (_, rtB) = makePeer(pid: 636)
+        let (_, rtB2) = makePeer(pid: 637)
+        let obsA = makeObservation(pid: 635, runtimeID: rtA, paneID: "%1", displayName: "Local A", workingDirectory: "/work/a")
+        let obsB = makeObservation(pid: 636, runtimeID: rtB, paneID: "%2", displayName: "Remote B", workingDirectory: "/work/b")
+
+        let clock = LockIsolated(now)
+        let ledgerURL = root.appendingPathComponent("coord.json")
+        let transcriptA = root.appendingPathComponent("codex-a.jsonl")
+        let storeA = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        let instA = try await storeA.reconcile([obsA])[0]
+        let instB = obsB.instance(hostID: hostB, id: UUID())
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: roomID, instances: [instB])
+
+        let roleA = UUID(), roleB = UUID()
+        let kickoff = AgentWorkflowNode(name: "Kickoff", content: .init(text: "Go"))
+        let branchA = AgentWorkflowNode(name: "Local Branch", agentInstanceID: roleA)
+        let branchB = AgentWorkflowNode(name: "Remote Branch", agentInstanceID: roleB)
+        var def = AgentWorkflowDefinition(
+            name: "R4ParallelRace",
+            hostID: hostA,
+            nodes: [kickoff, branchA, branchB],
+            edges: [.init(source: kickoff.id, target: branchA.id), .init(source: kickoff.id, target: branchB.id)],
+            entryNodeID: kickoff.id,
+            initialInput: .init(text: "Parallel task"),
+            participants: [
+                .init(agentInstanceID: roleA, name: "Local A"),
+                .init(agentInstanceID: roleB, name: "Remote B"),
+            ]
+        )
+        def.usesRoles = true
+        def.agentTargets = [roleA: instA.target]
+        let savedDef = try await storeA.saveDefinition(def, expectedRevision: nil)
+        let run = try await storeA.start(
+            definitionID: savedDef.id,
+            expectedRevision: savedDef.revision,
+            requestID: UUID(),
+            now: clock.value,
+            authorizationExpiresAt: clock.value.addingTimeInterval(3_600),
+            roleBindings: [roleA: instA.target, roleB: instB.target],
+            startRoomID: roomID
+        )
+        let accepted = try await storeA.update(runID: run.id) { execution in
+            _ = try execution.prepareInvocation(nodeID: kickoff.id, now: clock.value)
+            let callA = try execution.prepareInvocation(nodeID: branchA.id, now: clock.value)
+            try execution.beginWriting(invocationID: callA.id, instance: instA, now: clock.value)
+            try execution.didWrite(invocationID: callA.id)
+            try execution.accept(invocationID: callA.id, instance: instA, nativeTurnID: "turn-a", transcriptPath: transcriptA.path)
+            let callB = try execution.prepareInvocation(nodeID: branchB.id, now: clock.value)
+            try execution.beginWriting(invocationID: callB.id, instance: instB, now: clock.value)
+            try execution.didWrite(invocationID: callB.id)
+            try execution.accept(invocationID: callB.id, instance: instB, nativeTurnID: "turn-b", transcriptPath: "/tmp/b.jsonl")
+        }
+        let callA = try #require(accepted.invocations.first { $0.nodeID == branchA.id })
+        let rows: [[String: Any]] = [
+            ["type": "session_meta", "payload": ["id": instA.conversationID]],
+            ["type": "event_msg", "timestamp": now.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)), "payload": ["type": "task_started", "turn_id": "turn-a"]],
+            ["type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": callA.submissionText(pluginID: "codex")]]]],
+        ]
+        let data = try rows.reduce(into: Data()) { acc, row in
+            try acc.append(JSONSerialization.data(withJSONObject: row))
+            acc.append(10)
+        }
+        try data.write(to: transcriptA, options: .atomic)
+
+        let switchedB = makeObservation(
+            pid: 637, runtimeID: rtB2, paneID: "%2", paneUUID: instB.workspacePane.paneID,
+            displayName: "Remote B", workingDirectory: "/work/b"
+        ).instance(hostID: hostB, id: instB.id)
+
+        let restartedStore = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        let scheduled = LockIsolated<[UUID]>([])
+        let peerClient = RemoteWorkflowPeerClient(
+            catalog: { _, _, _ in
+                var resp = RemoteWorkflowResponse()
+                resp.instances = [instB]
+                return resp
+            },
+            reserve: { _, _, _, _, _ in },
+            releaseReservation: { _, _ in },
+            dispatchInvocation: { _, _ in throw AgentWorkflowError("Must not resend") },
+            invocationStatus: { _, runID, invID in
+                RemoteWorkflowInvocationSnapshot(
+                    runID: runID,
+                    invocationID: invID,
+                    status: .running,
+                    instance: instB,
+                    nativeTurnID: "turn-b",
+                    transcriptPath: "/tmp/b.jsonl"
+                )
+            },
+            invocationResultText: { _, _, _, _ in throw AgentWorkflowError("Unused") },
+            controlInvocation: { _, _, _, _, _ in throw AgentWorkflowError("Unused") },
+            provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
+            verifyCandidate: { _, _, _, _ in }
+        )
+        let switchedDuringLocalInspect = LockIsolated(false)
+        let recovery = AgentWorkflowResultRecovery(
+            store: restartedStore,
+            inspect: { $0 },
+            inspectActiveSession: { instance in
+                if !switchedDuringLocalInspect.value {
+                    switchedDuringLocalInspect.setValue(true)
+                    // Simulate concurrent Room catalog refresh switching Remote B's process AFTER Step A & C remote checks!
+                    _ = try await restartedStore.reconcileRemote(hostID: hostB, roomID: roomID, instances: [switchedB])
+                }
+                return instance
+            },
+            provider: { _ in CodexPluginCore() },
+            originalProcessHasExited: { _ in false }
+        )
+        let service = AgentWorkflowService(
+            store: restartedStore,
+            scan: { _ in [obsA] },
+            schedule: { id in scheduled.withValue { $0.append(id) } },
+            recoverResults: { try await recovery.recover($0) },
+            backgroundRecovery: recovery,
+            remotePeerClient: peerClient,
+            now: { clock.value }
+        )
+
+        try await service.checkActiveRuns()
+        #expect(switchedDuringLocalInspect.value)
+        let paused = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+        // Entire parallel recovery MUST be rejected atomically and fail closed immediately!
+        #expect(paused.status == .paused && paused.restartRecoveryPending == nil && paused.automaticRetrySuppressed == true)
+        #expect(scheduled.value.isEmpty)
+    }
+
+    @Test("R4: Remote catalog disk-write failure after remote process switch refuses stale-identity recovery")
+    func r4RemoteCatalogWriteFailureRefusesStaleIdentityRecovery() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r4-write-fail-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let hostA = UUID(), hostB = UUID(), roomID = UUID()
+        let (_, rtA) = makePeer(pid: 638)
+        let (_, rtB) = makePeer(pid: 639)
+        let (_, rtB2) = makePeer(pid: 640)
+        let obsA = makeObservation(pid: 638, runtimeID: rtA, paneID: "%1", displayName: "Local A", workingDirectory: "/work/a")
+        let obsB = makeObservation(pid: 639, runtimeID: rtB, paneID: "%2", displayName: "Remote B", workingDirectory: "/work/b")
+
+        let clock = LockIsolated(now)
+        let ledgerURL = root.appendingPathComponent("coord.json")
+        let storeA = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        _ = try await storeA.reconcile([obsA])
+        let instB = obsB.instance(hostID: hostB, id: UUID())
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: roomID, instances: [instB])
+
+        let roleB = UUID()
+        let step1 = AgentWorkflowNode(name: "Remote Step", agentInstanceID: roleB)
+        var def = AgentWorkflowDefinition(
+            name: "R4WriteFail",
+            hostID: hostA,
+            nodes: [step1],
+            edges: [],
+            entryNodeID: step1.id,
+            initialInput: .init(text: "Task"),
+            participants: [.init(agentInstanceID: roleB, name: "Remote B")]
+        )
+        def.usesRoles = true
+        let savedDef = try await storeA.saveDefinition(def, expectedRevision: nil)
+        let run = try await storeA.start(
+            definitionID: savedDef.id,
+            expectedRevision: savedDef.revision,
+            requestID: UUID(),
+            now: clock.value,
+            authorizationExpiresAt: clock.value.addingTimeInterval(3_600),
+            roleBindings: [roleB: instB.target],
+            startRoomID: roomID
+        )
+        _ = try await storeA.update(runID: run.id) { execution in
+            let created = try execution.prepareInvocation(nodeID: step1.id, now: clock.value)
+            try execution.beginWriting(invocationID: created.id, instance: instB, now: clock.value)
+            try execution.didWrite(invocationID: created.id)
+            try execution.accept(invocationID: created.id, instance: instB, nativeTurnID: "turn-b", transcriptPath: "/tmp/b.jsonl")
+        }
+
+        let switchedB = makeObservation(
+            pid: 640, runtimeID: rtB2, paneID: "%2", paneUUID: instB.workspacePane.paneID,
+            displayName: "Remote B", workingDirectory: "/work/b"
+        ).instance(hostID: hostB, id: instB.id)
+
+        let restartedStore = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        _ = try await restartedStore.snapshot()
+        let failFirstCatalogWrite = LockIsolated(true)
+        let scheduled = LockIsolated<[UUID]>([])
+        let peerClient = RemoteWorkflowPeerClient(
+            catalog: { _, _, _ in
+                if failFirstCatalogWrite.withValue({ flag -> Bool in
+                    if flag { flag = false; return true }
+                    return false
+                }) {
+                    // Make ledger directory read-only so `store.reconcileRemote` fails to persist `[switchedB]`!
+                    try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
+                }
+                var resp = RemoteWorkflowResponse()
+                resp.instances = [switchedB]
+                return resp
+            },
+            reserve: { _, _, _, _, _ in },
+            releaseReservation: { _, _ in },
+            dispatchInvocation: { _, _ in throw AgentWorkflowError("Must not resend") },
+            invocationStatus: { _, runID, invID in
+                // Restore write permission BEFORE returning stale `.running` snapshot so recovery would commit if it had marked host refreshed!
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+                return RemoteWorkflowInvocationSnapshot(
+                    runID: runID,
+                    invocationID: invID,
+                    status: .running,
+                    instance: instB,
+                    nativeTurnID: "turn-b",
+                    transcriptPath: "/tmp/b.jsonl"
+                )
+            },
+            invocationResultText: { _, _, _, _ in throw AgentWorkflowError("Unused") },
+            controlInvocation: { _, _, _, _, _ in throw AgentWorkflowError("Unused") },
+            provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
+            verifyCandidate: { _, _, _, _ in }
+        )
+        let service = AgentWorkflowService(
+            store: restartedStore,
+            scan: { _ in [obsA] },
+            schedule: { id in scheduled.withValue { $0.append(id) } },
+            remotePeerClient: peerClient,
+            now: { clock.value }
+        )
+
+        // Poll 1: `reconcileRemote` failed to persist -> MUST NOT use stale `instB` catalog to recover!
+        try await service.checkActiveRuns()
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        let afterPoll1 = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+        #expect(afterPoll1.status == .paused && afterPoll1.restartRecoveryPending == true)
+        #expect(afterPoll1.invocations[0].status == .uncertain)
+        #expect(scheduled.value.isEmpty)
+
+        // Poll 2: disk writable -> `reconcileRemote` persists `[switchedB]` and immediately fails closed!
+        try await service.checkActiveRuns()
+        let afterPoll2 = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+        #expect(afterPoll2.status == .paused && afterPoll2.restartRecoveryPending == nil)
+        #expect(afterPoll2.invocations[0].status == .uncertain)
+        #expect(scheduled.value.isEmpty)
+    }
+
+    @Test("R11: Local restart recovery retries transient verifyRemoteCandidate RPC errors (including ViewerRelayClientError.transportFailed) without failing or re-running Agent, while deterministic rejection blocks", arguments: ["ok", "timeout-then-ok", "relay-transport-failed-then-ok", "deterministic-reject", "command-failed-reject"])
+    func r11LocalRecoveryVerifiesRemotePublisherCandidate(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r11-\(mode)-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostA = UUID(), hostB = UUID(), roomID = UUID()
+        let (_, rtA) = makePeer(pid: 641)
+        let (_, rtB) = makePeer(pid: 642)
+        let obsA = makeObservation(pid: 641, runtimeID: rtA, paneID: "%1", displayName: "Local Verifier", workingDirectory: "/work/a")
+        let obsB = makeObservation(pid: 642, runtimeID: rtB, paneID: "%2", displayName: "Remote Publisher", workingDirectory: "/work/remote-pub")
+
+        let clock = LockIsolated(now)
+        let ledgerURL = root.appendingPathComponent("coord.json")
+        let transcript = root.appendingPathComponent("codex-a.jsonl")
+        let storeA = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        let instA = try await storeA.reconcile([obsA])[0]
+        let instB = obsB.instance(hostID: hostB, id: UUID())
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: roomID, instances: [instB])
+
+        let roleA = UUID(), roleB = UUID()
+        let verifyNode = AgentWorkflowNode(name: "Verify", agentInstanceID: roleA)
+        let gateNode = AgentWorkflowNode(name: "Approve Release", approval: "Approve remote publish", requiresArtifacts: true)
+        var publishNode = AgentWorkflowNode(name: "Publish", agentInstanceID: roleB, input: .init(text: "Publish"))
+        publishNode.approvalID = gateNode.id
+        let publishNodeID = publishNode.id
+        var def = AgentWorkflowDefinition(
+            name: "R11CrossHostRelease",
+            hostID: hostA,
+            nodes: [verifyNode, gateNode, publishNode],
+            edges: [.init(source: verifyNode.id, target: gateNode.id), .init(source: gateNode.id, target: publishNodeID)],
+            entryNodeID: verifyNode.id,
+            initialInput: .init(text: "Release"),
+            participants: [
+                .init(agentInstanceID: roleA, name: "Local Verifier"),
+                .init(agentInstanceID: roleB, name: "Remote Publisher"),
+            ]
+        )
+        def.usesRoles = true
+        def.agentTargets = [roleA: instA.target]
+        let savedDef = try await storeA.saveDefinition(def, expectedRevision: nil)
+        let run = try await storeA.start(
+            definitionID: savedDef.id,
+            expectedRevision: savedDef.revision,
+            requestID: UUID(),
+            now: clock.value,
+            authorizationExpiresAt: clock.value.addingTimeInterval(3_600),
+            roleBindings: [roleA: instA.target, roleB: instB.target],
+            startRoomID: roomID
+        )
+        let accepted = try await storeA.update(runID: run.id) { execution in
+            let call = try execution.prepareInvocation(nodeID: verifyNode.id, now: clock.value)
+            try execution.beginWriting(invocationID: call.id, instance: instA, now: clock.value)
+            try execution.didWrite(invocationID: call.id)
+            try execution.accept(invocationID: call.id, instance: instA, nativeTurnID: "turn-v", transcriptPath: transcript.path)
+        }
+        let manifest = AgentWorkflowCandidate(
+            target: "prod", commit: String(repeating: "b", count: 40),
+            evidence: "all checks green", risk: "low", rollback: "revert",
+            artifacts: [.init(path: "dist/app.zip", sha256: String(repeating: "c", count: 64))]
+        )
+        let manifestText = try #require(String(bytes: JSONEncoder().encode(manifest), encoding: .utf8))
+        let rows: [[String: Any]] = [
+            ["type": "session_meta", "payload": ["id": instA.conversationID]],
+            ["type": "event_msg", "timestamp": clock.value.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)), "payload": ["type": "task_started", "turn_id": "turn-v"]],
+            ["type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": accepted.invocations[0].submissionText(pluginID: "codex")]]]],
+            ["type": "event_msg", "payload": ["type": "task_complete", "turn_id": "turn-v", "last_agent_message": manifestText]],
+        ]
+        let data = try rows.reduce(into: Data()) { acc, row in
+            try acc.append(JSONSerialization.data(withJSONObject: row))
+            acc.append(10)
+        }
+        try data.write(to: transcript, options: .atomic)
+
+        let restartedStore = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        let remoteVerifyCount = LockIsolated(0)
+        let scheduled = LockIsolated<[UUID]>([])
+        let peerClient = RemoteWorkflowPeerClient(
+            catalog: { _, _, _ in
+                var resp = RemoteWorkflowResponse()
+                resp.instances = [instB]
+                return resp
+            },
+            reserve: { _, _, _, _, _ in },
+            releaseReservation: { _, _ in },
+            dispatchInvocation: { _, _ in throw AgentWorkflowError("Unused") },
+            invocationStatus: { _, _, _ in throw AgentWorkflowError("Unused") },
+            invocationResultText: { _, _, _, _ in throw AgentWorkflowError("Unused") },
+            controlInvocation: { _, _, _, _, _ in throw AgentWorkflowError("Unused") },
+            provisionRole: { _, _ in throw AgentWorkflowError("Unused") },
+            verifyCandidate: { targetHost, targetRoom, directory, text in
+                #expect(targetHost == hostB && targetRoom == roomID && directory == "/work/remote-pub" && text == manifestText)
+                let attempt = remoteVerifyCount.withValue { count -> Int in
+                    count += 1
+                    return count
+                }
+                if mode == "timeout-then-ok", attempt == 1 {
+                    throw AgentWorkflowError("Request timed out")
+                }
+                if mode == "relay-transport-failed-then-ok", attempt == 1 {
+                    throw ViewerRelayClientError.transportFailed("Unable to send relay message")
+                }
+                if mode == "deterministic-reject" {
+                    throw AgentWorkflowError("A release artifact changed. Prepare a fresh proposal.")
+                }
+                if mode == "command-failed-reject" {
+                    throw ViewerRelayClientError.commandFailed("A release artifact changed. Prepare a fresh proposal.")
+                }
+            }
+        )
+        let recovery = AgentWorkflowResultRecovery(
+            store: restartedStore,
+            inspect: { $0 },
+            provider: { _ in CodexPluginCore() },
+            verifyRemoteCandidate: { host, room, dir, text in
+                try await peerClient.verifyCandidate(host, room, dir, text)
+            },
+            originalProcessHasExited: { _ in false }
+        )
+        let service = AgentWorkflowService(
+            store: restartedStore,
+            scan: { _ in [obsA] },
+            schedule: { id in scheduled.withValue { $0.append(id) } },
+            recoverResults: { try await recovery.recover($0) },
+            backgroundRecovery: recovery,
+            remotePeerClient: peerClient,
+            now: { clock.value }
+        )
+
+        try await service.checkActiveRuns()
+        switch mode {
+        case "timeout-then-ok", "relay-transport-failed-then-ok":
+            // Poll 1: transient RPC / Relay failure keeps run in Recovering WITHOUT failing or re-running the Agent!
+            let waiting = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+            #expect(remoteVerifyCount.value == 1)
+            #expect(waiting.status == .paused && waiting.restartRecoveryPending == true)
+            #expect(waiting.invocations.count == 1 && waiting.invocations[0].status == .uncertain)
+            #expect(scheduled.value.isEmpty)
+
+            // Poll 2 after 10s: RPC recovers and settles the SAME succeeded invocation without re-running!
+            clock.withValue { $0 = $0.addingTimeInterval(10) }
+            try await service.checkActiveRuns()
+            let recovered = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+            #expect(remoteVerifyCount.value == 2)
+            #expect(recovered.status == .running && recovered.restartRecoveryPending == nil)
+            #expect(recovered.invocations.count == 1 && recovered.invocations[0].status == .succeeded)
+            #expect(recovered.invocations[0].result?.candidateVerified == true)
+        case "deterministic-reject", "command-failed-reject":
+            let rejected = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+            #expect(remoteVerifyCount.value == 1)
+            #expect(rejected.status == .paused && rejected.restartRecoveryPending == nil)
+            #expect(rejected.invocations.count == 1 && rejected.invocations[0].status == .failed)
+            #expect(rejected.invocations[0].result?.candidateVerified != true)
+            #expect(scheduled.value.isEmpty)
+        default:
+            let recovered = try #require(try await restartedStore.snapshot().runs.first { $0.id == run.id })
+            #expect(remoteVerifyCount.value == 1)
+            #expect(recovered.status == .running && recovered.restartRecoveryPending == nil)
+            #expect(recovered.invocations.count == 1 && recovered.invocations[0].status == .succeeded)
+            #expect(recovered.invocations[0].result?.candidateVerified == true)
+        }
+    }
+
+    @Test("R11: Live Stop via AgentWorkflowCompletionMonitor retries transient remote verification without failing or re-running Agent, while deterministic rejection fails", arguments: ["timeout-then-ok", "relay-transport-failed-then-ok", "deterministic-command-failed"])
+    func r11LiveStopViaCompletionMonitorRetriesTransientRemoteVerification(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r11-live-stop-\(mode)-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostA = UUID(), hostB = UUID(), roomID = UUID()
+        let (_, rtA) = makePeer(pid: 643)
+        let (_, rtB) = makePeer(pid: 644)
+        let obsA = makeObservation(pid: 643, runtimeID: rtA, paneID: "%1", displayName: "Local Verifier", workingDirectory: "/work/a")
+        let obsB = makeObservation(pid: 644, runtimeID: rtB, paneID: "%2", displayName: "Remote Publisher", workingDirectory: "/work/remote-pub")
+
+        let ledgerURL = root.appendingPathComponent("coord.json")
+        let transcript = root.appendingPathComponent("codex-a.jsonl")
+        let storeA = AgentWorkflowStore(fileURL: ledgerURL, hostID: hostA)
+        let instA = try await storeA.reconcile([obsA])[0]
+        let instB = obsB.instance(hostID: hostB, id: UUID())
+        _ = try await storeA.reconcileRemote(hostID: hostB, roomID: roomID, instances: [instB])
+
+        let roleA = UUID(), roleB = UUID()
+        let verifyNode = AgentWorkflowNode(name: "Verify", agentInstanceID: roleA)
+        let gateNode = AgentWorkflowNode(name: "Approve Release", approval: "Approve remote publish", requiresArtifacts: true)
+        var publishNode = AgentWorkflowNode(name: "Publish", agentInstanceID: roleB, input: .init(text: "Publish"))
+        publishNode.approvalID = gateNode.id
+        let publishNodeID = publishNode.id
+        var def = AgentWorkflowDefinition(
+            name: "R11LiveStop",
+            hostID: hostA,
+            nodes: [verifyNode, gateNode, publishNode],
+            edges: [.init(source: verifyNode.id, target: gateNode.id), .init(source: gateNode.id, target: publishNodeID)],
+            entryNodeID: verifyNode.id,
+            initialInput: .init(text: "Release"),
+            participants: [
+                .init(agentInstanceID: roleA, name: "Local Verifier"),
+                .init(agentInstanceID: roleB, name: "Remote Publisher"),
+            ]
+        )
+        def.usesRoles = true
+        def.agentTargets = [roleA: instA.target]
+        let savedDef = try await storeA.saveDefinition(def, expectedRevision: nil)
+        let run = try await storeA.start(
+            definitionID: savedDef.id,
+            expectedRevision: savedDef.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [roleA: instA.target, roleB: instB.target],
+            startRoomID: roomID
+        )
+        let accepted = try await storeA.update(runID: run.id) { execution in
+            let call = try execution.prepareInvocation(nodeID: verifyNode.id, now: now)
+            try execution.beginWriting(invocationID: call.id, instance: instA, now: now)
+            try execution.didWrite(invocationID: call.id)
+            try execution.accept(invocationID: call.id, instance: instA, nativeTurnID: "turn-v", transcriptPath: transcript.path)
+        }
+        let call = accepted.invocations[0]
+        let manifest = AgentWorkflowCandidate(
+            target: "prod", commit: String(repeating: "b", count: 40),
+            evidence: "all checks green", risk: "low", rollback: "revert",
+            artifacts: [.init(path: "dist/app.zip", sha256: String(repeating: "c", count: 64))]
+        )
+        let manifestText = try #require(String(bytes: JSONEncoder().encode(manifest), encoding: .utf8))
+        let rows: [[String: Any]] = [
+            ["type": "session_meta", "payload": ["id": instA.conversationID]],
+            ["type": "event_msg", "timestamp": now.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)), "payload": ["type": "task_started", "turn_id": "turn-v"]],
+            ["type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": call.submissionText(pluginID: "codex")]]]],
+            ["type": "event_msg", "payload": ["type": "task_complete", "turn_id": "turn-v", "last_agent_message": manifestText]],
+        ]
+        let data = try rows.reduce(into: Data()) { acc, row in
+            try acc.append(JSONSerialization.data(withJSONObject: row))
+            acc.append(10)
+        }
+        try data.write(to: transcript, options: .atomic)
+
+        let remoteVerifyCount = LockIsolated(0)
+        let writeCount = LockIsolated(0)
+        let runner = AgentWorkflowRunner(
+            store: storeA,
+            transport: AgentWorkflowTransport(
+                inspect: { $0 },
+                prepare: { _, _ in },
+                write: { _, _ in writeCount.withValue { $0 += 1 } }
+            ),
+            verifyRemoteCandidate: { targetHost, targetRoom, directory, text in
+                #expect(targetHost == hostB && targetRoom == roomID && directory == "/work/remote-pub" && text == manifestText)
+                let attempt = remoteVerifyCount.withValue { count -> Int in
+                    count += 1
+                    return count
+                }
+                if mode == "timeout-then-ok", attempt == 1 {
+                    throw AgentWorkflowError("Request timed out")
+                }
+                if mode == "relay-transport-failed-then-ok", attempt == 1 {
+                    throw ViewerRelayClientError.transportFailed("Unable to send relay message")
+                }
+                if mode == "deterministic-command-failed" {
+                    throw ViewerRelayClientError.commandFailed("A release artifact changed. Prepare a fresh proposal.")
+                }
+            },
+            now: { now },
+            onFailure: { Issue.record("\($0)") }
+        )
+        let monitor = AgentWorkflowCompletionMonitor(
+            store: storeA,
+            runner: runner,
+            inspect: { $0 },
+            onFailure: { Issue.record("\($0)") }
+        )
+        let stopEvent = PluginWorkflowEvent(
+            kind: .stopCandidate,
+            nativeTurnID: "turn-v",
+            transcriptPath: transcript.path,
+            text: manifestText
+        )
+        let context = AgentWorkflowTurnContext(
+            runID: run.id,
+            invocation: call,
+            instance: instA,
+            candidate: stopEvent,
+            hookStartedAt: now
+        )
+        _ = try await storeA.recordCompletionEvidence(context)
+        await monitor.verify(context, provider: CodexPluginCore())
+
+        if mode == "deterministic-command-failed" {
+            try await waitUntil {
+                (try? await storeA.snapshot().runs.first { $0.id == run.id }?.invocations.first(where: { $0.id == call.id })?.status) == .failed
+            }
+            let failedRun = try #require(try await storeA.snapshot().runs.first { $0.id == run.id })
+            #expect(remoteVerifyCount.value == 1)
+            #expect(failedRun.status == .paused)
+            #expect(failedRun.invocations.count == 1 && failedRun.invocations[0].status == .failed)
+            #expect(failedRun.invocations[0].result?.candidateVerified != true)
+            #expect(writeCount.value == 0)
+        } else {
+            try await waitUntil {
+                (try? await storeA.snapshot().runs.first { $0.id == run.id }?.invocations.first(where: { $0.id == call.id })?.status) == .succeeded
+            }
+            let settledRun = try #require(try await storeA.snapshot().runs.first { $0.id == run.id })
+            #expect(remoteVerifyCount.value == 2)
+            let verifyCalls = settledRun.invocations.filter { $0.nodeID == verifyNode.id }
+            #expect(verifyCalls.count == 1 && verifyCalls[0].status == .succeeded)
+            #expect(verifyCalls[0].result?.candidateVerified == true)
+            #expect(writeCount.value == 0)
+        }
+        await monitor.shutdown()
+        await runner.shutdown()
+    }
+
     // MARK: - Test Helpers
 
     private actor SuspensionGate {
@@ -6092,5 +7352,382 @@ struct CrossHostRoomWorkflowTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         Issue.record("Timed out waiting for async workflow condition.")
+    }
+
+    @Test("Round 1 #2/#4/#6: Resume fails closed on remote catalog error, fetches homeDirectory for deferred-only remote Host, and remote Fresh provision checks Room existence before launch")
+    func resumeRemoteCatalogFailClosedDeferredOnlyHomeAndRemoteProvisionRoomCheck() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r1-xw-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let hostA = UUID()
+        let hostB = UUID()
+        let roomID = UUID()
+        let devRole = UUID()
+        let revRole = UUID()
+
+        let paneA = WorkspacePaneIdentity(serverID: "srv-a", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let paneB = WorkspacePaneIdentity(serverID: "srv-b", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let obsA = AgentWorkflowObservation(
+            pluginID: "codex", processID: 101, processRuntimeID: "rt-a-101",
+            workspacePane: paneA, paneID: "%1", conversationID: "conv-a",
+            displayName: "Dev A", workingDirectory: "/Users/alice/repo",
+            capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+        )
+        let instBInitial = AgentWorkflowInstance(
+            hostID: hostB, pluginID: "codex", processID: 202, processRuntimeID: "rt-b-202",
+            workspacePane: paneB, paneID: "%2", conversationID: "conv-b",
+            displayName: "Rev B", workingDirectory: "/Users/bob/repo",
+            capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+        )
+
+        let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA)
+        let instA = try await storeA.reconcile([obsA])[0]
+        let failRemoteCatalog = LockIsolated(false)
+        let remoteInstancesBox = LockIsolated([instBInitial])
+
+        let peerClient = RemoteWorkflowPeerClient(
+            catalog: { _, _, _ in
+                if failRemoteCatalog.value {
+                    throw AgentWorkflowError("Remote Host B unreachable")
+                }
+                return RemoteWorkflowResponse(
+                    instances: remoteInstancesBox.value,
+                    homeDirectory: "/Users/bob"
+                )
+            },
+            reserve: { _, _, _, _, _ in },
+            releaseReservation: { _, _ in },
+            stageAttachmentChunk: { _, _ in true },
+            dispatchInvocation: { _, req in
+                RemoteWorkflowInvocationSnapshot(
+                    runID: req.runID,
+                    invocationID: req.invocation.id,
+                    status: .awaitingAcceptance,
+                    instance: instBInitial
+                )
+            },
+            invocationStatus: { _, runID, id in
+                RemoteWorkflowInvocationSnapshot(
+                    runID: runID,
+                    invocationID: id,
+                    status: .awaitingAcceptance,
+                    instance: instBInitial
+                )
+            },
+            invocationResultText: { _, _, _, _ in .init(text: "", nextOffset: nil, totalBytes: 0) },
+            controlInvocation: { _, _, runID, id, _ in
+                RemoteWorkflowInvocationSnapshot(
+                    runID: runID,
+                    invocationID: id,
+                    status: .running,
+                    instance: instBInitial
+                )
+            },
+            provisionRole: { _, _ in
+                AgentWorkflowProvisionedResult(instance: instBInitial, launchedModelSelection: nil)
+            },
+            verifyCandidate: { _, _, _, _ in }
+        )
+
+        let serviceA = AgentWorkflowService(
+            store: storeA,
+            scan: { _ in [obsA] },
+            schedule: { _ in },
+            hostHomeDirectory: { "/Users/alice" },
+            remotePeerClient: peerClient,
+            verifyRoomMembership: { _, _ in },
+            now: { now }
+        )
+
+        // Part 1 (#2): Cross-Host run where remote Host B's catalog fails during resume MUST fail closed!
+        let stepA = AgentWorkflowNode(name: "Dev", agentInstanceID: devRole, input: .init(text: "Build"))
+        let stepB = AgentWorkflowNode(name: "Rev", agentInstanceID: revRole, input: .init(text: "Review"))
+        var defLive = AgentWorkflowDefinition(
+            name: "Cross-Host Live",
+            hostID: hostA,
+            nodes: [stepA, stepB],
+            edges: [.init(source: stepA.id, target: stepB.id)],
+            entryNodeID: stepA.id,
+            participants: [.init(agentInstanceID: devRole, name: "Dev"), .init(agentInstanceID: revRole, name: "Rev")],
+            workingDirectory: "~/repo"
+        )
+        defLive.usesRoles = true
+        let savedLive = try await serviceA.save(defLive, expectedRevision: nil)
+        let startedLive = try await serviceA.start(
+            definitionID: savedLive.id,
+            expectedRevision: savedLive.revision,
+            requestID: UUID(),
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [devRole: instA.target, revRole: instBInitial.target],
+            startRoomID: roomID
+        )
+        let pausedLive = try await storeA.update(runID: startedLive.id) { $0.pause(reason: "Paused") }
+
+        failRemoteCatalog.setValue(true)
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await serviceA.resume(runID: pausedLive.id, expectedRevision: pausedLive.revision, roundLimit: nil)
+        }
+        let stillPaused = try #require(try await storeA.snapshot().runs.first { $0.id == pausedLive.id })
+        #expect(stillPaused.status == .paused)
+
+        // Restoring catalog lets valid run resume; then end it to free instA.
+        failRemoteCatalog.setValue(false)
+        let resumedLive = try await serviceA.resume(runID: pausedLive.id, expectedRevision: pausedLive.revision, roundLimit: nil)
+        #expect(resumedLive.status == .running)
+        _ = try await storeA.update(runID: resumedLive.id) { $0.end() }
+
+        // Part 2 (#6): Deferred-only remote Host B (not yet in run.instances!) with `~/repo` target
+        // and Host B concrete directory `/Users/bob/repo` MUST still fetch Host B's `/Users/bob`
+        // homeDirectory on resume so `~/repo` expands to `/Users/bob/repo` rather than `/Users/alice/repo`!
+        let autoSpecB = AgentWorkflowAgentLaunchSpec(
+            pluginID: "codex",
+            destination: .newRoom,
+            workingDirectory: "/Users/bob/repo",
+            hostID: hostB
+        )
+        let startedDeferred = try await serviceA.start(
+            definitionID: savedLive.id,
+            expectedRevision: savedLive.revision,
+            requestID: UUID(),
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            roleBindings: [devRole: instA.target],
+            roleLaunchSpecs: [revRole: autoSpecB],
+            startRoomID: roomID
+        )
+        #expect(startedDeferred.instances.allSatisfy { $0.hostID == hostA })
+        #expect(startedDeferred.pinnedAutoCreateDirectories?[revRole] == "/Users/bob/repo")
+        let pausedDeferred = try await storeA.update(runID: startedDeferred.id) { $0.pause(reason: "Deferred pause") }
+        let resumedDeferred = try await serviceA.resume(
+            runID: pausedDeferred.id,
+            expectedRevision: pausedDeferred.revision,
+            roundLimit: nil
+        )
+        #expect(resumedDeferred.status == .running)
+        _ = try await storeA.update(runID: resumedDeferred.id) { $0.end() }
+
+        // Part 3 (#4 remote sibling): Participant Host Fresh `.provisionRole` checks `roomMembers` inside
+        // `verifyBeforeLaunch` so a Room deleted mid-preparation aborts BEFORE launching a tmux pane!
+        let delegatedB = AgentWorkflowDelegatedStore(fileURL: root.appendingPathComponent("del-b.json"), hostID: hostB)
+        let gateB = AgentWorkflowInputGate()
+        let roomExistsB = LockIsolated(true)
+        let remoteLaunchCount = LockIsolated(0)
+        let callerA = DelegatedWorkflowCaller(pairID: "pair-A", publicKey: "key-A", keyID: "kid-A")
+        let runtimeB = AgentWorkflowDelegatedRuntime(
+            delegatedStore: delegatedB,
+            gate: gateB,
+            temporaryDirectory: root.appendingPathComponent("del-b-tmp"),
+            isAuthorized: { _, pid in pid == roomID },
+            roomMembers: { pid in
+                guard pid == roomID, roomExistsB.value else {
+                    throw AgentWorkflowError("Room no longer exists.")
+                }
+                return []
+            },
+            bindProvisionedMember: { _, _ in },
+            localOccupiedAgents: { [] },
+            refreshCatalog: { [] },
+            inspectInput: { $0 },
+            inspectForFollowUp: { $0 },
+            submit: { _, _, _, _, _ in },
+            provisionRole: { _, _, verifyBeforeLaunch, _ in
+                // Simulate Room being deleted during preparation right before launch!
+                roomExistsB.setValue(false)
+                try await verifyBeforeLaunch()
+                remoteLaunchCount.withValue { $0 += 1 }
+                return AgentWorkflowProvisionedResult(instance: instBInitial, launchedModelSelection: nil)
+            },
+            now: { now }
+        )
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await runtimeB.handle(
+                .provisionRole(RemoteWorkflowProvisionRequest(
+                    roomID: roomID,
+                    runID: UUID(),
+                    roleID: revRole,
+                    roleName: "Rev",
+                    spec: autoSpecB,
+                    record: AgentWorkflowProvisionedRole(
+                        roleID: revRole,
+                        creationID: UUID(),
+                        pluginID: "codex",
+                        workingDirectory: "/Users/bob/repo",
+                        startedAt: now,
+                        hostID: hostB
+                    ),
+                    authorizationExpiresAt: now.addingTimeInterval(3_600)
+                )),
+                caller: callerA
+            )
+        }
+        #expect(remoteLaunchCount.value == 0)
+    }
+
+    @Test("Round 2 #2/#6: Cross-Host AgentWorkflowAutoResume refreshes remote catalog and homeDirectory, fails closed on offline or drift, and resumes aligned ~/repo across distinct homes")
+    func round2CrossHostAutoResumeRefreshesRemoteAndHonorsHostHomes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r2-autoresume-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let hostA = UUID(), hostB = UUID(), roomID = UUID()
+        let devRole = UUID(), revRole = UUID()
+        let gate = AgentWorkflowInputGate()
+
+        let paneA = WorkspacePaneIdentity(serverID: "srv-a", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let obsABox = LockIsolated(AgentWorkflowObservation(
+            pluginID: "codex", processID: 301, processRuntimeID: "rt-a-301",
+            workspacePane: paneA, paneID: "%1", conversationID: "conv-a-1",
+            displayName: "Dev A", workingDirectory: "/Users/alice/repo",
+            capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+        ))
+        let instBAligned = AgentWorkflowInstance(
+            hostID: hostB, pluginID: "codex", processID: 302, processRuntimeID: "rt-b-302",
+            workspacePane: .init(serverID: "srv-b", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%2", conversationID: "conv-b-1",
+            displayName: "Rev B", workingDirectory: "/Users/bob/repo",
+            capabilities: .init(maximumInputBytes: 256 * 1_024), readiness: .ready
+        )
+        let instBDrifted: AgentWorkflowInstance = {
+            var copy = instBAligned
+            copy.workingDirectory = "/Users/bob/other-worktree"
+            return copy
+        }()
+
+        let storeA = AgentWorkflowStore(fileURL: root.appendingPathComponent("a.json"), hostID: hostA, inputGate: gate)
+        _ = try await storeA.reconcile([obsABox.value])
+
+        let failRemoteBox = LockIsolated(false)
+        let remoteInstancesBox = LockIsolated([instBAligned])
+        let peerClient = RemoteWorkflowPeerClient(
+            catalog: { _, _, _ in
+                if failRemoteBox.value {
+                    throw AgentWorkflowError("Remote Host B is offline")
+                }
+                return RemoteWorkflowResponse(
+                    instances: remoteInstancesBox.value,
+                    homeDirectory: "/Users/bob"
+                )
+            },
+            reserve: { _, _, _, _, _ in },
+            releaseReservation: { _, _ in },
+            stageAttachmentChunk: { _, _ in true },
+            dispatchInvocation: { _, req in
+                RemoteWorkflowInvocationSnapshot(runID: req.runID, invocationID: req.invocation.id, status: .awaitingAcceptance, instance: instBAligned)
+            },
+            invocationStatus: { _, runID, id in
+                RemoteWorkflowInvocationSnapshot(runID: runID, invocationID: id, status: .awaitingAcceptance, instance: instBAligned)
+            },
+            invocationResultText: { _, _, _, _ in .init(text: "", nextOffset: nil, totalBytes: 0) },
+            controlInvocation: { _, _, runID, id, _ in
+                RemoteWorkflowInvocationSnapshot(runID: runID, invocationID: id, status: .running, instance: instBAligned)
+            },
+            provisionRole: { _, _ in AgentWorkflowProvisionedResult(instance: instBAligned, launchedModelSelection: nil) },
+            verifyCandidate: { _, _, _, _ in }
+        )
+
+        let serviceA = AgentWorkflowService(
+            store: storeA,
+            scan: { _ in [obsABox.value] },
+            schedule: { _ in },
+            hostHomeDirectory: { "/Users/alice" },
+            remotePeerClient: peerClient,
+            verifyRoomMembership: { _, _ in },
+            now: { now }
+        )
+
+        let stepA = AgentWorkflowNode(name: "Dev", agentInstanceID: devRole, input: .init(text: "Build"))
+        let stepB = AgentWorkflowNode(name: "Rev", agentInstanceID: revRole, input: .init(text: "Review"))
+        var def = AgentWorkflowDefinition(
+            name: "Cross-Host AutoResume",
+            hostID: hostA,
+            nodes: [stepA, stepB],
+            edges: [.init(source: stepA.id, target: stepB.id)],
+            entryNodeID: stepA.id,
+            participants: [.init(agentInstanceID: devRole, name: "Dev"), .init(agentInstanceID: revRole, name: "Rev")],
+            workingDirectory: "~/repo"
+        )
+        def.usesRoles = true
+        let savedDef = try await serviceA.save(def, expectedRevision: nil)
+
+        let scheduledRunIDs = LockIsolated<[UUID]>([])
+        let restartSeq = LockIsolated(0)
+        let autoResume = AgentWorkflowAutoResume(
+            store: storeA,
+            gate: gate,
+            restart: { _, original, _, _, _ in
+                let seq = restartSeq.withValue { v -> Int in v += 1; return v }
+                obsABox.withValue {
+                    $0.processID = 301 + Int32(seq)
+                    $0.processRuntimeID = "rt-a-restarted-\(seq)"
+                }
+                return try await serviceA.refreshInstancesCatalog().first { $0.agentID == original.agentID }!
+            },
+            refresh: { try await serviceA.refreshInstancesCatalog() },
+            prepareResumeContext: { run in try await serviceA.refreshParticipatingDirectoryContext(for: run) },
+            schedule: { run in scheduledRunIDs.withValue { $0.append(run.id) } },
+            now: { now }
+        )
+
+        func startAndFailLocalAuth() async throws -> UUID {
+            failRemoteBox.setValue(false)
+            remoteInstancesBox.setValue([instBAligned])
+            let currentLocal = try await serviceA.refreshInstancesCatalog()[0]
+            let started = try await serviceA.start(
+                definitionID: savedDef.id,
+                expectedRevision: savedDef.revision,
+                requestID: UUID(),
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                roleBindings: [devRole: currentLocal.target, revRole: instBAligned.target],
+                startRoomID: roomID
+            )
+            _ = try await storeA.update(runID: started.id) { execution in
+                let call = try execution.prepareInvocation(nodeID: stepA.id, now: now)
+                try execution.beginWriting(
+                    invocationID: call.id,
+                    instance: currentLocal,
+                    now: now,
+                    hostHomeDirectory: "/Users/alice",
+                    homeDirectoriesByHostID: [hostA: "/Users/alice", hostB: "/Users/bob"]
+                )
+                try execution.didWrite(invocationID: call.id)
+                try execution.accept(invocationID: call.id, instance: currentLocal, nativeTurnID: "turn-\(started.id.uuidString)", transcriptPath: "/tmp/t.jsonl")
+                try execution.fail(
+                    invocationID: call.id,
+                    instance: currentLocal,
+                    nativeTurnID: "turn-\(started.id.uuidString)",
+                    reason: "Your access token could not be refreshed. Please log out and sign in again."
+                )
+            }
+            return started.id
+        }
+
+        // Case 1: Remote Host B goes offline before auto-resume -> MUST fail closed and stay paused!
+        let runOfflineID = try await startAndFailLocalAuth()
+        failRemoteBox.setValue(true)
+        try await autoResume.check()
+        let afterOffline = try #require(try await storeA.snapshot().runs.first { $0.id == runOfflineID })
+        #expect(afterOffline.status == .paused)
+        #expect(afterOffline.issue?.contains("Automatic Exit and Resume stopped") == true)
+        #expect(!scheduledRunIDs.value.contains(runOfflineID))
+        _ = try await storeA.update(runID: runOfflineID) { $0.end() }
+
+        // Case 2: Remote Host B drifts to `/Users/bob/other-worktree` -> MUST detect drift via fresh remote catalog and stay paused!
+        let runDriftID = try await startAndFailLocalAuth()
+        remoteInstancesBox.setValue([instBDrifted])
+        try await autoResume.check()
+        let afterDrift = try #require(try await storeA.snapshot().runs.first { $0.id == runDriftID })
+        #expect(afterDrift.status == .paused)
+        #expect(afterDrift.issue?.contains("Automatic Exit and Resume stopped") == true)
+        #expect(!scheduledRunIDs.value.contains(runDriftID))
+        _ = try await storeA.update(runID: runDriftID) { $0.end() }
+
+        // Case 3 (Preserved / #6): Aligned `~/repo` across `/Users/alice/repo` and `/Users/bob/repo` resumes cleanly!
+        let runAlignedID = try await startAndFailLocalAuth()
+        try await autoResume.check()
+        let afterAligned = try #require(try await storeA.snapshot().runs.first { $0.id == runAlignedID })
+        #expect(afterAligned.status == .running)
+        #expect(scheduledRunIDs.value.contains(runAlignedID))
     }
 }

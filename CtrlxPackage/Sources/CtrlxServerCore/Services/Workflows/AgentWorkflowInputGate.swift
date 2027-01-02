@@ -26,6 +26,11 @@ final package class AgentWorkflowInputGate: Sendable {
     package struct Claim: Sendable {
         package let paneID: String
         package let generation: UInt64
+
+        package init(paneID: String, generation: UInt64) {
+            self.paneID = paneID
+            self.generation = generation
+        }
     }
 
     private struct Tail {
@@ -50,6 +55,16 @@ final package class AgentWorkflowInputGate: Sendable {
         var lastHumanEditAt: [String: Date] = [:]
         var reservationEpochByAgent: [AgentID: UInt64] = [:]
         var onHumanEdit: (@Sendable (String) -> Void)?
+        var additionalHumanEditObservers: [UUID: @Sendable (String) -> Void] = [:]
+
+        func allHumanEditHandlers() -> [@Sendable (String) -> Void] {
+            var handlers: [@Sendable (String) -> Void] = []
+            if let onHumanEdit {
+                handlers.append(onHumanEdit)
+            }
+            handlers.append(contentsOf: additionalHumanEditObservers.values)
+            return handlers
+        }
 
         mutating func bumpReservationEpoch(for agents: some Sequence<AgentID>) {
             for agentID in agents {
@@ -84,6 +99,17 @@ final package class AgentWorkflowInputGate: Sendable {
 
     package func setOnHumanEdit(_ handler: (@Sendable (String) -> Void)?) {
         state.withLock { $0.onHumanEdit = handler }
+    }
+
+    @discardableResult
+    package func addOnHumanEdit(_ handler: @escaping @Sendable (String) -> Void) -> UUID {
+        let id = UUID()
+        state.withLock { $0.additionalHumanEditObservers[id] = handler }
+        return id
+    }
+
+    package func removeOnHumanEdit(_ id: UUID) {
+        state.withLock { _ = $0.additionalHumanEditObservers.removeValue(forKey: id) }
     }
 
     package func reserveWorkflowAgents(_ agents: Set<AgentID>) {
@@ -340,6 +366,10 @@ final package class AgentWorkflowInputGate: Sendable {
         state.withLock { .init(paneID: paneID, generation: $0.generations[paneID, default: 0]) }
     }
 
+    package func currentGenerationsSnapshot() -> [String: UInt64] {
+        state.withLock { $0.generations }
+    }
+
     /// Pure availability check that never mutates the pane's input generation.
     package func canAcceptEdit(paneID: String) -> Bool {
         state.withLock { $0.restarts[paneID] != .exiting }
@@ -349,19 +379,21 @@ final package class AgentWorkflowInputGate: Sendable {
     /// event in the keyboard or Viewer queue. SIGTERM uses this same lock.
     package func admitEdit(paneID: String, receivedAt: ContinuousClock.Instant = .now) -> Bool {
         let refTime = now()
-        let (admitted, handler): (Bool, (@Sendable (String) -> Void)?) = state.withLock { state in
+        let (admitted, handlers): (Bool, [@Sendable (String) -> Void]) = state.withLock { state in
             // A delayed request for the previous reader must not revoke a fresh claim.
             if let lastExit = state.lastExit[paneID], receivedAt <= lastExit {
-                return (false, nil)
+                return (false, [])
             }
             state.generations[paneID, default: 0] &+= 1
             let allowed = state.restarts[paneID] != .exiting
             if allowed {
                 state.lastHumanEditAt[paneID] = refTime
             }
-            return (allowed, allowed ? state.onHumanEdit : nil)
+            return (allowed, allowed ? state.allHumanEditHandlers() : [])
         }
-        handler?(paneID)
+        for handler in handlers {
+            handler(paneID)
+        }
         return admitted
     }
 
@@ -478,7 +510,7 @@ final package class AgentWorkflowInputGate: Sendable {
         }
         let id = UUID()
         let refTime = now()
-        let (work, humanEditHandler): (Task<Value, Error>, (@Sendable (String) -> Void)?) = try state.withLock { state in
+        let (work, humanEditHandlers): (Task<Value, Error>, [@Sendable (String) -> Void]) = try state.withLock { state in
             if let navigationAgent, state.isReserved(navigationAgent, now: refTime) {
                 throw AgentWorkflowError("A Workflow is using this Agent. Use its Terminal for manual input.")
             }
@@ -534,9 +566,11 @@ final package class AgentWorkflowInputGate: Sendable {
                 }
             }
             state.tails[paneID] = Tail(id: id, task: chainTail)
-            return (work, notifyHumanEdit ? state.onHumanEdit : nil)
+            return (work, notifyHumanEdit ? state.allHumanEditHandlers() : [])
         }
-        humanEditHandler?(paneID)
+        for handler in humanEditHandlers {
+            handler(paneID)
+        }
         return try await withTaskCancellationHandler {
             try await work.value
         } onCancel: {

@@ -1,7 +1,7 @@
-import CtrlxServerCore
 import CryptoKit
 import CtrlxCore
 import CtrlxNetworking
+import CtrlxServerCore
 import Foundation
 
 /// Stored on the originating Orbie message. Child messages remain the only
@@ -38,15 +38,15 @@ package struct OrbieDelegationReport: Equatable, Sendable {
     }
 }
 
-extension AgentMessage {
-    package func acceptsDelegation(from caller: AgentWorkflowInstance) -> Bool {
+package extension AgentMessage {
+    func acceptsDelegation(from caller: AgentWorkflowInstance) -> Bool {
         instance.matchesBinding(caller) && instance.workingDirectory == caller.workingDirectory
             && status == .running && nativeEvent?.kind == .submitted && summaryOf == nil
     }
 }
 
-extension AgentMessageStore {
-    package func checkParent(_ id: UUID, caller: AgentWorkflowInstance) throws -> AgentMessage {
+package extension AgentMessageStore {
+    func checkParent(_ id: UUID, caller: AgentWorkflowInstance) throws -> AgentMessage {
         guard
             let saved = try message(id), saved.acceptsDelegation(from: caller) else {
             throw AgentWorkflowError("Delegate only from the current accepted Orbie request.")
@@ -54,7 +54,7 @@ extension AgentMessageStore {
         return saved
     }
 
-    package func reserveDelegation(parentID: UUID, caller: AgentWorkflowInstance, request: OrbieDelegation) throws -> OrbieDelegation {
+    func reserveDelegation(parentID: UUID, caller: AgentWorkflowInstance, request: OrbieDelegation) throws -> OrbieDelegation {
         let parent = try checkParent(parentID, caller: caller)
         if let link = parent.delegations?.first(where: { $0.requestID == request.requestID }) {
             guard link.fingerprint == request.fingerprint else { throw AgentWorkflowError("This delegation ID was used with different arguments.") }
@@ -69,7 +69,7 @@ extension AgentMessageStore {
         return request
     }
 
-    package func changeLink(parentID: UUID, messageID: UUID, _ change: @Sendable (inout OrbieDelegation) throws -> Void) throws {
+    func changeLink(parentID: UUID, messageID: UUID, _ change: @Sendable (inout OrbieDelegation) throws -> Void) throws {
         try update(parentID) { parent in
             guard var links = parent.delegations, let i = links.firstIndex(where: { $0.messageID == messageID }) else {
                 throw AgentWorkflowError("This delegation is no longer available.")
@@ -82,7 +82,7 @@ extension AgentMessageStore {
     /// A project tab has no Orbiter history. Verify both sides of the saved
     /// handoff, even after the tab closes or starts a different conversation.
     /// Also resolves verified multi-hop retries of the original delegated child.
-    package func delegatedMessage(_ id: UUID, target: String, parents: [UUID]) throws -> AgentMessage {
+    func delegatedMessage(_ id: UUID, target: String, parents: [UUID]) throws -> AgentMessage {
         guard
             let child = try message(id), let parentID = child.delegationParentID, parents.contains(parentID),
             target == "\(child.agentID.hostID)/\(child.agentID.paneID)",
@@ -99,7 +99,7 @@ extension AgentMessageStore {
 
     /// Pin the first observed process, even if it is still starting. A later
     /// refresh of the same pane may point at a different native conversation.
-    package func bindDelegation(parentID: UUID, messageID: UUID, caller: AgentWorkflowInstance, target: AgentWorkflowInstance) throws {
+    func bindDelegation(parentID: UUID, messageID: UUID, caller: AgentWorkflowInstance, target: AgentWorkflowInstance) throws {
         let parent = try checkParent(parentID, caller: caller)
         guard
             target.agentID != caller.agentID,
@@ -126,7 +126,7 @@ extension AgentMessageStore {
 
     /// A restart can interrupt recovery after the retry receipt is durable.
     /// Never substitute a later message from the same Agent.
-    package func verifiedRetry(of original: AgentMessage) throws -> AgentMessage? {
+    func verifiedRetry(of original: AgentMessage) throws -> AgentMessage? {
         guard
             let recovery = original.recovery, let retry = try message(recovery.retryMessageID),
             retry.retryOf == original.id, retry.instance.matchesConversation(original.instance),
@@ -135,7 +135,7 @@ extension AgentMessageStore {
         return retry
     }
 
-    package func pendingDelegations(in parentIDs: [UUID]) throws -> [(parentID: UUID, report: OrbieDelegationReport)] {
+    func pendingDelegations(in parentIDs: [UUID]) throws -> [(parentID: UUID, report: OrbieDelegationReport)] {
         // On a cold start the shared recovery scan populates trackedParents.
         _ = try recoverableReplies()
         var pending: [(UUID, OrbieDelegationReport)] = []
@@ -148,7 +148,7 @@ extension AgentMessageStore {
         return pending
     }
 
-    package func delegationReports(_ parent: AgentMessage) throws -> [OrbieDelegationReport] {
+    func delegationReports(_ parent: AgentMessage) throws -> [OrbieDelegationReport] {
         try (parent.delegations ?? []).map { link in
             if link.workflowDefinitionID != nil {
                 let report = link.workflowReport
@@ -219,8 +219,8 @@ extension AgentMessageStore {
     }
 }
 
-extension OrbieManagementService {
-    package func delegate(_ p: [String: JSONValue], caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
+package extension OrbieManagementService {
+    func delegate(_ p: [String: JSONValue], caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
         let existing = p["id"] != nil
         let common: Set = ["parentMessageID", "requestID", "directory", "text", "notify", "summarize"]
         try OrbieAPIParameters.only(p, common.union(existing ? ["id", "runtimeID", "conversationID", "sourceMessageID"] : ["title", "pluginID", "providerID", "model", "effort"]))
@@ -232,7 +232,7 @@ extension OrbieManagementService {
             directory.hasPrefix("/"), RoomDirectoryPath.isValid(directory), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             text.utf8.count <= 32_000, p["providerID"] == nil || p["providerID"]?.stringValue != nil,
             ["notify", "summarize"].allSatisfy({ p[$0] == nil || p[$0]?.boolValue != nil }) else {
-            throw AgentWorkflowError("Supply an absolute project directory and a nonblank brief up to 32 KB.")
+            throw AgentWorkflowError("Supply an absolute project folder and a nonblank brief up to 32 KB.")
         }
         if !existing {
             _ = try parseRawLaunchModelSelection(p)
@@ -336,7 +336,7 @@ extension OrbieManagementService {
             guard
                 let current,
                 current.agentID != caller.agentID, current.workingDirectory == directory else {
-                throw AgentWorkflowError("The target is not ready or its directory changed. Check the original request.")
+                throw AgentWorkflowError("The target is not ready or its folder changed. Check the original request.")
             }
             if existing {
                 if let preparedBot {
@@ -368,7 +368,7 @@ extension OrbieManagementService {
             let interaction = interaction
             let validate: @Sendable () async throws -> Void = {
                 let source = try await interaction.inspectBinding(caller)
-                guard source.workingDirectory == caller.workingDirectory else { throw AgentWorkflowError("The originating Orbie directory changed.") }
+                guard source.workingDirectory == caller.workingDirectory else { throw AgentWorkflowError("The originating Orbie folder changed.") }
                 _ = try await store.checkParent(parentID, caller: caller)
             }
             if let record {

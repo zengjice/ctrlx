@@ -23,20 +23,23 @@ final package class HostRoomTabLayouts {
         return Self.withLiveWindows(layout, catalog: catalog)
     }
 
-    /// Establish a human Files tab's position before publishing its open response.
+    /// Establish a human Files tab's position inside the Files automatic group
+    /// (never jumping ahead of terminal windows) before publishing its open response.
     package func placeNewHumanFile(_ id: UUID, sessionID: UUID, catalog: [RoomTabID], humanFiles: Set<RoomTabID>) throws {
         guard !editsInFlight.contains(sessionID) else {
             throw FileBrowserError.message("The session's tab layout is already being updated. Try again shortly.")
         }
         let tab = RoomTabID.file(id)
         var layout = snapshot(sessionID: sessionID, catalog: catalog)
-        let files = layout.order.filter { $0 != tab && humanFiles.contains($0) && layout.groups[$0] == nil } + [tab]
-        let members = Set(files)
-        let next = layout.order.first { !members.contains($0) }
-        for file in files {
-            guard layout.apply(.move(file, before: next, groupMembership: .leave), catalog: catalog) else {
-                throw FileBrowserError.message("The Files tab is no longer part of the session.")
+        let lastUngroupedFile = layout.order.last { candidate in
+            guard candidate != tab, layout.groups[candidate] == nil else { return false }
+            if case .file = candidate {
+                return true
             }
+            return false
+        }
+        guard layout.apply(.moveToEnd(tab, after: lastUngroupedFile, groupMembership: .leave), catalog: catalog) else {
+            throw FileBrowserError.message("The Files tab is no longer part of the session.")
         }
         var updated = layouts
         updated[sessionID] = layout
@@ -90,7 +93,7 @@ final package class HostRoomTabLayouts {
 
     package func beginMove(between rooms: Set<UUID>) throws {
         guard editsInFlight.isDisjoint(with: rooms) else {
-            throw FileBrowserError.message("A room's tab layout is already being updated. Try again shortly.")
+            throw FileBrowserError.message("A folder's tab layout is already being updated. Try again shortly.")
         }
         editsInFlight.formUnion(rooms)
     }
@@ -101,7 +104,7 @@ final package class HostRoomTabLayouts {
 
     package func recordMove(from source: UUID, to target: UUID, window: UUID, catalogs: [UUID: [RoomTabID]]) throws {
         guard let destination = catalogs[target], destination.contains(.window(window)) else {
-            throw FileBrowserError.message("Could not confirm the moved tab in the destination room.")
+            throw FileBrowserError.message("Could not confirm the moved tab in the destination folder.")
         }
         var updated = layouts
         for id in [source, target] {

@@ -94,7 +94,7 @@ public enum CloseWindowTabScenario {
         TestStep.macClickButton(titled: "Close tab")
 
         // Confirmation alert should appear with the process name
-        TestStep.macWaitForElement(titled: "Close Room?", timeout: 5)
+        TestStep.macWaitForElement(titled: "Close Folder?", timeout: 5)
         TestStep.macScreenshot(label: "mac-close-confirmation-alert")
 
         // 5. Press Escape to cancel — window should remain
@@ -116,12 +116,12 @@ public enum CloseWindowTabScenario {
         // The final tab requires session confirmation even when the shell is idle.
         TestStep.macClickButton(titled: "Close tab")
 
-        TestStep.macWaitForElement(titled: "Close Room?", timeout: 5)
+        TestStep.macWaitForElement(titled: "Close Folder?", timeout: 5)
         TestStep.macPressKey(.escape)
         TestStep.waitForTmuxDisplayMessage(target: "closetest:0", format: "#{session_windows}", contains: "1", timeout: 5)
         TestStep.macClickButton(titled: "Close tab")
-        TestStep.macWaitForElement(titled: "Close Room", timeout: 5)
-        TestStep.macCGClickElement(query: .allOf([.role("AXButton"), .label("Close Room")]))
+        TestStep.macWaitForElement(titled: "Close Folder", timeout: 5)
+        TestStep.macCGClickElement(query: .allOf([.role("AXButton"), .label("Close Folder")]))
 
         // Session should be gone since it was the last window
         TestStep.macWaitForElementToDisappear(titled: "closetest", timeout: 10)
@@ -148,10 +148,10 @@ public enum CloseWindowTabScenario {
         TestStep.wait(seconds: 2)
 
         // Right-click sidebar → Close Session
-        TestStep.macContextMenuClick(elementTitle: "forceclose", menuItem: "Close Room")
+        TestStep.macContextMenuClick(elementTitle: "forceclose", menuItem: "Close Folder")
 
         // Confirmation should appear since sleep is running
-        TestStep.macWaitForElement(titled: "Close Room?", timeout: 5)
+        TestStep.macWaitForElement(titled: "Close Folder?", timeout: 5)
         TestStep.macWaitForElementQuery(.anyTextMatches("Terminal 0: sleep"), timeout: 5)
         TestStep.macScreenshot(label: "mac-close-session-confirmation")
 

@@ -459,7 +459,13 @@ final class WorkspaceViewerRecovery {
                     }
                     if firstApplication {
                         for saved in layout.browserTabs where !tabs.openBrowserTabs.contains(where: { $0.id == saved.id }) {
-                            let tab = BrowserTab(id: saved.id, url: saved.url, displayTitle: saved.displayTitle, parentTabId: saved.parentId)
+                            let tab = BrowserTab(
+                                id: saved.id,
+                                url: saved.url,
+                                displayTitle: saved.displayTitle,
+                                parentTabId: saved.parentId,
+                                sourceRoomID: saved.sourceRoomID
+                            )
                             tabs.openBrowserTabs.append(tab)
                             tabs.browserStates[tab.id] = BrowserTabState(initialURL: tab.url)
                             let payload = TabDragPayload.browser(tab.id)

@@ -1,3 +1,5 @@
+import CtrlxNetworking
+
 struct WindowSelectionCandidate: Equatable, Hashable, Sendable {
     let windowId: String
     let paneId: String?
@@ -8,12 +10,22 @@ struct WindowSelectionCandidate: Equatable, Hashable, Sendable {
 
 struct InitialPaneSelection: Equatable, Sendable {
     private(set) var paneID: String?
+    /// Remains `true` while awaiting initial selection AND after `resolve(candidates:)`
+    /// auto-selects the target pane; cleared only by explicit user navigation (`cancel()`).
+    private(set) var allowsDeferredRoomRedirect: Bool
+
+    init(paneID: String?) {
+        self.paneID = paneID
+        self.allowsDeferredRoomRedirect = paneID != nil
+    }
+
     var isPending: Bool {
         paneID != nil
     }
 
     mutating func cancel() {
         paneID = nil
+        allowsDeferredRoomRedirect = false
     }
 
     mutating func resolve(candidates: [WindowSelectionCandidate]) -> WindowSelectionReconciliation {
@@ -22,9 +34,33 @@ struct InitialPaneSelection: Equatable, Sendable {
             selectedWindowId: nil, candidates: candidates, requestedPaneId: paneID
         )
         if case .select = selection {
-            cancel()
+            self.paneID = nil
         }
         return selection
+    }
+}
+
+enum DeferredRoomRedirectPolicy {
+    struct Trigger: Equatable, Sendable {
+        let claimedAgentIDs: Set<AgentID>
+        let allowsWorkspaceRoom: Bool
+        let targetIsLiveInCatalog: Bool
+    }
+
+    static func shouldRedirect(
+        scopedPaneID: String?,
+        allowsDeferredRedirect: Bool,
+        targetAgentID: AgentID?,
+        allowsWorkspaceRoom: Bool,
+        ownsTargetInRoom: Bool,
+        targetIsLiveInCatalog: Bool
+    ) -> Bool {
+        scopedPaneID == nil
+            && allowsDeferredRedirect
+            && targetAgentID != nil
+            && allowsWorkspaceRoom
+            && ownsTargetInRoom
+            && targetIsLiveInCatalog
     }
 }
 

@@ -29,6 +29,8 @@ struct BrowserTab: Identifiable, Equatable {
     var originWindowId: String?
     var sourcePaneID: String?
     var parentTabId: UUID?
+    /// Set when manually opened from a unified `WorkspaceRoom` (`nil` for Folder tabs).
+    var sourceRoomID: UUID?
     /// Native Chromium tabs (agent-owned or human-only) are transient. Never
     /// restore them as WebKit pages or grant a new Codex control over old tabs.
     var isAgentBrowser = false
@@ -45,7 +47,8 @@ struct BrowserTab: Identifiable, Equatable {
         displayTitle: String? = nil,
         originWindowId: String? = nil,
         sourcePaneID: String? = nil,
-        parentTabId: UUID? = nil
+        parentTabId: UUID? = nil,
+        sourceRoomID: UUID? = nil
     ) {
         self.id = id
         self.url = url
@@ -53,6 +56,7 @@ struct BrowserTab: Identifiable, Equatable {
         self.originWindowId = originWindowId
         self.sourcePaneID = sourcePaneID
         self.parentTabId = parentTabId
+        self.sourceRoomID = sourceRoomID
     }
 
     /// Label rendered on the tab strip. Falls back to the URL host (then a
@@ -1021,6 +1025,30 @@ struct PendingBrowserURLPrompt: Identifiable, Equatable {
     let windowId: String
     let hostId: String?
     let paneID: String
+    /// Frozen unified Room attribution captured when the link was clicked inside a Room.
+    let sourceRoomID: UUID?
+    let sourceHostID: UUID?
+    let sourceSessionID: UUID?
+
+    init(
+        url: URL,
+        sessionName: String,
+        windowId: String,
+        hostId: String?,
+        paneID: String,
+        sourceRoomID: UUID? = nil,
+        sourceHostID: UUID? = nil,
+        sourceSessionID: UUID? = nil
+    ) {
+        self.url = url
+        self.sessionName = sessionName
+        self.windowId = windowId
+        self.hostId = hostId
+        self.paneID = paneID
+        self.sourceRoomID = sourceRoomID
+        self.sourceHostID = sourceHostID
+        self.sourceSessionID = sourceSessionID
+    }
 }
 
 /// User's selection from the confirmation dialog.

@@ -160,10 +160,10 @@ public struct AgentForkConfiguration: Identifiable {
             targetDirectory = nil
         case let .otherDirectory(directory):
             guard directorySource != nil else {
-                throw AgentForkError("Forking into another directory is unavailable on this Host.")
+                throw AgentForkError("Forking into another folder is unavailable on this Host.")
             }
             guard RoomDirectoryPath.isValid(directory) else {
-                throw AgentForkError("Choose or enter an absolute Host directory or ~/… without control characters.")
+                throw AgentForkError("Choose or enter an absolute Host folder or ~/… without control characters.")
             }
             targetDirectory = directory == source.workingDirectory ? nil : directory
         }
@@ -358,23 +358,23 @@ public struct AgentForkPanel: View {
         }
         if isPortableSameAgentFork {
             switch destination {
-            case .currentDirectory: return "Context Fork in Current Directory"
-            case .otherDirectory: return "Context Fork in Other Directory"
+            case .currentDirectory: return "Context Fork in Current Folder"
+            case .otherDirectory: return "Context Fork in Other Folder"
             case .worktree: return "Context Fork in New Worktree"
             }
         }
         if isCrossAgentHandoff {
             switch destination {
             case .currentDirectory: return "Hand Off to \(targetDisplayName)"
-            case .otherDirectory: return "Hand Off to \(targetDisplayName) in Other Directory"
+            case .otherDirectory: return "Hand Off to \(targetDisplayName) in Other Folder"
             case .worktree: return "Hand Off to \(targetDisplayName) in New Worktree"
             }
         }
         switch destination {
         case .currentDirectory:
-            return "Fork in Current Directory"
+            return "Fork in Current Folder"
         case .otherDirectory:
-            return "Fork in Other Directory"
+            return "Fork in Other Folder"
         case .worktree:
             return "Fork in New Worktree"
         }
@@ -820,8 +820,9 @@ public struct AgentForkPanel: View {
 
     static func resolvedInitialHandoffProviderID(for option: AgentHandoffTargetOption?) -> String? {
         guard let option else { return nil }
-        if let defaultID = option.defaultProviderID,
-           option.providers.contains(where: { $0.id == defaultID }) {
+        if
+            let defaultID = option.defaultProviderID,
+            option.providers.contains(where: { $0.id == defaultID }) {
             return defaultID
         }
         return nil
@@ -1076,7 +1077,7 @@ public struct AgentForkPanel: View {
                     #endif
                         .accessibilityLabel("Fork Name")
                         .accessibilityIdentifier("agentFork.name")
-                    Text(destination == .worktree ? "Used for the window, branch and worktree directory." : "Used for the new window.")
+                    Text(destination == .worktree ? "Used for the window, branch and worktree folder." : "Used for the new window.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -1093,8 +1094,7 @@ public struct AgentForkPanel: View {
         }
     }
 
-    @ViewBuilder
-    private var targetAgentFields: some View {
+    @ViewBuilder private var targetAgentFields: some View {
         if let source, !handoffTargets.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 12) {
@@ -1132,8 +1132,7 @@ public struct AgentForkPanel: View {
         }
     }
 
-    @ViewBuilder
-    private var returnConversationFields: some View {
+    @ViewBuilder private var returnConversationFields: some View {
         let targets = preparation?.handoffReturnTargets?.filter { $0.source.pluginID == targetPluginID } ?? []
         if !targets.isEmpty {
             Picker("Conversation", selection: $returnToHandoffID) {
@@ -1165,10 +1164,9 @@ public struct AgentForkPanel: View {
         return option.displayName
     }
 
-    @ViewBuilder
-    private var modeDescription: some View {
+    @ViewBuilder private var modeDescription: some View {
         if returnToHandoffID != nil {
-            Text("Continues the previous Agent in its existing tab. Only new history is sent; pinned items are included explicitly. Its directory, model and Provider stay in place.")
+            Text("Continues the previous Agent in its existing tab. Only new history is sent; pinned items are included explicitly. Its folder, model and Provider stay in place.")
                 .font(.callout)
         } else if isPortableSameAgentFork {
             Label(
@@ -1186,8 +1184,7 @@ public struct AgentForkPanel: View {
         }
     }
 
-    @ViewBuilder
-    private var handoffFields: some View {
+    @ViewBuilder private var handoffFields: some View {
         if let preparation, preparation.source == source {
             if isLoadingHandoffPreview {
                 ProgressView("Loading context preview…")
@@ -1348,10 +1345,10 @@ public struct AgentForkPanel: View {
         }
         Text(directory).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
         if let directorySource = configuration.directorySource {
-            DisclosureGroup("Choose Other Directory", isExpanded: $showsDirectoryBrowser) {
+            DisclosureGroup("Choose Other Folder", isExpanded: $showsDirectoryBrowser) {
                 if showsDirectoryBrowser {
                     VStack(alignment: .leading, spacing: 8) {
-                        TextField("Directory on Host", text: $draftDirectory, prompt: Text(source.workingDirectory))
+                        TextField("Folder on Host", text: $draftDirectory, prompt: Text(source.workingDirectory))
                             .textFieldStyle(.roundedBorder)
                             .autocorrectionDisabled()
                         #if os(iOS)
@@ -1365,7 +1362,7 @@ public struct AgentForkPanel: View {
                             includeHidden: $includeHidden,
                             isCreatingDirectory: $isCreatingDirectory
                         )
-                        Button("Use This Directory") {
+                        Button("Use This Folder") {
                             let path = draftDirectory.isEmpty ? directory : draftDirectory
                             destination = path == source.workingDirectory || path == source.workingDirectory + "/" ? .currentDirectory : .otherDirectory(path)
                             showsDirectoryBrowser = false
@@ -1380,7 +1377,7 @@ public struct AgentForkPanel: View {
             .accessibilityIdentifier("agentFork.chooseDirectory")
         }
         if case .otherDirectory = destination {
-            Button("Use Source Directory") {
+            Button("Use Source Folder") {
                 destination = .currentDirectory
                 draftDirectory = ""
             }
@@ -1400,8 +1397,7 @@ public struct AgentForkPanel: View {
         .accessibilityIdentifier("agentFork.worktree")
     }
 
-    @ViewBuilder
-    private var providerFields: some View {
+    @ViewBuilder private var providerFields: some View {
         if let preparation, preparation.source == source {
             if isCrossAgentHandoff {
                 let providers = selectedTargetOption?.providers ?? []
@@ -1548,8 +1544,7 @@ public struct AgentForkPanel: View {
         }
     }
 
-    @ViewBuilder
-    private var worktreeFields: some View {
+    @ViewBuilder private var worktreeFields: some View {
         if let worktree = preparation?.worktree {
             WorktreeReview(
                 plan: worktree,
@@ -1559,7 +1554,7 @@ public struct AgentForkPanel: View {
             )
             .disabled(isLaunching)
         } else if let reason = preparation?.worktreeUnavailableReason {
-            Text("New worktree is unavailable: \(reason)\nYou can still continue in an existing directory.").font(.callout).foregroundStyle(.secondary)
+            Text("New worktree is unavailable: \(reason)\nYou can still continue in an existing folder.").font(.callout).foregroundStyle(.secondary)
         }
     }
 

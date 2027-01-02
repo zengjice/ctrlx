@@ -400,7 +400,7 @@ struct AgentForkConfigurationTests {
         let store = RoomStore()
         store.handleStateUpdate(SessionStateMessage(pairId: "office", paneStates: [:], supportsAgentFork: true))
         #expect(store.agentForkUnavailableReason(hostID: "office", isConnected: true) == nil)
-        #expect(store.agentForkUnavailableReason(hostID: "office", isConnected: true, requiresDirectory: true)?.contains("directory") == true)
+        #expect(store.agentForkUnavailableReason(hostID: "office", isConnected: true, requiresDirectory: true)?.contains("folder") == true)
         #expect(store.agentForkUnavailableReason(hostID: "office", isConnected: false)?.contains("offline") == true)
         #expect(store.agentForkUnavailableReason(hostID: "home", isConnected: true)?.contains("Update") == true)
         store.handleStateUpdate(SessionStateMessage(pairId: "office", paneStates: [:]))

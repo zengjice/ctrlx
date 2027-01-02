@@ -428,8 +428,7 @@
             }
         }
 
-        @ViewBuilder
-        private var botActions: some View {
+        @ViewBuilder private var botActions: some View {
             if snapshot?.botVersion == 1 {
                 Button("Create Orbiter…") { botRoute = .init(.create) }.disabled(!canOperate || snapshot?.enabled != true)
                 Button("Manage Orbiters…") { botRoute = .init(.directory) }.disabled(!canOperate)
@@ -462,7 +461,13 @@
                     workspace.hasPendingTerminalSelection = false
                     workspaces.recordSelection(workspace: workspace, window: window, paneID: route.paneID)
                     workspaces.selectSession(reference.sessionReference)
-                    openSession(.init(sessionName: route.sessionName, hostId: host.id, reference: reference.sessionReference))
+                    openSession(.init(
+                        sessionName: route.sessionName,
+                        hostId: host.id,
+                        reference: reference.sessionReference,
+                        paneSelection: .init(paneID: route.paneID),
+                        targetAgentID: current.agentID
+                    ))
                     dismiss()
                 } catch is CancellationError { }
                 catch { self.error = error.localizedDescription }

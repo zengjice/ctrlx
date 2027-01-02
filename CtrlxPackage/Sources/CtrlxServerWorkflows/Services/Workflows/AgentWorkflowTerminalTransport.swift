@@ -182,8 +182,13 @@ final package class AgentWorkflowTerminalTransport {
         package let resumedHookStartedAt: Date?
         package let completion: PluginWorkflowEvent?
         package let backgroundTurn: PluginWorkflowTurn?
+        package let checkInCount: Int?
+        package let consecutiveAutomaticCheckInCount: Int?
+        package let stepAutomaticCheckInCount: Int?
+        package let hasCheckInCounts: Bool
         package let transcriptByteCount: UInt64?
         package let transcriptModifiedAt: Date?
+        package let transcriptFileID: AgentWorkflowActivitySample.TranscriptFileID?
         package let hasTranscriptStats: Bool
         package let paneInputGeneration: UInt64?
         package let lastAgentActivityAt: Date?
@@ -196,8 +201,13 @@ final package class AgentWorkflowTerminalTransport {
             resumedHookStartedAt: Date? = nil,
             completion: PluginWorkflowEvent? = nil,
             backgroundTurn: PluginWorkflowTurn? = nil,
+            checkInCount: Int? = nil,
+            consecutiveAutomaticCheckInCount: Int? = nil,
+            stepAutomaticCheckInCount: Int? = nil,
+            hasCheckInCounts: Bool = false,
             transcriptByteCount: UInt64? = nil,
             transcriptModifiedAt: Date? = nil,
+            transcriptFileID: AgentWorkflowActivitySample.TranscriptFileID? = nil,
             hasTranscriptStats: Bool = false,
             paneInputGeneration: UInt64? = nil,
             lastAgentActivityAt: Date? = nil,
@@ -209,8 +219,13 @@ final package class AgentWorkflowTerminalTransport {
             self.resumedHookStartedAt = resumedHookStartedAt
             self.completion = completion
             self.backgroundTurn = backgroundTurn
+            self.checkInCount = checkInCount
+            self.consecutiveAutomaticCheckInCount = consecutiveAutomaticCheckInCount
+            self.stepAutomaticCheckInCount = stepAutomaticCheckInCount
+            self.hasCheckInCounts = hasCheckInCounts
             self.transcriptByteCount = transcriptByteCount
             self.transcriptModifiedAt = transcriptModifiedAt
+            self.transcriptFileID = transcriptFileID
             self.hasTranscriptStats = hasTranscriptStats
             self.paneInputGeneration = paneInputGeneration
             self.lastAgentActivityAt = lastAgentActivityAt
@@ -224,13 +239,18 @@ final package class AgentWorkflowTerminalTransport {
                 completionHookStartedAt: completionHookStartedAt,
                 resumedHookStartedAt: resumedHookStartedAt,
                 completion: completion,
-                backgroundTurn: backgroundTurn
+                backgroundTurn: backgroundTurn,
+                checkInCount: checkInCount,
+                consecutiveAutomaticCheckInCount: consecutiveAutomaticCheckInCount,
+                stepAutomaticCheckInCount: stepAutomaticCheckInCount,
+                hasCheckInCounts: hasCheckInCounts
             )
         }
 
         package func matches(
             invocation: AgentWorkflowInvocation,
             receipt: AgentWorkflowPendingReceipt?,
+            run: AgentWorkflowRun? = nil,
             paneID: String? = nil,
             inputGate: AgentWorkflowInputGate? = nil
         ) -> Bool {
@@ -243,6 +263,18 @@ final package class AgentWorkflowTerminalTransport {
                 receipt?.backgroundTurn == backgroundTurn else {
                 return false
             }
+            if hasCheckInCounts {
+                guard
+                    (invocation.checkInCount ?? 0) == (checkInCount ?? 0),
+                    invocation.effectiveConsecutiveAutomaticCheckInCount == (consecutiveAutomaticCheckInCount ?? 0) else {
+                    return false
+                }
+                if let stepAutomaticCheckInCount, let run {
+                    guard run.automaticCheckInCount(forNodeID: invocation.nodeID, round: invocation.round) == stepAutomaticCheckInCount else {
+                        return false
+                    }
+                }
+            }
             if let paneInputGeneration, let paneID, let inputGate {
                 guard inputGate.claim(paneID: paneID).generation == paneInputGeneration else {
                     return false
@@ -252,6 +284,9 @@ final package class AgentWorkflowTerminalTransport {
                 return true
             }
             let currentStats = AgentWorkflowActivitySample.transcriptStats(atPath: path)
+            if let transcriptFileID, currentStats.fileID != transcriptFileID {
+                return false
+            }
             return currentStats.byteCount == transcriptByteCount && currentStats.modifiedAt == transcriptModifiedAt
         }
     }
@@ -261,6 +296,7 @@ final package class AgentWorkflowTerminalTransport {
         package let isBackgroundWait: Bool
         package let isAutomatic: Bool
         package let maxAutomaticCheckIns: Int?
+        package let hardMaxAutomaticCheckIns: Int?
         package let expectedTurn: ExpectedTurn?
         package let initialLatestConversationTurn: PluginWorkflowTurn?
         package let now: Date
@@ -271,6 +307,7 @@ final package class AgentWorkflowTerminalTransport {
             isBackgroundWait: Bool = false,
             isAutomatic: Bool = true,
             maxAutomaticCheckIns: Int? = nil,
+            hardMaxAutomaticCheckIns: Int? = nil,
             expectedTurn: ExpectedTurn? = nil,
             initialLatestConversationTurn: PluginWorkflowTurn? = nil,
             now: Date = Date(),
@@ -280,6 +317,7 @@ final package class AgentWorkflowTerminalTransport {
             self.isBackgroundWait = isBackgroundWait
             self.isAutomatic = isAutomatic
             self.maxAutomaticCheckIns = maxAutomaticCheckIns
+            self.hardMaxAutomaticCheckIns = hardMaxAutomaticCheckIns
             self.expectedTurn = expectedTurn
             self.initialLatestConversationTurn = initialLatestConversationTurn
             self.now = now
@@ -291,6 +329,7 @@ final package class AgentWorkflowTerminalTransport {
                 && lhs.isBackgroundWait == rhs.isBackgroundWait
                 && lhs.isAutomatic == rhs.isAutomatic
                 && lhs.maxAutomaticCheckIns == rhs.maxAutomaticCheckIns
+                && lhs.hardMaxAutomaticCheckIns == rhs.hardMaxAutomaticCheckIns
                 && lhs.expectedTurn == rhs.expectedTurn
                 && lhs.initialLatestConversationTurn == rhs.initialLatestConversationTurn
                 && lhs.now == rhs.now
@@ -533,13 +572,13 @@ final package class AgentWorkflowTerminalTransport {
                         return
                     }
                 }
-                let preAuthStats: (path: String, byteCount: UInt64?, modifiedAt: Date?)? = if
+                let preAuthStats: (path: String, byteCount: UInt64?, modifiedAt: Date?, fileID: AgentWorkflowActivitySample.TranscriptFileID?)? = if
                     verifiedOwnership == nil,
                     let path, !path.isEmpty,
                     request.expectedTurn?.hasTranscriptStats != true {
                     {
                         let stats = AgentWorkflowActivitySample.transcriptStats(atPath: path)
-                        return (path, stats.byteCount, stats.modifiedAt)
+                        return (path, stats.byteCount, stats.modifiedAt, stats.fileID)
                     }()
                 } else {
                     nil
@@ -550,6 +589,7 @@ final package class AgentWorkflowTerminalTransport {
                     prompt: text,
                     isAutomatic: request.isAutomatic,
                     maxAutomaticCheckIns: request.maxAutomaticCheckIns,
+                    hardMaxAutomaticCheckIns: request.hardMaxAutomaticCheckIns,
                     expectedTurn: request.expectedTurn,
                     expectedLatestTurn: expectedLatestTurn,
                     now: request.now
@@ -566,10 +606,10 @@ final package class AgentWorkflowTerminalTransport {
                     return
                 }
                 authorization = permit
-                let expectedStats: (path: String, byteCount: UInt64?, modifiedAt: Date?)? = if
+                let expectedStats: (path: String, byteCount: UInt64?, modifiedAt: Date?, fileID: AgentWorkflowActivitySample.TranscriptFileID?)? = if
                     let expected = request.expectedTurn, expected.hasTranscriptStats,
                     let path = expected.transcriptPath ?? invocation.resultTranscriptPath, !path.isEmpty {
-                    (path, expected.transcriptByteCount, expected.transcriptModifiedAt)
+                    (path, expected.transcriptByteCount, expected.transcriptModifiedAt, expected.transcriptFileID)
                 } else {
                     preAuthStats
                 }
@@ -586,7 +626,10 @@ final package class AgentWorkflowTerminalTransport {
                     }
                     if let expectedStats {
                         let current = AgentWorkflowActivitySample.transcriptStats(atPath: expectedStats.path)
-                        if current.byteCount != expectedStats.byteCount || current.modifiedAt != expectedStats.modifiedAt {
+                        if
+                            current.byteCount != expectedStats.byteCount
+                            || current.modifiedAt != expectedStats.modifiedAt
+                            || (expectedStats.fileID != nil && current.fileID != expectedStats.fileID) {
                             throw CheckInStaleBeforeLaunch()
                         }
                     }
@@ -637,7 +680,12 @@ final package class AgentWorkflowTerminalTransport {
         }
         if let authorization {
             do {
-                try await store.finishCheckIn(invocation, authorization: authorization, written: written)
+                try await store.finishCheckIn(
+                    invocation,
+                    authorization: authorization,
+                    written: written,
+                    confirmedWritten: written && failure == nil
+                )
             } catch {
                 failure = error
                 onFailure("Could not save the workflow check-in outcome: \(error.localizedDescription)")
@@ -706,6 +754,10 @@ final package class AgentWorkflowTerminalTransport {
                 try gate.validate(claim)
                 throw error
             }
+        } else if await store.hasPendingAutomaticRetrySource(for: invocation) {
+            throw AgentWorkflowAutomaticRetrySuppressedError(
+                reason: "Automatic retry authority for \(instance.displayName) is unavailable after Host restart. Continue manually after checking the Agent."
+            )
         }
         try gate.validate(claim)
         let modelSelection = try await store.modelSelection(for: invocation)

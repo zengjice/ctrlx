@@ -58,7 +58,7 @@ struct AgentWorkflowReviewLoopTests {
         var definition = AgentWorkflowDefinition(name: "Requested sample", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID(), initialInput: .init(text: "USER_IMAGE_TASK: implement this image", attachmentIDs: [imageID]))
         TestReviewLoopFixture.apply(to: &definition, developerID: agents[0].id, reviewerID: agents[1].id)
         let saved = try await store.saveDefinition(definition, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         #expect(run.instances.count == 2)
         #expect(try await store.snapshot().schemaVersion == AgentWorkflowArchive.currentSchemaVersion)
         let probe = ReviewLoopDeliveryProbe()
@@ -231,5 +231,90 @@ struct AgentWorkflowReviewLoopTests {
         #expect(try restored.prepareInvocation(nodeID: review.nodeID, now: now).id == review.id)
         #expect(Set(restored.readyNodeIDs).isDisjoint(with: definition.nodes.prefix(2).map(\.id)))
         #expect(restored.run.invocations.count == 6)
+    }
+
+    @Test
+    func builtInFeatureCustomMaxRoundsExhaustsPausesResumesAndExitsLoopCleanly() throws {
+        let hostID = UUID()
+        let agents = observations().map { $0.instance(hostID: hostID, id: UUID()) }
+        let feature = AgentWorkflowScenario.feature
+        let bindings: [UUID: AgentWorkflowTarget] = [
+            feature.leadRoleID: agents[0].target,
+            feature.reviewerRoleID: agents[1].target,
+        ]
+        func completeStep(_ node: AgentWorkflowNode, in execution: inout AgentWorkflowExecution, exitLoop: Bool = false) throws {
+            let task = try execution.prepareInvocation(nodeID: node.id, now: now)
+            let agent = try #require(agents.first { $0.target == bindings[node.agentInstanceID ?? UUID()] })
+            try execution.beginWriting(invocationID: task.id, instance: agent, now: now)
+            try execution.didWrite(invocationID: task.id)
+            try execution.accept(invocationID: task.id, instance: agent, nativeTurnID: task.id.uuidString, transcriptPath: "/fixture/native.jsonl")
+            if node.completion == .explicit {
+                try execution.requestStepCompletion(invocationID: task.id, instance: agent, turnID: task.id.uuidString, now: now)
+            }
+            if exitLoop {
+                try execution.requestFinish(invocationID: task.id, instance: agent, reason: "Approved", now: now, exitsLoop: true)
+            }
+            try execution.succeed(.init(invocationID: task.id, nativeTurnID: task.id.uuidString, text: "Result for \(node.name)", completedAt: now), instance: agent, now: now)
+        }
+
+        // Case 1: Feature with maximumRounds == 1 exhausts after round 1 Repair and pauses; Continue(roundLimit: 2) enters round 2.
+        var oneRoundDef = try feature.builtInDefinition(hostID: hostID, options: .init(maximumRounds: 1))
+        oneRoundDef = try oneRoundDef.applyingRoleOverrides(bindings: bindings, launchSpecs: nil, allowsCrossHost: true)
+        var exec1 = try AgentWorkflowExecution(definition: oneRoundDef, instances: agents, now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        #expect(exec1.run.roundLimit == 1)
+        for slug in ["define-acceptance", "review-design", "implement-and-verify", "review", "judge-findings", "repair"] {
+            let node = try #require(oneRoundDef.nodes.first { $0.id == feature.nodeID(slug: slug) })
+            try completeStep(node, in: &exec1)
+        }
+        #expect(exec1.run.status == .paused)
+        #expect(exec1.run.round == 1 && exec1.run.roundLimit == 1)
+        try exec1.resume(instances: agents, roundLimit: 2, now: now)
+        #expect(exec1.run.status == .running && exec1.run.round == 2 && exec1.run.roundLimit == 2)
+        #expect(exec1.readyNodeIDs == [feature.nodeID(slug: "review")])
+
+        // Case 2: Feature with maximumRounds == 5 still completes normally on round 1 exit-loop.
+        var fiveRoundDef = try feature.builtInDefinition(hostID: hostID, options: .init(maximumRounds: 5))
+        fiveRoundDef = try fiveRoundDef.applyingRoleOverrides(bindings: bindings, launchSpecs: nil, allowsCrossHost: true)
+        var exec5 = try AgentWorkflowExecution(definition: fiveRoundDef, instances: agents, now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        #expect(exec5.run.roundLimit == 5)
+        for slug in ["define-acceptance", "review-design", "implement-and-verify"] {
+            let node = try #require(fiveRoundDef.nodes.first { $0.id == feature.nodeID(slug: slug) })
+            try completeStep(node, in: &exec5)
+        }
+        let reviewNode = try #require(fiveRoundDef.nodes.first { $0.id == feature.nodeID(slug: "review") })
+        try completeStep(reviewNode, in: &exec5, exitLoop: true)
+        let deliveryNode = try #require(fiveRoundDef.nodes.first { $0.id == feature.nodeID(slug: "delivery") })
+        try completeStep(deliveryNode, in: &exec5)
+        #expect(exec5.run.status == .completed && exec5.run.round == 1 && exec5.run.roundLimit == 5)
+
+        // Case 3: Release with publish: true, requiresArtifacts: false, maximumRounds: 2 reaches Approve publication cleanly.
+        let release = AgentWorkflowScenario.release
+        let releaseBindings: [UUID: AgentWorkflowTarget] = [
+            release.leadRoleID: agents[0].target,
+            release.reviewerRoleID: agents[1].target,
+        ]
+        var relDef = try release.builtInDefinition(hostID: hostID, options: .init(publish: true, requiresArtifacts: false, maximumRounds: 2))
+        relDef = try relDef.applyingRoleOverrides(bindings: releaseBindings, launchSpecs: nil, allowsCrossHost: true)
+        var relExec = try AgentWorkflowExecution(definition: relDef, instances: agents, now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        #expect(relExec.run.roundLimit == 2)
+        for (slug, exitLoop) in [("confirm-scope", false), ("prepare-candidate", false), ("verify-candidate", true)] {
+            let node = try #require(relDef.nodes.first { $0.id == release.nodeID(slug: slug) })
+            let task = try relExec.prepareInvocation(nodeID: node.id, now: now)
+            let agent = try #require(agents.first { $0.target == releaseBindings[node.agentInstanceID ?? UUID()] })
+            try relExec.beginWriting(invocationID: task.id, instance: agent, now: now)
+            try relExec.didWrite(invocationID: task.id)
+            try relExec.accept(invocationID: task.id, instance: agent, nativeTurnID: task.id.uuidString, transcriptPath: "/fixture/native.jsonl")
+            if node.completion == .explicit {
+                try relExec.requestStepCompletion(invocationID: task.id, instance: agent, turnID: task.id.uuidString, now: now)
+            }
+            if exitLoop {
+                try relExec.requestFinish(invocationID: task.id, instance: agent, reason: "Verified candidate", now: now, exitsLoop: true)
+            }
+            try relExec.succeed(.init(invocationID: task.id, nativeTurnID: task.id.uuidString, text: "Verified", completedAt: now), instance: agent, now: now)
+        }
+        let approveNodeID = release.nodeID(slug: "approve-publication")
+        let approvalTask = try relExec.prepareInvocation(nodeID: approveNodeID, now: now)
+        #expect(approvalTask.approval != nil && approvalTask.approval?.approved == nil)
+        #expect(relExec.run.status == .paused && relExec.run.roundLimit == 2)
     }
 }

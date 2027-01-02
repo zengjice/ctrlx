@@ -30,7 +30,7 @@ package actor AgentForkWorktreeManager {
         let root = URL(fileURLWithPath: rootPath).resolvingSymlinksInPath().path
         let canonical = URL(fileURLWithPath: directory).resolvingSymlinksInPath().path
         guard canonical == root || canonical.hasPrefix(root + "/") else {
-            throw AgentForkError("The source directory is outside its Git worktree.")
+            throw AgentForkError("The source folder is outside its Git worktree.")
         }
         let relative = canonical == root ? "" : String(canonical.dropFirst(root.count + 1))
 
@@ -73,7 +73,7 @@ package actor AgentForkWorktreeManager {
         let path = plan.directory(name: request.name)
         let branch = request.name
         let files = FileManager.default
-        guard !files.fileExists(atPath: path) else { throw AgentForkError("Worktree directory already exists: \(path). Choose a different name.") }
+        guard !files.fileExists(atPath: path) else { throw AgentForkError("Worktree folder already exists: \(path). Choose a different name.") }
 
         // Run branch syntax, branch collision, and ignore-rule probes concurrently
         // on cancellable execution paths so any early failure aborts siblings promptly.
@@ -90,7 +90,7 @@ package actor AgentForkWorktreeManager {
 
         let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
         guard parent.resolvingSymlinksInPath().path == plan.primaryRoot + "/.worktrees" else {
-            throw AgentForkError("The .worktrees directory must not redirect outside the primary repository.")
+            throw AgentForkError("The .worktrees folder must not redirect outside the primary repository.")
         }
         if !alreadyIgnored {
             // Reject dirty working trees before creating `.worktrees` or editing `info/exclude`,
@@ -144,13 +144,19 @@ package actor AgentForkWorktreeManager {
     }
 
     private func ignoreWorktrees(in root: String, name: String) async throws {
-        if try await isWorktreeIgnored(in: root, name: name) { return }
+        if try await isWorktreeIgnored(in: root, name: name) {
+            return
+        }
         let excludePath = try await gitCancellable(root, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"])
         let url = URL(fileURLWithPath: excludePath)
         let files = FileManager.default
         var contents = files.fileExists(atPath: excludePath) ? try String(contentsOf: url, encoding: .utf8) : ""
-        if !contents.hasSuffix("\n"), !contents.isEmpty { contents += "\n" }
-        if !contents.components(separatedBy: "\n").contains("/.worktrees/") { contents += "/.worktrees/\n" }
+        if !contents.hasSuffix("\n"), !contents.isEmpty {
+            contents += "\n"
+        }
+        if !contents.components(separatedBy: "\n").contains("/.worktrees/") {
+            contents += "/.worktrees/\n"
+        }
         try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try contents.write(to: url, atomically: true, encoding: .utf8)
         guard try await isWorktreeIgnored(in: root, name: name) else {

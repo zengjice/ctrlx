@@ -246,6 +246,32 @@ struct WorkflowSettingsTests {
 
             reopened.restoreWorkflowStallDefaults()
             #expect(AppSettings().workflowStallConfiguration == .init())
+            #expect(AppSettings().workflowStallMaxCheckIns == 4)
+            #expect(AppSettings().workflowStallConfiguration.effectiveHardMaxCheckIns == 20)
+        }
+    }
+
+    @Test
+    func stallWatchdogUpgradePreservesExplicitMaxCheckInsOverride() {
+        let preferences = PreferencesService.inMemory()
+        preferences.setInt(2, "workflowStallMaxCheckIns")
+        withDependencies {
+            $0[PreferencesService.self] = preferences
+        } operation: {
+            let upgraded = AppSettings()
+            #expect(upgraded.workflowStallMaxCheckIns == 2)
+            #expect(upgraded.workflowStallConfiguration.effectiveMaxCheckIns == 2)
+            #expect(upgraded.workflowStallConfiguration.effectiveHardMaxCheckIns == 20)
+        }
+
+        let alertOnlyPrefs = PreferencesService.inMemory()
+        alertOnlyPrefs.setInt(0, "workflowStallMaxCheckIns")
+        withDependencies {
+            $0[PreferencesService.self] = alertOnlyPrefs
+        } operation: {
+            let alertOnly = AppSettings()
+            #expect(alertOnly.workflowStallMaxCheckIns == 0)
+            #expect(alertOnly.workflowStallConfiguration.effectiveHardMaxCheckIns == 0)
         }
     }
 }

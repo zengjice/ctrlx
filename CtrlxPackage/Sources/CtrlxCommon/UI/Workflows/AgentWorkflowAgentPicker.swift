@@ -26,6 +26,10 @@ struct AgentWorkflowAgentPicker: View {
     var sessions: [AgentWorkflowLaunchCatalog.Session] = []
     var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     var homeDirectory: String?
+    var homeDirectoriesByHostID: [UUID: String] = [:]
+    var roomID: UUID?
+    var allowedAgentIDs: Set<AgentID>?
+    var explicitSelectedAgentID: AgentID?
     var preferredRoomID: String?
     var savedDefinition: AgentWorkflowDefinition?
     var historyAnchorAgentID: AgentID?
@@ -42,7 +46,6 @@ struct AgentWorkflowAgentPicker: View {
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
     @State private var availableOnly = true
-    @State private var sameDirectoryOnly = false
     @State private var selectedPluginID: String?
     @State private var showUnavailableSection = false
     @State private var highlightedAgentID: AgentID?
@@ -58,15 +61,18 @@ struct AgentWorkflowAgentPicker: View {
             sessions: sessions,
             sessionDirectories: sessionDirectories,
             homeDirectory: homeDirectory,
+            homeDirectoriesByHostID: homeDirectoriesByHostID,
             preferredRoomID: preferredRoomID,
             savedDefinition: savedDefinition,
             historyAnchorAgentID: historyAnchorAgentID,
+            explicitSelectedAgentID: explicitSelectedAgentID,
             recentRuns: recentRuns,
             searchQuery: search,
             availableOnly: availableOnly,
-            sameDirectoryOnly: sameDirectoryOnly,
+            sameDirectoryOnly: true,
             selectedPluginID: selectedPluginID,
-            hostNamesByHostID: hostNamesByHostID
+            hostNamesByHostID: hostNamesByHostID,
+            allowedAgentIDs: allowedAgentIDs
         )
     }
 
@@ -95,10 +101,6 @@ struct AgentWorkflowAgentPicker: View {
             syncHighlight(in: model, preferTopWhenUnmoved: true)
         }
         .onChange(of: availableOnly) { _, _ in
-            userMovedHighlight = false
-            syncHighlight(in: model, preferTopWhenUnmoved: true)
-        }
-        .onChange(of: sameDirectoryOnly) { _, _ in
             userMovedHighlight = false
             syncHighlight(in: model, preferTopWhenUnmoved: true)
         }
@@ -209,7 +211,7 @@ struct AgentWorkflowAgentPicker: View {
             Symbols.magnifyingglass.image
                 .foregroundStyle(.secondary)
                 .font(.caption)
-            TextField("Find by room, tab, engine or directory", text: $search)
+            TextField("Find by folder, tab, engine or path", text: $search)
                 .textFieldStyle(.plain)
                 .focused($searchFocused)
                 .accessibilityIdentifier("workflow-agent-picker-search")
@@ -237,15 +239,6 @@ struct AgentWorkflowAgentPicker: View {
                 ) {
                     availableOnly.toggle()
                     showUnavailableSection = !availableOnly
-                }
-                if currentModel.referenceDirectory != nil {
-                    filterChip(
-                        title: "Same dir",
-                        isSelected: sameDirectoryOnly,
-                        identifier: "workflow-agent-filter-same-dir"
-                    ) {
-                        sameDirectoryOnly.toggle()
-                    }
                 }
                 if currentModel.availablePluginIDs.count >= 2 {
                     Divider().frame(height: 14)
@@ -299,6 +292,21 @@ struct AgentWorkflowAgentPicker: View {
                         .foregroundStyle(.secondary)
                 }
                 .accessibilityIdentifier("workflow-agent-picker-occupancy-unknown")
+            }
+
+            if currentModel.excludedByDirectoryCount > 0 || !currentModel.lockedDirectoryByHostID.isEmpty {
+                HStack(spacing: 8) {
+                    Symbols.folder.image
+                        .foregroundStyle(.secondary)
+                    let dirLabel = currentModel.referenceDisplayDirectory.map { "in \($0)" } ?? "matching the locked working directory"
+                    let hiddenSuffix = currentModel.excludedByDirectoryCount > 0
+                        ? " (\(currentModel.excludedByDirectoryCount) in other directories hidden)"
+                        : ""
+                    Text("Showing Agents \(dirLabel)\(hiddenSuffix). Clear other roles to switch directory.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityIdentifier("workflow-agent-picker-directory-locked")
             }
 
             if !currentModel.recommended.isEmpty {
@@ -368,10 +376,9 @@ struct AgentWorkflowAgentPicker: View {
                         }
                         .buttonStyle(.borderless)
                         .accessibilityIdentifier("workflow-agent-picker-show-unavailable-empty")
-                        if sameDirectoryOnly || selectedPluginID != nil || !search.isEmpty {
+                        if selectedPluginID != nil || !search.isEmpty {
                             Button("Clear filters") {
                                 search = ""
-                                sameDirectoryOnly = false
                                 selectedPluginID = nil
                             }
                             .buttonStyle(.borderless)
@@ -415,22 +422,28 @@ struct AgentWorkflowAgentPicker: View {
             if currentModel.primaryVisibleInstances.isEmpty && currentModel.unavailableOrOccupied.isEmpty {
                 if refreshing {
                     ProgressView("Loading Agents…")
+                } else if currentModel.excludedByDirectoryCount > 0 {
+                    ContentUnavailableView(
+                        "No Agents in this directory",
+                        symbol: .folder,
+                        description: "Clear other roles to switch directory, or use Auto-create below."
+                    )
+                    .accessibilityIdentifier("workflow-agent-picker-directory-empty")
                 } else if currentModel.totalCandidateCount == 0 {
                     ContentUnavailableView(
                         "No more Agents available",
                         symbol: .sparkles,
-                        description: "Start an Agent tab on this Host or use Auto-create below."
+                        description: "Start an Agent tab in this Room or use Auto-create below."
                     )
                     .accessibilityIdentifier("workflow-agent-picker-empty")
                 } else {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("No Agents match the current filters.")
                             .foregroundStyle(.secondary)
-                        if availableOnly || sameDirectoryOnly || selectedPluginID != nil || !search.isEmpty {
+                        if availableOnly || selectedPluginID != nil || !search.isEmpty {
                             Button("Clear filters") {
                                 search = ""
                                 availableOnly = false
-                                sameDirectoryOnly = false
                                 selectedPluginID = nil
                             }
                             .buttonStyle(.borderless)
@@ -460,10 +473,11 @@ struct AgentWorkflowAgentPicker: View {
         let isHighlighted = highlightedAgentID == instance.agentID
         let tabTitle = AgentWorkflowRoomGroup.tabName(fromDisplayName: instance.displayName)
         let roomTitle = AgentWorkflowRoomGroup.roomName(fromDisplayName: instance.displayName)
-        let shortenedDir = AgentWorkflowRoomGroup.shortenedDisplayPath(instance.workingDirectory, homeDirectory: homeDirectory) ?? instance.workingDirectory
+        let effectiveHome = homeDirectoriesByHostID[instance.hostID] ?? (instance.hostID == definition.hostID ? homeDirectory : nil)
+        let shortenedDir = AgentWorkflowRoomGroup.shortenedDisplayPath(instance.workingDirectory, homeDirectory: effectiveHome) ?? instance.workingDirectory
         let showDir = showRoomName || shortenedDir != roomDirectory
         let statusLabel = statusAccessibilityLabel(for: instance, occupied: occupied)
-        let hostName = (definition.roomID != nil || hostNamesByHostID.count > 1)
+        let hostName = (hostNamesByHostID.count > 1 || (roomID != nil && instance.hostID != definition.hostID))
             ? hostNamesByHostID[instance.hostID]
             : nil
         var accessibilityParts = [
@@ -521,14 +535,18 @@ struct AgentWorkflowAgentPicker: View {
                 if showDir || reason != nil {
                     HStack(spacing: 6) {
                         if let reason {
+                            let emphasized = reason == .explicitSelection
+                                || reason == .recentPartnerExactRole
+                                || reason == .recentPartner
+                                || reason == .nameAndRoleMatch
                             Text(reason.badgeTitle)
                                 .font(.caption2.weight(.medium))
                                 .padding(.horizontal, 6).padding(.vertical, 1)
-                                .foregroundStyle(reason == .recentPartnerExactRole || reason == .recentPartner ? Color.accentColor : Color.secondary)
+                                .foregroundStyle(emphasized ? Color.accentColor : Color.secondary)
                                 .background(
-                                    (reason == .recentPartnerExactRole || reason == .recentPartner
+                                    emphasized
                                         ? Color.accentColor.opacity(0.14)
-                                        : Color.secondary.opacity(0.12)),
+                                        : Color.secondary.opacity(0.12),
                                     in: .capsule
                                 )
                         }
@@ -578,8 +596,7 @@ struct AgentWorkflowAgentPicker: View {
         return checkingOccupancy ? "Checking…" : "Status unverified"
     }
 
-    @ViewBuilder
-    private var footerActions: some View {
+    @ViewBuilder private var footerActions: some View {
         if onAutoCreate != nil || onNewAgent != nil {
             Divider()
             HStack(spacing: 10) {

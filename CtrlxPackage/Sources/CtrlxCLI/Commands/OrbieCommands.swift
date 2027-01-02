@@ -298,11 +298,39 @@ struct OrbieAgentsShowCommand: ParsableCommand {
 struct OrbieWorkflowsShowCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "show")
     @Argument var id: String
+    @Flag(help: "Preview with local commit step enabled (built-in development presets only)") var commit = false
+    @Flag(help: "Preview with acceptance testing (Design & Verify test cases + QA role) enabled (built-in development presets only)") var acceptance = false
+    @Flag(help: "Preview with human approval, publication and verification (built-in Release preset only)") var publish = false
+    @Flag(name: .customLong("no-artifacts"), help: "Preview without artifact verification (requires --publish on built-in Release preset)") var noArtifacts = false
     @OptionGroup var options: GlobalOptions
-    func run() throws {
+
+    func parameters() throws -> [String: JSONValue] {
         try validateOrbieTargets(options)
         guard UUID(uuidString: id) != nil else { throw ValidationError("Choose a Workflow UUID from orbie workflows list.") }
-        try printResponse(executeRequest(method: "orbie.workflows.show", params: ["id": .string(id)], options: options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024), json: true)
+        guard !((commit || acceptance) && publish) else {
+            throw ValidationError("Choose development options (--commit / --acceptance) or --publish, not both.")
+        }
+        guard !noArtifacts || publish else {
+            throw ValidationError("Use --no-artifacts only with --publish.")
+        }
+        var params: [String: JSONValue] = ["id": .string(id)]
+        if commit {
+            params["commit"] = .bool(true)
+        }
+        if acceptance {
+            params["acceptance"] = .bool(true)
+        }
+        if publish {
+            params["publish"] = .bool(true)
+        }
+        if noArtifacts {
+            params["requiresArtifacts"] = .bool(false)
+        }
+        return params
+    }
+
+    func run() throws {
+        try printResponse(executeRequest(method: "orbie.workflows.show", params: parameters(), options: options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024), json: true)
     }
 }
 
@@ -563,11 +591,15 @@ struct OrbieAgentsOpenCommand: OrbieRPCCommand {
 struct OrbieWorkflowsRunsCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "runs")
     @Option(transform: parseOrbieUUID) var id: UUID?
+    @Option(name: .customLong("room-id"), help: "Filter runs by Room UUID", transform: parseOrbieUUID) var roomID: UUID?
     @OptionGroup var queryOptions: OrbieQueryOptions
     func run() throws {
         var p = try queryOptions.parameters()
         if let id {
             p["id"] = .string(id.uuidString)
+        }
+        if let roomID {
+            p["roomID"] = .string(roomID.uuidString)
         }
         try printResponse(executeRequest(method: "orbie.workflows.runs", params: p, options: queryOptions.options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024), json: true)
     }
@@ -662,7 +694,6 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     @Option(name: .customLong("parent-message-id"), transform: parseOrbieUUID) var parentMessageID: UUID?
     @Flag(name: .customLong("no-summarize")) var noSummarize = false
     @Flag(name: .long, help: "Notify when the workflow run completes or requires attention") var notify = false
-    @Flag(name: .customLong("allow-directory-mismatch"), help: "Confirm running this workflow across differing role or target directories") var allowDirectoryMismatch = false
     @OptionGroup var target: OrbieWorkflowControlOptions
     @Option(transform: parseOrbieUUID) var requestID: UUID
     @Option var expiresAt: String
@@ -670,10 +701,12 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     @Option(help: "UTF-8 initial task file, at most 128 KiB") var taskFile: String?
     @Option(help: "JSON object mapping role UUIDs to complete agents discover entries or Host/window/pane targets, at most 64 KiB") var bindings: String?
     @Option(name: .customLong("launch-specs"), help: "JSON object mapping role UUIDs to AgentWorkflowAgentLaunchSpec auto-create configs, at most 64 KiB") var launchSpecs: String?
-    @Option(name: .customLong("room-id"), help: "Optional Room UUID for starting a built-in preset across Hosts in that Room", transform: parseOrbieUUID) var roomID: UUID?
+    @Option(name: .customLong("room-id"), help: "Room UUID that owns this workflow run (required)", transform: parseOrbieUUID) var roomID: UUID?
     @Flag(help: "Include a local commit step after review (built-in development presets only)") var commit = false
+    @Flag(help: "Include Design test cases and Verify test cases QA stages (built-in development presets only)") var acceptance = false
     @Flag(help: "Include human approval, publication and verification (built-in Release preset only)") var publish = false
     @Flag(name: .customLong("no-artifacts"), help: "Skip local Git HEAD and artifact SHA-256 verification (requires --publish on built-in Release preset)") var noArtifacts = false
+    @Option(name: .customLong("max-rounds"), help: "Override maximum loop rounds for this run (looping built-in presets only, 1...2147483647)") var maxRounds: Int?
     @OptionGroup var options: GlobalOptions
     var method: String {
         "orbie.workflows.start"
@@ -682,7 +715,7 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     func parameters() throws -> [String: JSONValue] {
         var p = try target.parameters()
         guard ISO8601DateFormatter().date(from: expiresAt) != nil else { throw ValidationError("Use an ISO-8601 --expires-at date.") }
-        guard !(commit && publish) else { throw ValidationError("Choose at most one of --commit or --publish.") }
+        guard !((commit || acceptance) && publish) else { throw ValidationError("Choose development options (--commit / --acceptance) or --publish, not both.") }
         guard !noArtifacts || publish else { throw ValidationError("Use --no-artifacts only with --publish.") }
         p["requestID"] = .string(requestID.uuidString)
         p["expiresAt"] = .string(expiresAt)
@@ -692,11 +725,21 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
         if commit {
             p["commit"] = .bool(true)
         }
+        if acceptance {
+            p["acceptance"] = .bool(true)
+        }
         if publish {
             p["publish"] = .bool(true)
         }
         if noArtifacts {
             p["requiresArtifacts"] = .bool(false)
+        }
+        if let maxRounds {
+            let maxAllowed = Int(Int32.max)
+            guard (1...maxAllowed).contains(maxRounds) else {
+                throw ValidationError("--max-rounds must be between 1 and \(maxAllowed).")
+            }
+            p["maximumRounds"] = .int(maxRounds)
         }
         if let parentMessageID {
             p["parentMessageID"] = .string(parentMessageID.uuidString)
@@ -706,9 +749,6 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
         }
         if notify {
             p["notify"] = .bool(true)
-        }
-        if allowDirectoryMismatch {
-            p["allowDirectoryMismatch"] = .bool(true)
         }
         guard task == nil || taskFile == nil else { throw ValidationError("Choose --task or --task-file.") }
         let text: String?

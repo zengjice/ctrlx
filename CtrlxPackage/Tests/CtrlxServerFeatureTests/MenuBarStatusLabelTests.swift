@@ -36,7 +36,7 @@ struct MenuBarStatusLabelTests {
             let instance = try #require(await store.reconcile([.init(pluginID: "codex", processID: 123, processRuntimeID: "123:start", workspacePane: identity, paneID: "%1", conversationID: "native", displayName: "Agent", workingDirectory: "/work", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready)]).first)
             let node = AgentWorkflowNode(name: "Task", agentInstanceID: instance.id)
             let definition = try await store.saveDefinition(.init(name: "Work", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id), expectedRevision: nil)
-            let started = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            let started = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             let run = try await store.update(runID: started.id) { $0.pause(reason: "Agent interrupted") }
             let event = try #require(await store.snapshot().notifications?[run.id])
             var workflowPane = PaneState(paneId: "%1", sessionName: "work", agentSession: .init(paneId: "%1", state: .idle), workspaceIdentity: identity)
@@ -90,7 +90,7 @@ struct MenuBarStatusLabelTests {
             let instance = try #require(await store.reconcile([.init(pluginID: "codex", processID: 123, processRuntimeID: "123:start", workspacePane: identity, paneID: "%1", conversationID: "native", displayName: "Agent", workingDirectory: "/work", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready)]).first)
             let node = AgentWorkflowNode(name: "Deliver", content: .init(text: "Done"))
             let definition = try await store.saveDefinition(.init(name: "Bugfix", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id), expectedRevision: nil)
-            let started = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            let started = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             let completed = try await store.update(runID: started.id) { execution in
                 _ = try execution.prepareInvocation(nodeID: node.id, now: Date())
             }

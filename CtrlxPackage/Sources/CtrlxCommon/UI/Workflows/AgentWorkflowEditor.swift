@@ -18,6 +18,9 @@ struct AgentWorkflowEditor: View {
     @State private var blank = false
     @State private var showingAdvancedOptions = false
     @State private var occupancy: AgentWorkflowOccupancy
+    @State private var recentWorkflowRuns: [AgentWorkflowRecentRun]
+    @State private var explicitSelectedAgentIDsByRoleID: [UUID: AgentID] = [:]
+    @State private var occupancyHydrationRoleID: UUID?
     @State private var refreshingOccupancy = false
     @State private var occupancyGeneration = 0
     @State private var occupancyRefreshRequest = 0
@@ -27,10 +30,8 @@ struct AgentWorkflowEditor: View {
     private let readAttachments: (() async throws -> [UUID: AgentWorkflowAttachment])?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(WorkspaceRoomStore.self) private var roomStore: WorkspaceRoomStore?
     @State private var draft: AgentWorkflowDefinition
     @State private var instances: [AgentWorkflowInstance] = []
-    @State private var roomCatalog: AgentWorkflowRoomCatalog?
     @State private var launchCatalog: AgentWorkflowLaunchCatalog?
     @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     @State private var legacyRoleIDs: Set<UUID>
@@ -86,6 +87,9 @@ struct AgentWorkflowEditor: View {
         self._blank = State(initialValue: initialBlank)
         self._showingAgents = State(initialValue: expandRolesOnOpen)
         self._occupancy = State(initialValue: AgentWorkflowOccupancy(runs: initialActiveRuns))
+        self._recentWorkflowRuns = State(
+            initialValue: initialActiveRuns.map { AgentWorkflowRecentRunLoader.allBaselineRuns(from: $0) } ?? []
+        )
         self._instances = State(initialValue: initialInstances ?? [])
         self._loadedInstances = State(initialValue: initialInstances != nil)
         var editable = definition.resolvingAgents(in: initialInstances ?? [])
@@ -109,26 +113,6 @@ struct AgentWorkflowEditor: View {
                             .foregroundStyle(.orange)
                             .accessibilityIdentifier("workflow-name-required-hint")
                     }
-                    if endpoint.supportsRoomWorkflows, (roomStore?.rooms.isEmpty == false) || draft.roomID != nil {
-                        Picker("Room", selection: $draft.roomID) {
-                            Text("Single Host (None)").tag(UUID?.none)
-                            ForEach(roomStore?.rooms ?? []) { room in
-                                Text(room.name).tag(Optional(room.id))
-                            }
-                            if let selectedRoomID = draft.roomID, roomStore?.room(id: selectedRoomID) == nil {
-                                Text("Saved Room").tag(Optional(selectedRoomID))
-                            }
-                        }
-                        .accessibilityIdentifier("workflow-room-picker")
-                        if draft.roomID != nil {
-                            Text("Room workflows can assign roles to Agents from different Hosts in this Room.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if let catalog = roomCatalog {
-                                roomHostIssuesView(catalog)
-                            }
-                        }
-                    }
                     DisclosureGroup(isExpanded: expansion($showingInitialTask)) {
                         if let hint = scenario?.taskHint ?? draft.template?.taskHint, !hint.isEmpty {
                             Text(hint).font(.callout).foregroundStyle(.secondary)
@@ -151,17 +135,17 @@ struct AgentWorkflowEditor: View {
                     }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-initial-task-toggle", disabled: importing))
                     DisclosureGroup(isExpanded: expansion($showingAdvancedOptions)) {
                         VStack(alignment: .leading, spacing: 6) {
-                            TextField("Target working directory (optional)", text: Binding(
+                            TextField("Target working folder (optional)", text: Binding(
                                 get: { draft.workingDirectory ?? "" },
                                 set: { draft.workingDirectory = $0.isEmpty ? nil : $0 }
                             ))
                             .accessibilityIdentifier("workflow-target-directory-field")
                             if !endpoint.supportsDirectoryGuard {
-                                Text("Update CtrlX on the Host Mac to save a workflow target working directory.")
+                                Text("Update CtrlX on the Host Mac to save a workflow target working folder.")
                                     .font(.caption).foregroundStyle(.orange)
                                     .accessibilityIdentifier("workflow-target-directory-unsupported")
                             } else {
-                                Text("Optional directory checked before starting and used as the default for auto-created roles. Existing Agents are not changed automatically.")
+                                Text("Optional folder checked before starting and used as the default for auto-created roles. Existing Agents are not changed automatically.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             let roleDirChoices = quickTargetDirectoryChoices
@@ -176,7 +160,7 @@ struct AgentWorkflowEditor: View {
                                         .accessibilityIdentifier("workflow-target-directory-pick-\(choice.roleID)")
                                     }
                                     if draft.normalizedWorkingDirectoryInput != nil {
-                                        Button("Clear target directory") {
+                                        Button("Clear target folder") {
                                             draft.workingDirectory = nil
                                         }
                                         .buttonStyle(.borderless)
@@ -214,9 +198,12 @@ struct AgentWorkflowEditor: View {
                             checkingOccupancy: refreshingOccupancy,
                             directoryCheck: check,
                             sessionDirectories: sessionDirectories,
-                            hostNamesByHostID: roomCatalog?.hostNamesByHostID ?? [:],
+                            homeDirectory: endpoint.hostHomeDirectory,
                             editable: true,
-                            chooseAgent: { choosingRoleAgent = $0 },
+                            chooseAgent: {
+                                occupancyHydrationRoleID = $0.id
+                                choosingRoleAgent = $0
+                            },
                             configureAutoCreate: { role in
                                 guard !importing else { return }
                                 autoCreatingRole = role
@@ -226,15 +213,28 @@ struct AgentWorkflowEditor: View {
                                 creatingRoleID = role.id
                                 showingCreation = true
                             },
+                            onClearRole: { roleID in
+                                guard !importing else { return }
+                                if creatingRoleID == roleID {
+                                    createdAgent = nil
+                                    creatingRoleID = nil
+                                }
+                                explicitSelectedAgentIDsByRoleID.removeValue(forKey: roleID)
+                                AgentWorkflowRoleMatcher.clearAssignment(for: roleID, in: &draft)
+                            },
                             onRemoveRole: { roleID in
                                 if creatingRoleID == roleID {
                                     createdAgent = nil
                                     creatingRoleID = nil
                                 }
+                                explicitSelectedAgentIDsByRoleID.removeValue(forKey: roleID)
                             }
                         )
                         if createdAgent != nil {
                             awaitingNewAgentNotice
+                        }
+                        if let agentError {
+                            Text(agentError).font(.callout).foregroundStyle(.red).textSelection(.enabled)
                         }
                         Text("Steps select a role. Each role runs on its assigned Agent and conversation; you can change the Agent before each run.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -245,8 +245,8 @@ struct AgentWorkflowEditor: View {
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             if directoryCheck.hasWarning {
                                 Text(directoryCheck.deviatesFromTargetDirectory
-                                    ? "Role directories differ from the workflow target directory."
-                                    : "Roles are in different working directories.")
+                                    ? "Role folders differ from the workflow target folder."
+                                    : "Roles are in different working folders.")
                                     .font(.caption).foregroundStyle(.orange)
                                     .accessibilityIdentifier("workflow-editor-roles-directory-warning")
                             }
@@ -390,11 +390,11 @@ struct AgentWorkflowEditor: View {
                                 AgentWorkflowModelSettings(
                                     endpoint: endpoint,
                                     hostID: draft.hostID,
-                                    roomID: draft.roomID,
+                                    roomID: nil,
                                     instance: draft.instance(for: node.agentInstanceID, in: instances),
                                     launchSpec: draft.launchSpec(for: node.agentInstanceID),
                                     launchWorkingDirectory: launchWorkingDirectory(for: node.agentInstanceID),
-                                    remoteHostStatus: remoteHostStatus(for: node.agentInstanceID),
+                                    remoteHostStatus: nil,
                                     selection: $node.modelSelection
                                 )
                                 .accessibilityIdentifier("workflow-model-\(node.id)")
@@ -528,7 +528,7 @@ struct AgentWorkflowEditor: View {
                 if let validationIssue {
                     Section { Text(validationIssue).font(.callout).foregroundStyle(.secondary) }
                 }
-                if let error = error ?? agentError {
+                if let error = error ?? (showingAgents ? nil : agentError) {
                     Section { Text(error).foregroundStyle(.red).textSelection(.enabled) }
                 }
             }
@@ -578,7 +578,13 @@ struct AgentWorkflowEditor: View {
         }) {
             VStack {
                 if let creation {
-                    AgentWorkflowNewAgentView(creation: creation, preferredSession: draft.creationSession, workflowName: draft.name) {
+                    let lockedPref = lockedDirectoryForNewAgent(excluding: creatingRoleID)
+                    AgentWorkflowNewAgentView(
+                        creation: creation,
+                        preferredSession: draft.creationSession,
+                        preferredDirectory: lockedPref.map { $0.raw ?? $0.normalized },
+                        workflowName: draft.name
+                    ) {
                         createdAgent = $0
                         showingCreation = false
                     }
@@ -602,7 +608,27 @@ struct AgentWorkflowEditor: View {
                 do {
                     let options = try await createAgent(draft.hostID)
                     try Task.checkCancellation()
-                    creation = options
+                    creation = AgentWorkflowAgentCreation(
+                        hostID: options.hostID,
+                        sessions: options.sessions,
+                        agents: options.agents,
+                        directorySource: options.directorySource
+                    ) { session, request in
+                        if let locked = lockedDirectoryForNewAgent(excluding: creatingRoleID) {
+                            let requestedNorm = AgentWorkflowDirectoryPath.normalize(
+                                request.workingDirectory ?? "",
+                                homeDirectory: endpoint.hostHomeDirectory
+                            )
+                            guard !requestedNorm.isEmpty, requestedNorm == locked.normalized else {
+                                let display = AgentWorkflowDirectoryPath.boundedForDisplay(
+                                    locked.raw ?? locked.normalized,
+                                    maxUTF8Bytes: 120
+                                )
+                                throw AgentWorkflowError("Choose the locked working directory '\(display)' to match the other workflow roles, or clear existing roles first.")
+                            }
+                        }
+                        return try await options.launch(session, request)
+                    }
                 } catch {
                     if !Task.isCancelled {
                         self.error = error.localizedDescription
@@ -623,19 +649,27 @@ struct AgentWorkflowEditor: View {
             }
         }
         .sheet(item: $autoCreatingRole) { role in
+            let editorHomes: [UUID: String] = endpoint.hostHomeDirectory.map { [draft.hostID: $0] } ?? [:]
+            let lockedByHost = AgentWorkflowCandidatePriority.referenceDirectoriesByHostID(
+                definition: draft,
+                instances: instances,
+                directoryCheck: directoryCheck,
+                excludingRoleID: role.id,
+                homeDirectory: endpoint.hostHomeDirectory,
+                homeDirectoriesByHostID: editorHomes
+            ).mapValues(\.normalized)
             AgentWorkflowAutoCreateRoleView(
                 endpoint: endpoint,
                 hostID: draft.hostID,
                 role: role,
                 initial: draft.launchSpec(for: role.id),
                 workflowWorkingDirectory: trimmedDraft.workingDirectory,
-                roomID: draft.roomID,
-                availableHosts: (roomCatalog?.hosts ?? []).map { ($0.hostID, $0.hostName) },
-                launchCatalogsByHostID: roomCatalog?.launchCatalogsByHostID ?? [:],
-                hostStatusesByID: roomCatalog?.hostStatusesByHostID ?? [:],
+                roomID: nil,
                 availableForkRoles: forkRoleOptions(excluding: role.id),
                 availableForkAgents: instances,
-                followedWorkingDirectory: followedWorkingDirectory(for: role.id, targetHostID: draft.launchSpec(for: role.id)?.hostID ?? draft.hostID),
+                lockedWorkingDirectoryByHostID: lockedByHost,
+                homeDirectoriesByHostID: editorHomes,
+                followedWorkingDirectory: followedWorkingDirectory(for: role.id, targetHostID: draft.hostID),
                 followedWorkingDirectoryForHost: { targetHostID in
                     followedWorkingDirectory(for: role.id, targetHostID: targetHostID)
                 }
@@ -645,6 +679,7 @@ struct AgentWorkflowEditor: View {
                     createdAgent = nil
                     creatingRoleID = nil
                 }
+                explicitSelectedAgentIDsByRoleID.removeValue(forKey: role.id)
                 draft.setLaunchSpec(spec, for: role.id)
             }
         }
@@ -658,11 +693,13 @@ struct AgentWorkflowEditor: View {
                 sessions: launchCatalog?.sessions ?? [],
                 sessionDirectories: sessionDirectories,
                 homeDirectory: endpoint.hostHomeDirectory,
-                hostNamesByHostID: roomCatalog?.hostNamesByHostID ?? [:],
+                explicitSelectedAgentID: explicitSelectedAgentIDsByRoleID[role.id],
+                recentRuns: recentWorkflowRuns,
                 isPopover: false,
                 refreshing: refreshing,
                 error: agentError,
                 refresh: {
+                    occupancyHydrationRoleID = role.id
                     occupancyRefreshRequest += 1
                     await refreshInstances()
                 },
@@ -681,10 +718,11 @@ struct AgentWorkflowEditor: View {
                     createdAgent = nil
                     creatingRoleID = nil
                 }
+                explicitSelectedAgentIDsByRoleID[role.id] = instance.agentID
                 draft.bind(instance.target, to: role.id)
             }
         }
-        .task(id: "\(showingAgents || choosingRoleAgent != nil):\(!draft.agents.isEmpty):\(occupancyRefreshRequest)") {
+        .task(id: "\(showingAgents || choosingRoleAgent != nil):\(choosingRoleAgent?.id.uuidString ?? ""):\(!draft.agents.isEmpty):\(occupancyRefreshRequest)") {
             guard showingAgents || choosingRoleAgent != nil, !draft.agents.isEmpty else { return }
             await refreshOccupancy()
         }
@@ -692,32 +730,9 @@ struct AgentWorkflowEditor: View {
             guard needsSessionDirectories else { return }
             await refreshSessionDirectories()
         }
-        .task(id: draft.roomID) {
-            let shouldUseCache = !loadedInstances && draft.roomID == nil
-            if !loadedInstances || draft.roomID != nil || roomCatalog != nil {
-                await refreshInstances(useCached: shouldUseCache)
-            }
-        }
-        .onChange(of: draft.roomID) { oldValue, newValue in
-            guard oldValue != newValue else { return }
-            roomCatalog = nil
-            // #14: Clear role bindings targeting Agents from the previous Room (or remote Hosts
-            // when returning to single-Host mode) so stale bindings can never carry across Rooms.
-            if oldValue != nil {
-                draft.agentTargets = nil
-                if var specs = draft.agentLaunchSpecs {
-                    for (roleID, var spec) in specs {
-                        if newValue == nil, spec.hostID != nil, spec.hostID != draft.hostID {
-                            spec.hostID = nil
-                        }
-                        if case let .agent(target) = spec.forkSource,
-                           newValue == nil && target.hostID != draft.hostID || oldValue != nil {
-                            spec.forkSource = nil
-                        }
-                        specs[roleID] = spec
-                    }
-                    draft.agentLaunchSpecs = specs
-                }
+        .task {
+            if !loadedInstances {
+                await refreshInstances(useCached: true)
             }
         }
         .task { await refreshAttachments() }
@@ -751,29 +766,8 @@ struct AgentWorkflowEditor: View {
             definition: trimmedDraft,
             instances: instances,
             sessionDirectories: sessionDirectories,
-            homeDirectory: endpoint.hostHomeDirectory,
-            homeDirectoriesByHostID: roomCatalog?.homeDirectoriesByHostID ?? [:]
+            homeDirectory: endpoint.hostHomeDirectory
         )
-    }
-
-    @ViewBuilder
-    private func roomHostIssuesView(_ catalog: AgentWorkflowRoomCatalog) -> some View {
-        let issues = catalog.hosts.filter { !$0.isConnected || !$0.isAuthorized || $0.issue != nil }
-        if !issues.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(issues) { host in
-                    let detail = host.issue ?? (
-                        !host.isConnected
-                            ? "\(host.hostName) is offline."
-                            : "Enable Room Workflow Delegation on \(host.hostName) in Settings → Remote Access."
-                    )
-                    Label(detail, symbol: .exclamationmarkTriangle)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-            }
-            .accessibilityIdentifier("workflow-editor-room-host-issues")
-        }
     }
 
     private var needsSessionDirectories: Bool {
@@ -810,8 +804,7 @@ struct AgentWorkflowEditor: View {
             for: roleID,
             in: trimmedDraft,
             instances: instances,
-            sessionDirectories: sessionDirectories,
-            launchCatalogsByHostID: roomCatalog?.launchCatalogsByHostID ?? [:]
+            sessionDirectories: sessionDirectories
         )
     }
 
@@ -821,20 +814,8 @@ struct AgentWorkflowEditor: View {
             in: trimmedDraft,
             instances: instances,
             sessionDirectories: sessionDirectories,
-            targetHostID: targetHostID,
-            launchCatalogsByHostID: roomCatalog?.launchCatalogsByHostID ?? [:]
+            targetHostID: targetHostID
         )
-    }
-
-    private func remoteHostStatus(for roleID: UUID?) -> AgentWorkflowRoomCatalog.HostStatus? {
-        guard let roleID else { return nil }
-        let targetHostID: UUID? = if let instance = draft.instance(for: roleID, in: instances) {
-            instance.hostID
-        } else {
-            draft.launchSpec(for: roleID)?.hostID
-        }
-        guard let targetHostID, targetHostID != draft.hostID else { return nil }
-        return roomCatalog?.hostStatus(for: targetHostID)
     }
 
     private func refreshSessionDirectories() async {
@@ -867,16 +848,38 @@ struct AgentWorkflowEditor: View {
         } catch { return error.localizedDescription }
     }
 
+    private func lockedDirectoryForNewAgent(excluding roleID: UUID?) -> (normalized: String, raw: String?)? {
+        let editorHomes: [UUID: String] = endpoint.hostHomeDirectory.map { [draft.hostID: $0] } ?? [:]
+        return AgentWorkflowCandidatePriority.referenceDirectoriesByHostID(
+            definition: draft,
+            instances: instances,
+            directoryCheck: directoryCheck,
+            excludingRoleID: roleID,
+            homeDirectory: endpoint.hostHomeDirectory,
+            homeDirectoriesByHostID: editorHomes
+        )[draft.hostID]
+    }
+
     private func forkRoleOptions(excluding roleID: UUID) -> [AgentWorkflowAutoCreateRoleView.ForkRoleOption] {
         draft.agents.compactMap { candidate in
             guard candidate.id != roleID else { return nil }
-            let pluginID = draft.launchSpec(for: candidate.id)?.pluginID
-                ?? draft.instance(for: candidate.id, in: instances)?.pluginID
-            let hostID = draft.launchSpec(for: candidate.id)?.hostID
+            let liveInstance = draft.instance(for: candidate.id, in: instances)
+            let spec = draft.launchSpec(for: candidate.id)
+            let pluginID = spec?.pluginID ?? liveInstance?.pluginID
+            let hostID = spec?.hostID
                 ?? draft.agentTargets?[candidate.id]?.hostID
-                ?? draft.instance(for: candidate.id, in: instances)?.hostID
+                ?? liveInstance?.hostID
                 ?? draft.hostID
-            return .init(id: candidate.id, name: candidate.name, pluginID: pluginID, hostID: hostID)
+            let workingDirectory = liveInstance?.workingDirectory
+                ?? spec?.workingDirectory
+                ?? spec?.session.flatMap { sessionDirectories[$0] }
+            return .init(
+                id: candidate.id,
+                name: candidate.name,
+                pluginID: pluginID,
+                hostID: hostID,
+                workingDirectory: workingDirectory
+            )
         }
     }
 
@@ -900,7 +903,7 @@ struct AgentWorkflowEditor: View {
         if draft.notifyOnAgentCompletion == true {
             parts.append("Per-Agent notifications on")
         }
-        return parts.isEmpty ? "Target directory, tags, per-Agent notifications" : parts.joined(separator: " · ")
+        return parts.isEmpty ? "Target folder, tags, per-Agent notifications" : parts.joined(separator: " · ")
     }
 
     private var executionSummary: String {
@@ -981,6 +984,12 @@ struct AgentWorkflowEditor: View {
         }
         if let exit = draft.loopExit, exit.source == nodeID || exit.target == nodeID {
             draft.loop?.exitNodeID = nil
+            draft.loop?.reentrySourceNodeID = nil
+            draft.loop?.reentryTargetNodeID = nil
+        }
+        if draft.loop?.reentrySourceNodeID == nodeID || draft.loop?.reentryTargetNodeID == nodeID {
+            draft.loop?.reentrySourceNodeID = nil
+            draft.loop?.reentryTargetNodeID = nil
         }
         draft.nodes.removeAll { $0.id == nodeID }
         draft.edges.removeAll { $0.source == nodeID || $0.target == nodeID }
@@ -999,8 +1008,6 @@ struct AgentWorkflowEditor: View {
     }
 
     private func refreshInstances(useCached: Bool = false) async {
-        // #14: Never drop a newer Room switch behind an in-flight refresh; fence by generation + roomID.
-        let requestedRoomID = draft.roomID
         refreshGeneration &+= 1
         let generation = refreshGeneration
         refreshing = true
@@ -1011,22 +1018,13 @@ struct AgentWorkflowEditor: View {
         }
         do {
             let values: [AgentWorkflowInstance]
-            let fetchedCatalog: AgentWorkflowRoomCatalog?
-            if let readInstances, requestedRoomID == nil {
-                fetchedCatalog = nil
+            if let readInstances {
                 values = try await readInstances(useCached)
-            } else if let roomID = requestedRoomID {
-                let response = try await endpoint.request(.roomCatalog(roomID: roomID), hostID: draft.hostID)
-                try Task.checkCancellation()
-                fetchedCatalog = response.roomCatalog
-                values = response.roomCatalog?.instances ?? response.instances?.items ?? []
             } else {
-                fetchedCatalog = nil
                 values = try await endpoint.instances(hostID: draft.hostID)
             }
             try Task.checkCancellation()
-            guard refreshGeneration == generation, draft.roomID == requestedRoomID else { return }
-            roomCatalog = fetchedCatalog
+            guard refreshGeneration == generation else { return }
             instances = values
             loadedInstances = true
             // Legacy instance IDs may need the directory that was still loading when editing began.
@@ -1041,8 +1039,25 @@ struct AgentWorkflowEditor: View {
             draft = draft.resolvingAgents(in: values)
             draft.migrateToRoles(from: values)
             if let target = createdAgent, let instance = values.first(where: { target.matches($0) }) {
+                if let locked = lockedDirectoryForNewAgent(excluding: creatingRoleID) {
+                    let liveNorm = AgentWorkflowDirectoryPath.normalize(
+                        instance.workingDirectory,
+                        homeDirectory: endpoint.hostHomeDirectory
+                    )
+                    if liveNorm.isEmpty || liveNorm != locked.normalized {
+                        let display = AgentWorkflowDirectoryPath.boundedForDisplay(
+                            locked.raw ?? locked.normalized,
+                            maxUTF8Bytes: 120
+                        )
+                        creatingRoleID = nil
+                        createdAgent = nil
+                        agentError = "\(instance.displayName) is in a different working directory than '\(display)' and was not bound. Clear existing roles first or choose an Agent in '\(display)'."
+                        return
+                    }
+                }
                 draft.creationSession = AgentWorkflowSessionReference(instance.workspacePane)
                 if let creatingRoleID, draft.agents.contains(where: { $0.id == creatingRoleID }) {
+                    explicitSelectedAgentIDsByRoleID[creatingRoleID] = instance.agentID
                     draft.bind(instance.target, to: creatingRoleID)
                 }
                 creatingRoleID = nil
@@ -1050,7 +1065,7 @@ struct AgentWorkflowEditor: View {
             }
             agentError = nil
         } catch {
-            guard !Task.isCancelled, refreshGeneration == generation, draft.roomID == requestedRoomID else { return }
+            guard !Task.isCancelled, refreshGeneration == generation else { return }
             agentError = error.localizedDescription
         }
     }
@@ -1058,6 +1073,7 @@ struct AgentWorkflowEditor: View {
     private func refreshOccupancy() async {
         occupancyGeneration += 1
         let generation = occupancyGeneration
+        let targetRoleID = occupancyHydrationRoleID ?? choosingRoleAgent?.id
         refreshingOccupancy = true
         defer {
             if occupancyGeneration == generation {
@@ -1068,12 +1084,69 @@ struct AgentWorkflowEditor: View {
             let runs = try await endpoint.runs(hostID: draft.hostID)
             try Task.checkCancellation()
             guard occupancyGeneration == generation else { return }
-            occupancy = AgentWorkflowOccupancy(runs: runs)
+            let freshOccupancy = AgentWorkflowOccupancy(runs: runs)
+            occupancy = freshOccupancy
+            let existingHydratedByRunID = Dictionary(
+                recentWorkflowRuns.compactMap { run in
+                    run.roleAgentIDs.isEmpty ? nil : (run.runID, run.roleAgentIDs)
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+            let baseline = AgentWorkflowRecentRunLoader.allBaselineRuns(from: runs).map { run in
+                guard let existing = existingHydratedByRunID[run.runID] else { return run }
+                return AgentWorkflowRecentRun(
+                    runID: run.runID,
+                    definitionID: run.definitionID,
+                    createdAt: run.createdAt,
+                    agentIDs: run.agentIDs,
+                    roleAgentIDs: existing
+                )
+            }
+            recentWorkflowRuns = baseline
+            if freshOccupancy.isKnown {
+                let activeRoles = AgentWorkflowRoleMatcher.activeRoles(in: draft)
+                let otherBoundActiveAgentIDs = Set(
+                    activeRoles
+                        .filter { $0.id != targetRoleID }
+                        .compactMap { other -> AgentID? in
+                            draft.agentTargets?[other.id]?.agentID
+                                ?? draft.instance(for: other.id, in: instances)?.agentID
+                        }
+                )
+                guard !otherBoundActiveAgentIDs.isEmpty else { return }
+                let peerRoleCount = max(0, activeRoles.count - 1)
+                let hydrated = try await AgentWorkflowRecentRunLoader.load(
+                    for: draft,
+                    runs: runs,
+                    instances: instances,
+                    occupancy: freshOccupancy,
+                    anchorAgentIDs: otherBoundActiveAgentIDs,
+                    excludedCandidateAgentIDs: otherBoundActiveAgentIDs,
+                    peerRoleCount: peerRoleCount,
+                    sleep: { duration in try await Task.sleep(for: duration) },
+                    fetchRunDefinition: { [endpoint, hostID = draft.hostID] runID in
+                        try await endpoint.request(.runDefinition(runID), hostID: hostID).definition
+                    }
+                )
+                try Task.checkCancellation()
+                guard occupancyGeneration == generation else { return }
+                let hydratedByRunID = Dictionary(
+                    hydrated.map { ($0.runID, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                recentWorkflowRuns = baseline.map { run in
+                    if let updated = hydratedByRunID[run.runID], !updated.roleAgentIDs.isEmpty {
+                        return updated
+                    }
+                    return run
+                }
+            }
         } catch is CancellationError {
             return
         } catch {
             if !Task.isCancelled, occupancyGeneration == generation {
                 occupancy = .unknown
+                recentWorkflowRuns = []
             }
         }
     }

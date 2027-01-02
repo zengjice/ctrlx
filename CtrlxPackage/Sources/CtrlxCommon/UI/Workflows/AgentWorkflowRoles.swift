@@ -14,8 +14,8 @@ struct AgentWorkflowDirectoryWarningBanner: View {
 
     private var title: String {
         check.deviatesFromTargetDirectory
-            ? "Role directories differ from workflow target"
-            : "Roles are in different directories"
+            ? "Role folders differ from workflow target"
+            : "Roles are in different folders"
     }
 
     private var guidance: String {
@@ -23,13 +23,9 @@ struct AgentWorkflowDirectoryWarningBanner: View {
         case .editor:
             return "You can still save this configuration and adjust Agents before starting."
         case .detail:
-            return check.requiresConfirmation
-                ? "Starting will require confirmation or matching directories."
-                : "Verify these directories are intentional before starting."
+            return "All workflow roles must share the same working folder on each Host before starting."
         case .start:
-            return check.requiresConfirmation
-                ? "Choose Agents in the same directory or confirm running across different directories below."
-                : "Verify these directories are intentional before starting."
+            return "All workflow roles must share the same working folder on each Host. Choose matching Agents or clear roles to switch folder."
         }
     }
 
@@ -64,6 +60,10 @@ struct AgentWorkflowRoles: View {
     var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     var sessions: [AgentWorkflowLaunchCatalog.Session] = []
     var homeDirectory: String?
+    var homeDirectoriesByHostID: [UUID: String] = [:]
+    var roomID: UUID?
+    var allowedAgentIDs: Set<AgentID>?
+    var explicitSelectedAgentIDsByRoleID: [UUID: AgentID] = [:]
     var preferredRoomID: String?
     var savedDefinition: AgentWorkflowDefinition?
     var historyAnchorAgentID: ((UUID) -> AgentID?)?
@@ -82,6 +82,7 @@ struct AgentWorkflowRoles: View {
     let chooseAgent: (AgentWorkflowParticipant) -> Void
     var configureAutoCreate: ((AgentWorkflowParticipant) -> Void)?
     var newAgent: ((AgentWorkflowParticipant) -> Void)?
+    var onClearRole: ((UUID) -> Void)?
     var onRemoveRole: ((UUID) -> Void)?
 
     @State private var popoverRoleID: UUID?
@@ -157,7 +158,7 @@ struct AgentWorkflowRoles: View {
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(.quaternary, in: .capsule)
                     if
-                        definition.roomID != nil || hostNamesByHostID.count > 1,
+                        hostNamesByHostID.count > 1 || (roomID != nil && instance.hostID != definition.hostID),
                         let hostName = hostNamesByHostID[instance.hostID] {
                         HStack(spacing: 3) {
                             Symbols.laptopcomputer.image
@@ -177,11 +178,11 @@ struct AgentWorkflowRoles: View {
                         launchSpec.effectiveMode == .fork ? "Auto-fork" : "Auto-create",
                         symbol: launchSpec.effectiveMode == .fork ? .arrowTriangleBranch : .sparkles
                     )
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .foregroundStyle(.blue)
-                        .background(Color.blue.opacity(0.14), in: .capsule)
-                        .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .foregroundStyle(.blue)
+                    .background(Color.blue.opacity(0.14), in: .capsule)
+                    .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
                     if
                         let specHostID = launchSpec.hostID,
                         let hostName = hostNamesByHostID[specHostID] {
@@ -217,7 +218,8 @@ struct AgentWorkflowRoles: View {
             }
 
             if let instance {
-                let dirDisplay = AgentWorkflowRoomGroup.shortenedDisplayPath(instance.workingDirectory, homeDirectory: homeDirectory) ?? instance.workingDirectory
+                let effectiveHome = homeDirectoriesByHostID[instance.hostID] ?? (instance.hostID == definition.hostID ? homeDirectory : nil)
+                let dirDisplay = AgentWorkflowRoomGroup.shortenedDisplayPath(instance.workingDirectory, homeDirectory: effectiveHome) ?? instance.workingDirectory
                 Text(dirDisplay)
                     .font(.caption)
                     .foregroundStyle(directoryDiffers ? Color.orange : Color.secondary)
@@ -272,6 +274,10 @@ struct AgentWorkflowRoles: View {
                         sessions: sessions,
                         sessionDirectories: sessionDirectories,
                         homeDirectory: homeDirectory,
+                        homeDirectoriesByHostID: homeDirectoriesByHostID,
+                        roomID: roomID,
+                        allowedAgentIDs: allowedAgentIDs,
+                        explicitSelectedAgentID: explicitSelectedAgentIDsByRoleID[role.id],
                         preferredRoomID: preferredRoomID,
                         savedDefinition: savedDefinition,
                         historyAnchorAgentID: historyAnchorAgentID?(role.id),
@@ -305,13 +311,23 @@ struct AgentWorkflowRoles: View {
                     .font(.caption)
                     .accessibilityIdentifier("workflow-role-new-agent-\(role.id)")
                 }
+
+                if let onClearRole, definition.agentTargets?[role.id] != nil || launchSpec != nil {
+                    Button("Clear") {
+                        onClearRole(role.id)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("workflow-role-clear-\(role.id)")
+                }
             }
 
             if let suggestion = sameDirectorySuggestions[role.id], let apply = applySameDirectorySuggestion {
                 Button {
                     apply(role.id, suggestion)
                 } label: {
-                    Label("Use \(suggestion.displayName) (same dir)", symbol: .wandAndStars)
+                    Label("Use \(suggestion.displayName) (same folder)", symbol: .wandAndStars)
                         .font(.caption.weight(.medium))
                 }
                 .buttonStyle(.bordered)
@@ -353,7 +369,7 @@ struct AgentWorkflowRoles: View {
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(.quaternary, in: .capsule)
                     if
-                        definition.roomID != nil || hostNamesByHostID.count > 1,
+                        hostNamesByHostID.count > 1 || (roomID != nil && instance.hostID != definition.hostID),
                         let hostName = hostNamesByHostID[instance.hostID] {
                         HStack(spacing: 3) {
                             Symbols.laptopcomputer.image
@@ -390,11 +406,11 @@ struct AgentWorkflowRoles: View {
                         launchSpec.effectiveMode == .fork ? "Auto-fork" : "Auto-create",
                         symbol: launchSpec.effectiveMode == .fork ? .arrowTriangleBranch : .sparkles
                     )
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .foregroundStyle(.blue)
-                        .background(Color.blue.opacity(0.14), in: .capsule)
-                        .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .foregroundStyle(.blue)
+                    .background(Color.blue.opacity(0.14), in: .capsule)
+                    .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
                     if
                         let specHostID = launchSpec.hostID,
                         let hostName = hostNamesByHostID[specHostID] {
@@ -436,6 +452,10 @@ struct AgentWorkflowRoles: View {
                 Button("New Agent…") { newAgent(role) }
                     .accessibilityIdentifier("workflow-role-new-agent-\(role.id)")
             }
+            if let onClearRole, definition.agentTargets?[role.id] != nil || launchSpec != nil {
+                Button("Clear assignment") { onClearRole(role.id) }
+                    .accessibilityIdentifier("workflow-role-clear-\(role.id)")
+            }
             if editable {
                 Button("Remove role", role: .destructive) {
                     definition.setLaunchSpec(nil, for: role.id)
@@ -473,15 +493,15 @@ struct AgentWorkflowRoles: View {
         switch spec.destination {
         case .followBoundRole:
             return dirSuffix.isEmpty
-                ? "Creates on demand · same Room & directory as bound role (resolved on Host)"
-                : "Creates on demand · same Room\(dirSuffix)"
+                ? "Creates on demand · same folder as bound role (resolved on Host)"
+                : "Creates on demand · same folder\(dirSuffix)"
         case .existingRoom:
             return dirSuffix.isEmpty
-                ? "Creates on demand · existing Room (directory resolved on Host)"
-                : "Creates on demand · existing Room\(dirSuffix)"
+                ? "Creates on demand · existing folder (resolved on Host)"
+                : "Creates on demand · existing folder\(dirSuffix)"
         case .newRoom:
             let room = spec.roomName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let roomLabel = (room?.isEmpty == false) ? "new Room “\(room!)”" : "new Room"
+            let roomLabel = (room?.isEmpty == false) ? "new folder session “\(room!)”" : "new folder session"
             return "Creates on demand · \(roomLabel)\(dirSuffix)"
         }
     }

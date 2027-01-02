@@ -87,7 +87,11 @@ public struct OrbiterBotManager: View {
                     if let current = selected {
                         let bot = Binding(
                             get: { selected ?? current },
-                            set: { if selected != nil { selected = $0 } }
+                            set: {
+                                if selected != nil {
+                                    selected = $0
+                                }
+                            }
                         )
                         let supportsManagement = (directory.managementVersion ?? 0) >= 1
                         let hasUnsaved = savedBot != nil && savedBot != current
@@ -619,7 +623,7 @@ private struct BotEditor: View {
                     }
                     Text("Use a single emoji or symbol without spaces.").font(.caption2).foregroundStyle(.secondary)
                 }
-                TextField("Working directory (default private)", text: $bot.directory)
+                TextField("Working folder (default private)", text: $bot.directory)
                     .autocorrectionDisabled()
                 #if os(iOS)
                     .textInputAutocapitalization(.never)
@@ -636,7 +640,7 @@ private struct BotEditor: View {
                                 .foregroundStyle(.secondary)
                                 .rotationEffect(.degrees(showsDirectoryBrowser ? 90 : 0))
                                 .accessibilityHidden(true)
-                            Text("Choose Directory…")
+                            Text("Choose Folder…")
                             Spacer()
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -655,7 +659,7 @@ private struct BotEditor: View {
                     if showsDirectoryBrowser {
                         VStack(alignment: .leading, spacing: 8) {
                             TextField(
-                                "Directory on Host",
+                                "Folder on Host",
                                 text: $draftDirectory,
                                 prompt: Text(initialBrowseDirectory)
                             )
@@ -676,7 +680,7 @@ private struct BotEditor: View {
                                 isCreatingDirectory: $isCreatingDirectory
                             )
                             HStack {
-                                Button("Use This Directory") {
+                                Button("Use This Folder") {
                                     let chosen = draftDirectory.isEmpty ? initialBrowseDirectory : draftDirectory
                                     bot.directory = chosen
                                     showsDirectoryBrowser = false

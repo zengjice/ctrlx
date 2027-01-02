@@ -1,6 +1,6 @@
 #if os(macOS)
-    import CtrlxServerCore
     import AppKit
+    import CtrlxServerCore
 #endif
 import CtrlxCommon
 import CtrlxNetworking
@@ -98,7 +98,6 @@ struct RemoteHostSidebarSection: View {
                         .foregroundStyle(.orange)
                         .accessibilityIdentifier("relay-access-restriction")
                 } else if hasContent {
-                    WorktreeStatusButton(repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [])
                     // The remote host's cross-session usage rollup (issue #598),
                     // from its SessionStateMessage — same collapsible cell the
                     // local section and the iOS list show.
@@ -123,7 +122,7 @@ struct RemoteHostSidebarSection: View {
                         remoteRoomButton(session)
                     }
                 } else if connection?.isHostConnected == true {
-                    Text("No active rooms")
+                    Text("No active folders")
                         .foregroundStyle(.secondary)
                         .font(.caption)
                 } else {
@@ -187,7 +186,7 @@ struct RemoteHostSidebarSection: View {
             },
             popover: {
                 NewRoomContent(
-                    title: "New Room on \(host.displayName)",
+                    title: "Start in Folder on \(host.displayName)",
                     projects: roomStore.projects(for: host.id),
                     isLoadingProjects: !roomStore.hasReceivedState(for: host.id),
                     creatingSelection: creatingSelection,
@@ -370,10 +369,6 @@ struct RemoteRoomSidebarButton: View {
                 RoomProgressAccessibilityProxy(progress: data.progress)
             }
         }
-        .modifier(RoomWorktreeStatusModifier(
-            repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [],
-            paths: Set(session.windows.flatMap(\.panes).compactMap(\.gitWorktreePath))
-        ))
         .modifier(DescriptionEditingModifier(
             sessionName: session.sessionName,
             currentDescription: data.customDescription,
@@ -386,7 +381,7 @@ struct RemoteRoomSidebarButton: View {
             additionalMenu: {
                 if let onPromoteToRoom {
                     Button(action: onPromoteToRoom) {
-                        Label("Promote to Room", symbol: .folderBadgePlus)
+                        Label("Promote to Room", symbol: .rectangleStackBadgePlus)
                     }
                     .disabled(connection?.isHostConnected != true)
                 }
@@ -400,7 +395,7 @@ struct RemoteRoomSidebarButton: View {
                         onSetPinned(session.sessionName, !data.isPinned)
                     } label: {
                         Label(
-                            data.isPinned ? "Unpin Room" : "Pin Room",
+                            data.isPinned ? "Unpin Folder" : "Pin Folder",
                             symbol: data.isPinned ? .pinSlash : .pin
                         )
                     }
@@ -445,7 +440,7 @@ struct RemoteRoomSidebarButton: View {
                 Button(role: .destructive) {
                     onCloseSession(session.sessionName)
                 } label: {
-                    Label("Close Room", symbol: .rectangleStackBadgeMinus)
+                    Label("Close Folder", symbol: .folderBadgeMinus)
                 }
                 .disabled(connection?.isHostConnected != true)
 

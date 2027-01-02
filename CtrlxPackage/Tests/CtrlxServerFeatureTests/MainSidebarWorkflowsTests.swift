@@ -131,7 +131,7 @@ struct MainSidebarWorkflowsTests {
                     roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
                     selectedRoomID: nil, roomFillNotice: nil, roomFillUnavailableEngineNotice: nil,
                     expiresAt: Date().addingTimeInterval(3_600),
-                    pendingStart: .start(definitionID: defA, expectedRevision: 1, requestID: reqID, authorizationExpiresAt: Date().addingTimeInterval(3_600))
+                    pendingStart: .start(definitionID: defA, expectedRevision: 1, requestID: reqID, authorizationExpiresAt: Date().addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
                 ),
                 for: sharedKey
             )
@@ -580,7 +580,7 @@ struct MainSidebarWorkflowsTests {
                 roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
                 selectedRoomID: nil, roomFillNotice: nil, roomFillUnavailableEngineNotice: nil,
                 expiresAt: unconfirmedExpiry,
-                pendingStart: .start(definitionID: defA, expectedRevision: 1, requestID: unconfirmedRequestID, authorizationExpiresAt: unconfirmedExpiry)
+                pendingStart: .start(definitionID: defA, expectedRevision: 1, requestID: unconfirmedRequestID, authorizationExpiresAt: unconfirmedExpiry, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             ),
             for: draftKey
         )
@@ -1029,7 +1029,7 @@ struct MainSidebarWorkflowsTests {
                 roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
                 selectedRoomID: nil, roomFillNotice: nil, roomFillUnavailableEngineNotice: nil,
                 expiresAt: expiry,
-                pendingStart: .start(definitionID: remoteDef, expectedRevision: 1, requestID: reqID, authorizationExpiresAt: expiry)
+                pendingStart: .start(definitionID: remoteDef, expectedRevision: 1, requestID: reqID, authorizationExpiresAt: expiry, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             ),
             for: remoteKey
         )
@@ -1047,7 +1047,7 @@ struct MainSidebarWorkflowsTests {
             roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
             selectedRoomID: nil, roomFillNotice: nil, roomFillUnavailableEngineNotice: nil,
             expiresAt: expiry,
-            pendingStart: .start(definitionID: remoteDef, expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: expiry)
+            pendingStart: .start(definitionID: remoteDef, expectedRevision: 1, requestID: UUID(), authorizationExpiresAt: expiry, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         )
         if case let .conflict(existing) = nav.unconfirmedStartStore.claimStart(conflictingDraft, for: repairedKey) {
             #expect(existing.pendingStartRequestID == reqID)
@@ -1264,7 +1264,7 @@ struct MainSidebarWorkflowsTests {
                 roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
                 selectedRoomID: nil, roomFillNotice: nil, roomFillUnavailableEngineNotice: nil,
                 expiresAt: expiry,
-                pendingStart: .start(definitionID: sharedDefID, expectedRevision: 1, requestID: requestX, authorizationExpiresAt: expiry)
+                pendingStart: .start(definitionID: sharedDefID, expectedRevision: 1, requestID: requestX, authorizationExpiresAt: expiry, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             ),
             for: remoteKey
         )
@@ -2467,7 +2467,7 @@ struct MainSidebarWorkflowsTests {
             roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
             selectedRoomID: nil, roomFillNotice: nil, roomFillUnavailableEngineNotice: nil,
             expiresAt: expiry,
-            pendingStart: .start(definitionID: remoteDefID, expectedRevision: 1, requestID: reqX, authorizationExpiresAt: expiry)
+            pendingStart: .start(definitionID: remoteDefID, expectedRevision: 1, requestID: reqX, authorizationExpiresAt: expiry, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         )
         coordinator.settings.addHostPairing(remotePair)
         let runDest = AgentWorkflowNavigation.Destination.run(route: "local", hostID: localHostID, id: completedLocalRun.id)
@@ -2513,14 +2513,14 @@ struct MainSidebarWorkflowsTests {
             roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
             selectedRoomID: nil, roomFillNotice: nil, roomFillUnavailableEngineNotice: nil,
             expiresAt: expiry,
-            pendingStart: .start(definitionID: remoteDefID, expectedRevision: 1, requestID: reqX2, authorizationExpiresAt: expiry)
+            pendingStart: .start(definitionID: remoteDefID, expectedRevision: 1, requestID: reqX2, authorizationExpiresAt: expiry, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         )
         let storedY = AgentWorkflowNavigation.StoredStartDraft(
             input: .init(text: "New unconfirmed Y"), attachments: [:], importedIDs: [],
             roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
             selectedRoomID: nil, roomFillNotice: nil, roomFillUnavailableEngineNotice: nil,
             expiresAt: expiry,
-            pendingStart: .start(definitionID: remoteDefID, expectedRevision: 1, requestID: reqY, authorizationExpiresAt: expiry)
+            pendingStart: .start(definitionID: remoteDefID, expectedRevision: 1, requestID: reqY, authorizationExpiresAt: expiry, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         )
         coordinator.workflowNavigation.applyNavigationImmediately(to: [.host("local"), runDest])
         syncMainPanel()
@@ -2555,7 +2555,7 @@ struct MainSidebarWorkflowsTests {
             roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
             selectedRoomID: nil, roomFillNotice: nil, roomFillUnavailableEngineNotice: nil,
             expiresAt: expiry,
-            pendingStart: .start(definitionID: remoteDefID, expectedRevision: 1, requestID: reqX3, authorizationExpiresAt: expiry)
+            pendingStart: .start(definitionID: remoteDefID, expectedRevision: 1, requestID: reqX3, authorizationExpiresAt: expiry, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         )
         coordinator.workflowNavigation.applyNavigationImmediately(to: [.host("local"), runDest])
         syncMainPanel()
@@ -2855,7 +2855,7 @@ struct MainSidebarWorkflowsTests {
             roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
             selectedRoomID: nil, roomFillNotice: nil, roomFillUnavailableEngineNotice: nil,
             expiresAt: expiry,
-            pendingStart: .start(definitionID: remoteDef1, expectedRevision: 1, requestID: reqX, authorizationExpiresAt: expiry)
+            pendingStart: .start(definitionID: remoteDef1, expectedRevision: 1, requestID: reqX, authorizationExpiresAt: expiry, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         )
         coordinator.standaloneWorkflowNavigation.adoptPreservedRemovedHostDrafts(
             [.init(
@@ -2976,7 +2976,7 @@ struct MainSidebarWorkflowsTests {
             roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
             selectedRoomID: nil, roomFillNotice: nil, roomFillUnavailableEngineNotice: nil,
             expiresAt: expiry,
-            pendingStart: .start(definitionID: remoteDef1, expectedRevision: 1, requestID: reqX2, authorizationExpiresAt: expiry)
+            pendingStart: .start(definitionID: remoteDef1, expectedRevision: 1, requestID: reqX2, authorizationExpiresAt: expiry, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         )
         let bgDraftID = UUID()
         coordinator.workflowNavigation.applyNavigationImmediately(to: [.host("host-c")])
@@ -3046,7 +3046,7 @@ struct MainSidebarWorkflowsTests {
             roleTargets: nil, roleLaunchSpecs: nil, modifiedRoleIDs: [], unfilledRoleIDs: [],
             selectedRoomID: nil, roomFillNotice: nil, roomFillUnavailableEngineNotice: nil,
             expiresAt: expiry,
-            pendingStart: .start(definitionID: remoteDef1, expectedRevision: 1, requestID: reqX3, authorizationExpiresAt: expiry)
+            pendingStart: .start(definitionID: remoteDef1, expectedRevision: 1, requestID: reqX3, authorizationExpiresAt: expiry, startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         )
         coordinator.workflowNavigation.adoptPreservedRemovedHostDrafts(
             [.init(

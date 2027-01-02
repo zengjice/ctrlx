@@ -1,10 +1,13 @@
 @testable import CtrlxCore
 import AppKit
+import ConcurrencyExtras
 import CtrlxCommon
+import CtrlxNetworking
 import Dependencies
 import Foundation
 import GitWorkbench
 import GitWorkbenchGitKit
+import SwiftUI
 import CtrlxServerWorkflowsTestSupport
 import Testing
 @testable import CtrlxServerCore
@@ -360,5 +363,129 @@ struct WorkspaceGitRecoveryTests {
         let reader = try IdentityRead(refs: await mock.loadStashes().map(\.ref))
         let provider = WorkspaceGitProvider(base: mock, stashIdentities: { await reader.next() })
         await #expect(throws: WorkspaceRecoveryError.self) { try await provider.loadStashes() }
+    }
+
+    @Test("GitBrowserView preserves background directory tracking across appear/change/disappear without rendering Worktrees UI")
+    func gitBrowserViewTracksDirectoryWithoutWorktreesButton() async throws {
+        _ = NSApplication.shared
+        NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+        let queried = LockIsolated(Set<String>())
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[WorktreeStatusClient.self].refresh = { paths in
+                queried.setValue(Set(paths))
+                return WorktreeStatusRefresh(
+                    locations: Dictionary(uniqueKeysWithValues: paths.map { ($0, .init(root: $0, branch: "feature")) }),
+                    repositories: paths.sorted().map { path in
+                        RepositoryWorktreeStatus(
+                            id: "\(path)/.git",
+                            worktrees: [.init(path: path, branch: "feature", pendingCommitCount: 2)]
+                        )
+                    }
+                )
+            }
+        } operation: {
+            let settings = AppSettings()
+            let tmux = TmuxService()
+            let manager = MirrorWindowManager(
+                settings: settings,
+                tmuxService: tmux,
+                paneStreamManager: PaneStreamManager(tmuxService: tmux, controlClientManager: TmuxControlClientManager()),
+                editorSessionManager: EditorSessionManager()
+            )
+            let store = GitWorkbenchStore(provider: MockGitProvider(delay: .zero))
+            let state = GitBrowserTrackingHostState()
+            let window = NSWindow(
+                contentRect: NSRect(x: -10_000, y: -10_000, width: 800, height: 600),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(
+                rootView: GitBrowserTrackingHostView(state: state, store: store)
+                    .environment(settings)
+                    .environment(manager)
+            )
+            window.orderBack(nil)
+            defer { window.close() }
+
+            func accessibilityIdentifiers(in root: Any) -> Set<String> {
+                var ids: Set<String> = []
+                var visited = Set<ObjectIdentifier>()
+                func walk(_ value: Any) {
+                    guard let obj = value as? NSObject, visited.insert(ObjectIdentifier(obj)).inserted else { return }
+                    let idSel = NSSelectorFromString("accessibilityIdentifier")
+                    if obj.responds(to: idSel), let raw = obj.perform(idSel)?.takeUnretainedValue() as? String, !raw.isEmpty {
+                        ids.insert(raw)
+                    }
+                    let childrenSel = NSSelectorFromString("accessibilityChildren")
+                    if obj.responds(to: childrenSel), let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
+                        for child in children { walk(child) }
+                    }
+                }
+                walk(root)
+                return ids
+            }
+
+            func waitForTracked(_ expected: Set<String>) async throws {
+                for _ in 0..<80 {
+                    await manager.refreshGitBranches()
+                    if queried.value == expected {
+                        return
+                    }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                Issue.record("Timed out waiting for tracked Git directories \(expected); last queried: \(queried.value)")
+            }
+
+            try await waitForTracked(["/git-only-a"])
+            #expect(manager.gitWorktreePathsByDirectory["/git-only-a"] == "/git-only-a")
+            #expect(manager.worktreeRepositories.count == 1)
+
+            // Even with pending worktree repositories populated, GitBrowserView renders GitWorkbench without Worktrees status UI.
+            let ids = accessibilityIdentifiers(in: window)
+            #expect(ids.contains("git-workbench"))
+            #expect(!ids.contains("worktree-list-button"))
+            #expect(!ids.contains("worktree-pending-status"))
+            #expect(!ids.contains("worktree-status-row"))
+
+            // Directory change updates tracking to the new repository.
+            state.directory = "/git-only-b"
+            try await waitForTracked(["/git-only-b"])
+            #expect(manager.gitWorktreePathsByDirectory == ["/git-only-b": "/git-only-b"])
+
+            // Closing the last Git tab unregisters background tracking.
+            state.directory = nil
+            try await waitForTracked([])
+            #expect(manager.gitWorktreePathsByDirectory.isEmpty)
+            #expect(manager.worktreeRepositories.isEmpty)
+        }
+    }
+}
+
+@MainActor
+@Observable
+final private class GitBrowserTrackingHostState {
+    var directory: String? = "/git-only-a"
+}
+
+private struct GitBrowserTrackingHostView: View {
+    let state: GitBrowserTrackingHostState
+    let store: GitWorkbenchStore
+
+    var body: some View {
+        Group {
+            if let directory = state.directory {
+                GitBrowserView(
+                    store: store,
+                    directoryPath: directory,
+                    onOpenFileInNewTab: { _ in },
+                    onShowInFileExplorer: { _ in }
+                )
+            } else {
+                Color.clear
+            }
+        }
     }
 }

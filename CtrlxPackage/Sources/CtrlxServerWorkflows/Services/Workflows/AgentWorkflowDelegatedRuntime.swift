@@ -1,8 +1,8 @@
-import CtrlxServerCore
 import CryptoKit
 import CtrlxCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxServerCore
 import Foundation
 import Synchronization
 
@@ -109,7 +109,9 @@ package actor AgentWorkflowDelegatedRuntime {
             self.message = message
         }
 
-        package var errorDescription: String? { message }
+        package var errorDescription: String? {
+            message
+        }
     }
 
     package struct RecycleAuthorizationGuard: Sendable {
@@ -294,9 +296,12 @@ package actor AgentWorkflowDelegatedRuntime {
                 let liveInstances = (try? await refreshCatalog()) ?? []
                 busyAgentIDs = Set(liveInstances.compactMap { instance in
                     switch instance.readiness {
-                    case .busy, .awaitingHuman, .draft:
+                    case .busy,
+                         .awaitingHuman,
+                         .draft:
                         instance.agentID
-                    case .ready, .unavailable:
+                    case .ready,
+                         .unavailable:
                         nil
                     }
                 })
@@ -346,26 +351,36 @@ package actor AgentWorkflowDelegatedRuntime {
                     roomID: roomID
                 )
                 return RemoteWorkflowResponse(invocation: updated.snapshot)
-            case let .remindStep(prompt):
-                let updated = try await sendFollowUpPrompt(
-                    roomID: roomID,
-                    runID: runID,
-                    invocationID: invocationID,
-                    caller: caller,
-                    prompt: prompt,
-                    useFollowUpInspection: false
-                )
-                return RemoteWorkflowResponse(invocation: updated.snapshot)
-            case let .checkIn(prompt):
-                let updated = try await sendFollowUpPrompt(
-                    roomID: roomID,
-                    runID: runID,
-                    invocationID: invocationID,
-                    caller: caller,
-                    prompt: prompt,
-                    useFollowUpInspection: true
-                )
-                return RemoteWorkflowResponse(invocation: updated.snapshot)
+            case let .remindStep(prompt, expectedWorkingDirectory):
+                do {
+                    let updated = try await sendFollowUpPrompt(
+                        roomID: roomID,
+                        runID: runID,
+                        invocationID: invocationID,
+                        caller: caller,
+                        prompt: prompt,
+                        expectedWorkingDirectory: expectedWorkingDirectory,
+                        useFollowUpInspection: false
+                    )
+                    return RemoteWorkflowResponse(invocation: updated.snapshot)
+                } catch let error as AgentWorkflowInputNotWritten {
+                    return RemoteWorkflowResponse(inputNotWrittenReason: error.reason)
+                }
+            case let .checkIn(prompt, expectedWorkingDirectory):
+                do {
+                    let updated = try await sendFollowUpPrompt(
+                        roomID: roomID,
+                        runID: runID,
+                        invocationID: invocationID,
+                        caller: caller,
+                        prompt: prompt,
+                        expectedWorkingDirectory: expectedWorkingDirectory,
+                        useFollowUpInspection: true
+                    )
+                    return RemoteWorkflowResponse(invocation: updated.snapshot)
+                } catch let error as AgentWorkflowInputNotWritten {
+                    return RemoteWorkflowResponse(inputNotWrittenReason: error.reason)
+                }
             }
 
         case let .provisionRole(provision):
@@ -424,11 +439,12 @@ package actor AgentWorkflowDelegatedRuntime {
                 }
             }
             var effectiveProvision = provision
-            if let existing = try await delegatedStore.provisionedPane(
-                creationID: provision.record.creationID,
-                coordinatorPairID: caller.pairID,
-                runID: provision.runID
-            ) {
+            if
+                let existing = try await delegatedStore.provisionedPane(
+                    creationID: provision.record.creationID,
+                    coordinatorPairID: caller.pairID,
+                    runID: provision.runID
+                ) {
                 // R5/R7: Replays must match the originally provisioned Room, Role, Plugin, Mode,
                 // auto-recycle setting, and Participant's persisted pane/process/Fork evidence
                 // before reading or mutating any binding/reservation state.
@@ -449,8 +465,9 @@ package actor AgentWorkflowDelegatedRuntime {
                 // R7: Treat Participant's persisted Fork recovery, pane, and process provenance
                 // as authoritative so a replayed request cannot inject a conflicting
                 // `forkRecoverySession` / `paneID` / `observedProcessRuntimeID` to bypass WAL guards.
-                if let requestedRecovery = provision.record.forkRecoverySession,
-                   existing.forkRecoverySession?.sessionID != requestedRecovery.sessionID {
+                if
+                    let requestedRecovery = provision.record.forkRecoverySession,
+                    existing.forkRecoverySession?.sessionID != requestedRecovery.sessionID {
                     throw AgentWorkflowError("The provision request's Fork recovery session conflicts with this Participant Host's recorded Fork evidence.")
                 }
                 if existing.paneID.isEmpty {
@@ -465,9 +482,10 @@ package actor AgentWorkflowDelegatedRuntime {
                         throw AgentWorkflowError("The provision request's pane server conflicts with this Participant Host's provisioned role record.")
                     }
                 }
-                if let existingRuntimeID = existing.processRuntimeID, !existingRuntimeID.isEmpty,
-                   let requestedRuntimeID = provision.record.observedProcessRuntimeID, !requestedRuntimeID.isEmpty,
-                   requestedRuntimeID != existingRuntimeID {
+                if
+                    let existingRuntimeID = existing.processRuntimeID, !existingRuntimeID.isEmpty,
+                    let requestedRuntimeID = provision.record.observedProcessRuntimeID, !requestedRuntimeID.isEmpty,
+                    requestedRuntimeID != existingRuntimeID {
                     throw AgentWorkflowError("The provision request's process identity conflicts with this Participant Host's provisioned role record.")
                 }
                 if let recovery = existing.forkRecoverySession, existing.paneID.isEmpty {
@@ -498,11 +516,12 @@ package actor AgentWorkflowDelegatedRuntime {
                         expectedRevocationEpoch: authEpoch
                     )
                     let liveInstances = (try? await refreshCatalog()) ?? []
-                    if let liveBound = liveInstances.first(where: { candidate in
-                        candidate.agentID == boundAgentID
-                            && (existing.processRuntimeID?.isEmpty != false || candidate.processRuntimeID == existing.processRuntimeID)
-                            && (existing.conversationID?.isEmpty != false || candidate.conversationID == existing.conversationID)
-                    }) {
+                    if
+                        let liveBound = liveInstances.first(where: { candidate in
+                            candidate.agentID == boundAgentID
+                                && (existing.processRuntimeID?.isEmpty != false || candidate.processRuntimeID == existing.processRuntimeID)
+                                && (existing.conversationID?.isEmpty != false || candidate.conversationID == existing.conversationID)
+                        }) {
                         let currentMembers = try await roomMembers(provision.roomID)
                         guard currentMembers.contains(liveBound.agentID) else {
                             throw AgentWorkflowError("The provisioned Agent is no longer a member of the authorized Room.")
@@ -542,10 +561,10 @@ package actor AgentWorkflowDelegatedRuntime {
                 let authoritativeRuntimeID = existing.processRuntimeID.flatMap { $0.isEmpty ? nil : $0 }
                 let changed =
                     patchedRecord.paneID != authoritativePaneID
-                    || patchedRecord.serverID != authoritativeServerID
-                    || patchedRecord.observedProcessRuntimeID != authoritativeRuntimeID
-                    || patchedRecord.forkRecoverySession != existing.forkRecoverySession
-                    || patchedRecord.forkCopyBlockedReason != existing.forkCopyBlockedReason
+                        || patchedRecord.serverID != authoritativeServerID
+                        || patchedRecord.observedProcessRuntimeID != authoritativeRuntimeID
+                        || patchedRecord.forkRecoverySession != existing.forkRecoverySession
+                        || patchedRecord.forkCopyBlockedReason != existing.forkCopyBlockedReason
                 if changed {
                     patchedRecord.paneID = authoritativePaneID
                     patchedRecord.serverID = authoritativeServerID
@@ -573,9 +592,9 @@ package actor AgentWorkflowDelegatedRuntime {
                 // authorized caller can never claim an unrelated existing pane on this Host.
                 let hasCallerPaneOrRecoveryIdentity =
                     provision.record.paneID?.isEmpty == false
-                    || provision.record.serverID?.isEmpty == false
-                    || provision.record.observedProcessRuntimeID?.isEmpty == false
-                    || provision.record.forkRecoverySession != nil
+                        || provision.record.serverID?.isEmpty == false
+                        || provision.record.observedProcessRuntimeID?.isEmpty == false
+                        || provision.record.forkRecoverySession != nil
                 guard !hasCallerPaneOrRecoveryIdentity else {
                     throw AgentWorkflowError("The provision request references pane or Fork recovery state that has no creation record on this Participant Host.")
                 }
@@ -667,16 +686,16 @@ package actor AgentWorkflowDelegatedRuntime {
                     }
                 }
                 try await verifyActiveAuthorization()
+                let currentMembers = try await roomMembersRef(provision.roomID)
                 if let expectedForkSourceAgentID {
-                    let currentMembers = try await roomMembersRef(provision.roomID)
                     guard currentMembers.contains(expectedForkSourceAgentID) else {
                         throw AgentWorkflowError("The Fork source Agent is no longer a member of the authorized Room.")
                     }
-                    // R5: Re-verify authorization, permit, revocation epoch, and expiry AFTER
-                    // awaiting the Room membership query so revocation during `roomMembers`
-                    // cannot proceed to native Fork dispatch.
-                    try await verifyActiveAuthorization()
                 }
+                // R5 / #4: Re-verify authorization, permit, revocation epoch, and expiry AFTER
+                // awaiting the fresh Room query so revocation or Room deletion during preparation
+                // cannot proceed to tmux creation or native Fork dispatch.
+                try await verifyActiveAuthorization()
             }
             let result: AgentWorkflowProvisionedResult
             let onPaneCreated: @Sendable (String, String, String?) async throws -> Void = { paneID, serverID, _ in
@@ -853,11 +872,12 @@ package actor AgentWorkflowDelegatedRuntime {
                     recycleOutcome: .retryLater(reason: "Participant Host is still finishing reservation release before auto-recycle.")
                 )
             }
-            guard let record = try await delegatedStore.provisionedPane(
-                creationID: recycle.creationID,
-                coordinatorPairID: caller.pairID,
-                runID: recycle.runID
-            ) else {
+            guard
+                let record = try await delegatedStore.provisionedPane(
+                    creationID: recycle.creationID,
+                    coordinatorPairID: caller.pairID,
+                    runID: recycle.runID
+                ) else {
                 // Never recycle a pane this Participant Host has no authentic provisioning record for.
                 return RemoteWorkflowResponse(
                     recycleOutcome: .skipped(reason: "No matching provisioned Agent record exists on this Participant Host.")
@@ -873,17 +893,19 @@ package actor AgentWorkflowDelegatedRuntime {
             }
             if let prior = record.recycleOutcome {
                 switch prior {
-                case .recycled, .skipped:
+                case .recycled,
+                     .skipped:
                     return RemoteWorkflowResponse(recycleOutcome: prior)
                 case .retryLater:
                     break
                 }
             }
-            if (try? await delegatedStore.hasReservation(
-                runID: recycle.runID,
-                coordinatorPairID: caller.pairID,
-                roomID: recycle.roomID
-            )) == true {
+            if
+                (try? await delegatedStore.hasReservation(
+                    runID: recycle.runID,
+                    coordinatorPairID: caller.pairID,
+                    roomID: recycle.roomID
+                )) == true {
                 return RemoteWorkflowResponse(
                     recycleOutcome: .retryLater(reason: "Participant Host is waiting for reservation release before auto-recycle.")
                 )
@@ -893,11 +915,12 @@ package actor AgentWorkflowDelegatedRuntime {
                 coordinatorPairID: caller.pairID,
                 roomID: recycle.roomID
             )
-            if await delegatedStore.wasRoomRevoked(
-                since: authEpoch,
-                coordinatorPairID: caller.pairID,
-                roomID: recycle.roomID
-            ) {
+            if
+                await delegatedStore.wasRoomRevoked(
+                    since: authEpoch,
+                    coordinatorPairID: caller.pairID,
+                    roomID: recycle.roomID
+                ) {
                 await delegatedStore.unregisterRecyclePermit(runID: recycle.runID, permit: recyclePermit)
                 throw AgentWorkflowError("Cross-Host Room Workflow delegation authorization was revoked before auto-recycle.")
             }
@@ -965,7 +988,8 @@ package actor AgentWorkflowDelegatedRuntime {
                 }
             }
             switch outcome {
-            case .recycled, .skipped:
+            case .recycled,
+                 .skipped:
                 let persisted = try await delegatedStore.recordProvisionedPaneRecycleOutcome(
                     creationID: recycle.creationID,
                     coordinatorPairID: caller.pairID,
@@ -987,7 +1011,7 @@ package actor AgentWorkflowDelegatedRuntime {
                 catalogInstances: catalog
             )
             guard allowedDir else {
-                throw AgentWorkflowError("Candidate verification directory does not match an active reserved Agent in this Room.")
+                throw AgentWorkflowError("Candidate verification folder does not match an active reserved Agent in this Room.")
             }
             let candidate = try AgentWorkflowCandidate.parse(from: manifestText)
             try await candidate.verify(in: directory)
@@ -1048,17 +1072,127 @@ package actor AgentWorkflowDelegatedRuntime {
         }
     }
 
+    private static func catalogProvesDifferentCaller(
+        _ catalog: [AgentWorkflowInstance],
+        peer: PluginIngressPeer,
+        event: PluginEvent
+    ) -> Bool {
+        catalog.contains { entry in
+            guard peer.contains(processID: entry.processID, runtimeID: entry.processRuntimeID) else {
+                return false
+            }
+            if entry.pluginID != event.pluginID { return true }
+            if let pane = event.tmuxPane, !pane.isEmpty, entry.paneID != pane { return true }
+            return !entry.conversationID.isEmpty && entry.conversationID != event.sessionID
+        }
+    }
+
+    /// Records an unconfirmed `.submitted` event routed by `PluginEventDispatcher`
+    /// when pane/process binding was not yet settled (`withCurrentEvent == false`),
+    /// preventing a later delegated command from binding onto the superseded earlier turn.
+    package func receiveUnconfirmedSubmission(_ event: PluginEvent, peer: PluginIngressPeer) async {
+        guard
+            let workflow = event.workflow,
+            workflow.kind == .submitted,
+            !workflow.nativeTurnID.isEmpty else {
+            return
+        }
+        let turn = PluginWorkflowTurn(nativeTurnID: workflow.nativeTurnID, transcriptPath: workflow.transcriptPath)
+        let targetInvocationID: UUID?
+        if let direct = try? await delegatedStore.matchingActiveInvocation(
+            pluginID: event.pluginID,
+            paneID: event.tmuxPane,
+            sessionID: event.sessionID,
+            peer: peer
+        ) {
+            targetInvocationID = direct.invocationID
+        } else if !event.sessionID.isEmpty {
+            targetInvocationID = try? await delegatedStore.liveConversationInvocationID(
+                pluginID: event.pluginID,
+                paneID: event.tmuxPane,
+                sessionID: event.sessionID
+            )
+        } else {
+            targetInvocationID = nil
+        }
+        guard let targetInvocationID else { return }
+        if let catalog = try? await refreshCatalog(),
+           Self.catalogProvesDifferentCaller(catalog, peer: peer, event: event) {
+            return
+        }
+        await delegatedStore.recordUnconfirmedSubmission(invocationID: targetInvocationID, turn: turn)
+    }
+
     /// Processes native plugin events from local Agents on this Participant Host.
     /// Returns `true` when the event matched an active delegated invocation.
     @discardableResult
     package func receivePluginEvent(_ event: PluginEvent, peer: PluginIngressPeer) async -> Bool {
-        guard
-            let invocation = try? await delegatedStore.matchingActiveInvocation(
-                pluginID: event.pluginID,
-                paneID: event.tmuxPane,
-                sessionID: event.sessionID,
-                peer: peer
-            ) else {
+        let submittedTurn: PluginWorkflowTurn? = if let workflow = event.workflow, workflow.kind == .submitted, !workflow.nativeTurnID.isEmpty {
+            .init(nativeTurnID: workflow.nativeTurnID, transcriptPath: workflow.transcriptPath)
+        } else {
+            nil
+        }
+        var matchedInvocation = try? await delegatedStore.matchingActiveInvocation(
+            pluginID: event.pluginID,
+            paneID: event.tmuxPane,
+            sessionID: event.sessionID,
+            peer: peer
+        )
+        if matchedInvocation == nil,
+           !event.sessionID.isEmpty,
+           let liveConversationID = try? await delegatedStore.liveConversationInvocationID(
+               pluginID: event.pluginID,
+               paneID: event.tmuxPane,
+               sessionID: event.sessionID
+           ) {
+            do {
+                let catalog = try await refreshCatalog()
+                if let candidate = try await delegatedStore.matchingActiveResumedInvocation(
+                    pluginID: event.pluginID,
+                    paneID: event.tmuxPane,
+                    sessionID: event.sessionID,
+                    peer: peer,
+                    catalogInstances: catalog
+                ) {
+                    do {
+                        let live = try await inspectForFollowUp(candidate.instance)
+                        if live.matchesBinding(candidate.instance),
+                           AgentWorkflowDelegatedStore.matchesDelegatedCaller(bound: candidate.invocation.instance, candidate: live),
+                           candidate.invocation.instance.matchesConversation(live) {
+                            matchedInvocation = try await delegatedStore.rebindResumedInstance(
+                                invocationID: candidate.invocation.invocationID,
+                                instance: live
+                            )
+                        } else if let submittedTurn,
+                                  live.conversationID.isEmpty || live.conversationID == candidate.invocation.instance.conversationID {
+                            await delegatedStore.recordUnconfirmedSubmission(
+                                invocationID: candidate.invocation.invocationID,
+                                turn: submittedTurn
+                            )
+                        }
+                    } catch {
+                        if let submittedTurn {
+                            await delegatedStore.recordUnconfirmedSubmission(
+                                invocationID: candidate.invocation.invocationID,
+                                turn: submittedTurn
+                            )
+                        }
+                    }
+                } else if let submittedTurn {
+                    // Catalog refresh succeeded without a bound resumed candidate (e.g. `[]`
+                    // or empty `conversationID`). Fail closed unless the catalog positively
+                    // proves `peer` belongs to a different non-empty conversation, plugin, or pane.
+                    if !Self.catalogProvesDifferentCaller(catalog, peer: peer, event: event) {
+                        await delegatedStore.recordUnconfirmedSubmission(invocationID: liveConversationID, turn: submittedTurn)
+                    }
+                }
+            } catch {
+                if let submittedTurn {
+                    await delegatedStore.recordUnconfirmedSubmission(invocationID: liveConversationID, turn: submittedTurn)
+                }
+            }
+        }
+        guard let invocation = matchedInvocation else {
             return false
         }
         if event.state?.openForm != nil {
@@ -1071,13 +1205,22 @@ package actor AgentWorkflowDelegatedRuntime {
         switch workflowEvent.kind {
         case .submitted:
             let prompt = workflowEvent.text.isEmpty ? invocation.submissionText() : workflowEvent.text
-            _ = try? await delegatedStore.accept(
-                invocationID: invocation.invocationID,
-                turnID: turnID,
-                transcriptPath: transcriptPath,
-                conversationID: event.sessionID,
-                prompt: prompt
-            )
+            do {
+                _ = try await delegatedStore.accept(
+                    invocationID: invocation.invocationID,
+                    turnID: turnID,
+                    transcriptPath: transcriptPath,
+                    conversationID: event.sessionID,
+                    prompt: prompt
+                )
+            } catch {
+                if let submittedTurn {
+                    await delegatedStore.recordUnconfirmedSubmission(
+                        invocationID: invocation.invocationID,
+                        turn: submittedTurn
+                    )
+                }
+            }
             return true
 
         case .failed:
@@ -1463,6 +1606,7 @@ package actor AgentWorkflowDelegatedRuntime {
         invocationID: UUID,
         caller: DelegatedWorkflowCaller,
         prompt: String,
+        expectedWorkingDirectory: String? = nil,
         useFollowUpInspection: Bool
     ) async throws -> DelegatedWorkflowInvocation {
         guard
@@ -1484,17 +1628,21 @@ package actor AgentWorkflowDelegatedRuntime {
         let checkOwner = checkInputOwner
         let authCheck = isAuthorized
         let storeRef = delegatedStore
-        let instance = invocation.instance
+        var instance = invocation.instance
+        if let expectedWorkingDirectory, !expectedWorkingDirectory.isEmpty {
+            instance.workingDirectory = expectedWorkingDirectory
+        }
+        let targetInstance = instance
         try await writeOnMainActor(
             gate: gate,
-            instance: instance,
+            instance: targetInstance,
             file: file,
             images: [],
             claim: claim,
             inspectProvider: inspectProvider,
             submitProvider: submit,
             authorize: {
-                try await checkOwner(instance.agentID)
+                try await checkOwner(targetInstance.agentID)
                 let stillAuthorized = await authCheck(caller, roomID)
                 return try await storeRef.authorizeWrite(
                     runID: runID,

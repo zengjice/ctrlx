@@ -76,33 +76,57 @@ struct AgentWorkflowDirectoryGuardTests {
         let devAgent = makeInstance(hostID: hostID, name: "Dev", paneID: "%1", directory: "/Users/alice/ctrlx")
         let revAgent = makeInstance(hostID: hostID, name: "Rev", paneID: "%2", directory: "/Users/alice/ctrlx/.worktrees/perf")
 
-        for strictScenario in ["feature", "bugfix", "hotfix", "refactor", "performance", "review-loop", "code-review"] {
-            var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID, scenarioID: strictScenario)
+        for scenario in [Optional("feature"), Optional("bugfix"), Optional("hotfix"), Optional("refactor"), Optional("performance"), Optional("review-loop"), Optional("code-review"), Optional("release"), Optional("investigation"), nil] {
+            var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID, scenarioID: scenario)
             def.bind(devAgent.target, to: devRole)
             def.bind(revAgent.target, to: revRole)
             let check = AgentWorkflowDirectoryCheck.evaluate(definition: def, instances: [devAgent, revAgent])
-            #expect(check.isStrictScenario, "Expected \(strictScenario) to be strict")
+            #expect(check.isStrictScenario, "Expected \(scenario ?? "custom") to enforce strict same working directory")
             #expect(check.hasCrossRoleMismatch)
             #expect(check.hasWarning)
             #expect(check.requiresConfirmation)
-        }
+            #expect(check.blocksStart)
 
-        for nonStrictScenario in [Optional("release"), Optional("investigation"), nil] {
-            var (def, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID, scenarioID: nonStrictScenario)
-            def.bind(devAgent.target, to: devRole)
-            def.bind(revAgent.target, to: revRole)
-            let check = AgentWorkflowDirectoryCheck.evaluate(definition: def, instances: [devAgent, revAgent])
-            #expect(!check.isStrictScenario)
-            #expect(check.hasCrossRoleMismatch)
-            #expect(check.hasWarning)
-            #expect(!check.requiresConfirmation)
-
-            // Adding a workflow target directory requires confirmation even on non-strict scenarios.
+            // Adding a workflow target directory also blocks mismatching roles.
             def.workingDirectory = "/Users/alice/ctrlx"
             let targeted = AgentWorkflowDirectoryCheck.evaluate(definition: def, instances: [devAgent, revAgent])
             #expect(targeted.deviatesFromTargetDirectory)
             #expect(targeted.requiresConfirmation)
+            #expect(targeted.blocksStart)
         }
+
+        // Cross-Host runs compare directories per Host rather than across different Hosts.
+        let hostB = UUID()
+        let hostADev = makeInstance(hostID: hostID, name: "Host A Dev", paneID: "%10", directory: "/Users/alice/ctrlx")
+        let hostARev = makeInstance(hostID: hostID, name: "Host A Rev", paneID: "%11", directory: "/Users/alice/ctrlx")
+        let hostBRev = makeInstance(hostID: hostB, name: "Host B Rev", paneID: "%12", directory: "/Users/bob/ctrlx")
+        let hostBDrift = makeInstance(hostID: hostB, name: "Host B Drift", paneID: "%13", directory: "/Users/bob/other")
+
+        var (crossDef, roleA, roleB) = makeTwoRoleDefinition(hostID: hostID, scenarioID: "feature")
+        crossDef.bind(hostADev.target, to: roleA)
+        crossDef.bind(hostBRev.target, to: roleB)
+        let crossAligned = AgentWorkflowDirectoryCheck.evaluate(
+            definition: crossDef,
+            instances: [hostADev, hostBRev],
+            homeDirectoriesByHostID: [hostID: "/Users/alice", hostB: "/Users/bob"]
+        )
+        #expect(!crossAligned.hasCrossRoleMismatch)
+        #expect(!crossAligned.blocksStart)
+
+        // Two roles on the SAME remote Host B with different directories still trigger a mismatch.
+        let roleC = UUID()
+        let nodeC = AgentWorkflowNode(name: "Extra", agentInstanceID: roleC, input: .init(text: "Check"))
+        crossDef.nodes.append(nodeC)
+        crossDef.edges.append(.init(source: crossDef.nodes[1].id, target: nodeC.id))
+        crossDef.participants?.append(.init(agentInstanceID: roleC, name: "Extra"))
+        crossDef.bind(hostBDrift.target, to: roleC)
+        let crossSameHostMismatch = AgentWorkflowDirectoryCheck.evaluate(
+            definition: crossDef,
+            instances: [hostADev, hostARev, hostBRev, hostBDrift],
+            homeDirectoriesByHostID: [hostID: "/Users/alice", hostB: "/Users/bob"]
+        )
+        #expect(crossSameHostMismatch.hasCrossRoleMismatch)
+        #expect(crossSameHostMismatch.blocksStart)
     }
 
     @Test
@@ -287,22 +311,57 @@ struct AgentWorkflowDirectoryGuardTests {
         let decodedRejection = try JSONDecoder().decode(AgentWorkflowStartRejection.self, from: Data(legacyRejectionJSON.utf8))
         #expect(decodedRejection.message == "Busy" && decodedRejection.directoryMismatch == nil)
 
-        // `SessionStateMessage` forwards `supportsWorkflowDirectoryGuard` and `supportsWorkflowEnhancements` through Codable and `withPairId`.
+        // `SessionStateMessage` forwards `supportsWorkflowDirectoryGuard`, `supportsWorkflowEnhancements`,
+        // `supportsRequiredStartRoomID`, and `supportsPresetMaxRounds` through Codable and `withPairId`.
         let state = SessionStateMessage(
             pairId: "pair-a",
             paneStates: [:],
             homeDirectory: "/Users/alice",
             supportsWorkflowDirectoryGuard: true,
-            supportsWorkflowEnhancements: true
+            supportsWorkflowEnhancements: true,
+            supportsRequiredStartRoomID: true,
+            supportsPresetMaxRounds: true
         )
         let rebound = state.withPairId("pair-b")
         #expect(rebound.pairId == "pair-b")
         #expect(rebound.supportsWorkflowDirectoryGuard == true)
         #expect(rebound.supportsWorkflowEnhancements == true)
+        #expect(rebound.supportsRequiredStartRoomID == true)
+        #expect(rebound.supportsPresetMaxRounds == true)
         #expect(rebound.homeDirectory == "/Users/alice")
         let roundTripped = try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(rebound))
         #expect(roundTripped.supportsWorkflowDirectoryGuard == true)
         #expect(roundTripped.supportsWorkflowEnhancements == true)
+        #expect(roundTripped.supportsRequiredStartRoomID == true)
+        #expect(roundTripped.supportsPresetMaxRounds == true)
+        let legacyState = SessionStateMessage(pairId: "pair-legacy", paneStates: [:])
+        let legacyDecoded = try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(legacyState))
+        #expect(legacyDecoded.supportsRequiredStartRoomID == nil)
+        #expect(legacyDecoded.supportsPresetMaxRounds == nil)
+
+        // Round 7 #1: `RemoteWorkflowControlAction` preserves optional `expectedWorkingDirectory`
+        // through Codable while decoding legacy JSON omitting that field as `nil`.
+        let remindWithDir = RemoteWorkflowControlAction.remindStep(prompt: "Continue", expectedWorkingDirectory: "/work/b")
+        let remindDecoded = try JSONDecoder().decode(RemoteWorkflowControlAction.self, from: JSONEncoder().encode(remindWithDir))
+        #expect(remindDecoded == remindWithDir)
+        let checkInWithDir = RemoteWorkflowControlAction.checkIn(prompt: "Status?", expectedWorkingDirectory: "/work/b")
+        let checkInDecoded = try JSONDecoder().decode(RemoteWorkflowControlAction.self, from: JSONEncoder().encode(checkInWithDir))
+        #expect(checkInDecoded == checkInWithDir)
+        let legacyRemindJSON = #"{"remindStep":{"prompt":"Continue"}}"#
+        let legacyRemindDecoded = try JSONDecoder().decode(RemoteWorkflowControlAction.self, from: Data(legacyRemindJSON.utf8))
+        #expect(legacyRemindDecoded == .remindStep(prompt: "Continue", expectedWorkingDirectory: nil))
+        let legacyCheckInJSON = #"{"checkIn":{"prompt":"Status?"}}"#
+        let legacyCheckInDecoded = try JSONDecoder().decode(RemoteWorkflowControlAction.self, from: Data(legacyCheckInJSON.utf8))
+        #expect(legacyCheckInDecoded == .checkIn(prompt: "Status?", expectedWorkingDirectory: nil))
+
+        // Round 8 #1: `RemoteWorkflowResponse.inputNotWrittenReason` survives Codable while
+        // older payloads omitting that field decode as `nil`.
+        let rejectedControl = RemoteWorkflowResponse(inputNotWrittenReason: "Directory drifted before submission.")
+        let rejectedControlDecoded = try JSONDecoder().decode(RemoteWorkflowResponse.self, from: JSONEncoder().encode(rejectedControl))
+        #expect(rejectedControlDecoded.inputNotWrittenReason == "Directory drifted before submission.")
+        #expect(rejectedControlDecoded.invocation == nil)
+        let legacyResponseDecoded = try JSONDecoder().decode(RemoteWorkflowResponse.self, from: Data("{}".utf8))
+        #expect(legacyResponseDecoded.inputNotWrittenReason == nil)
     }
 
     @Test

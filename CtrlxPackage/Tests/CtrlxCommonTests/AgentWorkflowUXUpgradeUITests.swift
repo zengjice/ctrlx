@@ -297,7 +297,7 @@
                 initialActiveRuns: [occupiedSummary],
                 navigation: .init(),
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [busyAgent, freeAgent])).environment(\.scenePhase, .active))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -668,7 +668,7 @@
                 createAgent: { _ in creation },
                 navigation: .init(),
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [original, other, newlyCreated])).environment(\.scenePhase, .active))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -839,7 +839,7 @@
             }
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 920, height: 760), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: root.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.contentView = NSHostingView(rootView: root.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID)).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1017,7 +1017,7 @@
                 definitionID: definition.id,
                 navigation: .init(),
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1095,7 +1095,7 @@
                 })
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 760, height: 900), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: root.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.contentView = NSHostingView(rootView: root.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [agent])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1195,7 +1195,7 @@
                     openAgent: { _ in },
                     createAgent: { _ in creation }
                 )
-            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            }.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [original, other, created])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1378,7 +1378,7 @@
                     openAgent: { _ in },
                     createAgent: nil
                 )
-            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            }.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [original, competing])).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1472,7 +1472,7 @@
             }
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 920, height: 760), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: root.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.contentView = NSHostingView(rootView: root.environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID)).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             window.orderBack(nil)
             defer { window.close() }
 
@@ -1539,7 +1539,7 @@
                 definitionID: saved.id,
                 navigation: .init(),
                 openAgent: { _ in }
-            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            ).environment(AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID)).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
             let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 820), styleMask: .titled, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = hosting
@@ -1612,6 +1612,563 @@
             _ = press(saveButton)
             try await waitUntil("Workflow saved") { saved != nil }
             #expect(saved?.name == "Feature delivery")
+        }
+
+        @Test
+        func builtInStartViewMaxRoundsLivePreviewInvalidInputReleaseToggleOldHostAndUnconfirmedRestore() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let devAgent = makeInstance(hostID: hostID, pid: 101, name: "Dev Agent", pluginID: "codex", readiness: .ready)
+            let revAgent = makeInstance(hostID: hostID, pid: 102, name: "Rev Agent", pluginID: "claude-code", readiness: .ready)
+            // Put both agents in the exact same directory so directory guard passes.
+            let sharedDev = AgentWorkflowInstance(
+                id: devAgent.id, hostID: hostID, pluginID: "codex", processID: 101, processRuntimeID: "rt-101",
+                workspacePane: devAgent.workspacePane, paneID: "%101", conversationID: "conv-101",
+                displayName: "Dev Agent", workingDirectory: "/work/shared",
+                capabilities: devAgent.capabilities, readiness: .ready
+            )
+            let sharedRev = AgentWorkflowInstance(
+                id: revAgent.id, hostID: hostID, pluginID: "claude-code", processID: 102, processRuntimeID: "rt-102",
+                workspacePane: revAgent.workspacePane, paneID: "%102", conversationID: "conv-102",
+                displayName: "Rev Agent", workingDirectory: "/work/shared",
+                capabilities: revAgent.capabilities, readiness: .ready
+            )
+            let roomStore = AgentWorkflowUITestHelpers.makeRoomStore(hostID: hostID, instances: [sharedDev, sharedRev])
+            let roomID = try #require(roomStore.rooms.first?.id)
+            let feature = try AgentWorkflowScenario.feature.builtInDefinition(hostID: hostID)
+            let release = try AgentWorkflowScenario.release.builtInDefinition(hostID: hostID)
+            let investigation = try AgentWorkflowScenario.investigation.builtInDefinition(hostID: hostID)
+
+            var startedOps: [(requestID: UUID, presetOptions: AgentWorkflowPresetOptions?)] = []
+            var failFirstStartUncertain = false
+            var rejectNextStart: AgentWorkflowStartRejection?
+            var supportsPresetMaxRounds = true
+
+            func makeEndpoint() -> AgentWorkflowEndpoint {
+                AgentWorkflowEndpoint(
+                    id: "local",
+                    name: "This Mac",
+                    connected: { true },
+                    supported: { true },
+                    supportsDirectoryGuard: { true },
+                    supportsRoomWorkflows: { true },
+                    supportsEnhancements: { true },
+                    supportsPresetMaxRounds: { supportsPresetMaxRounds }
+                ) { request in
+                    var response = AgentWorkflowResponse(hostID: hostID)
+                    switch request.operation {
+                    case let .definition(id):
+                        if id == feature.id {
+                            response.definition = feature
+                        } else if id == release.id {
+                            response.definition = release
+                        } else {
+                            response.definition = investigation
+                        }
+                    case .catalog:
+                        response.instances = .init(items: [sharedDev, sharedRev], nextOffset: nil)
+                    case .roomCatalog:
+                        response.roomCatalog = .init(roomID: roomID, instances: [sharedDev, sharedRev], hosts: [])
+                    case .runs:
+                        response.runs = .init(items: [], nextOffset: nil)
+                    case .attachments:
+                        response.attachments = []
+                    case let .start(defID, _, reqID, expiresAt, _, _, _, _, _, _, _, presetOptions, _):
+                        startedOps.append((reqID, presetOptions))
+                        if failFirstStartUncertain {
+                            failFirstStartUncertain = false
+                            throw AgentWorkflowError("Timed out waiting for Host.")
+                        }
+                        if let rejection = rejectNextStart {
+                            rejectNextStart = nil
+                            response.startRejection = rejection
+                            return response
+                        }
+                        let scenario = try #require(AgentWorkflowScenario.builtIn(id: defID))
+                        let expanded = try scenario.builtInDefinition(hostID: hostID, options: presetOptions)
+                        let run = AgentWorkflowRun(id: reqID, definition: expanded, instances: [sharedDev, sharedRev], createdAt: Date(), authorizationExpiresAt: expiresAt, roomID: roomID)
+                        response.run = .init(run, currentInstances: [sharedDev, sharedRev])
+                    default:
+                        break
+                    }
+                    return response
+                }
+            }
+
+            // 1. Embedded Feature StartView: live preview, Duplicate inherits rounds, dirty flag, invalid input disables Duplicate, Reset restores default.
+            let nav = AgentWorkflowNavigation()
+            nav.path = [.host("local"), .configuration(route: "local", hostID: hostID, id: feature.id)]
+            nav.configurationPresentation = .quickStart
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 760, height: 860), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: feature.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
+                navigation: nav,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.orderBack(nil)
+            defer { window.close() }
+
+            try await waitUntil("Feature embedded StartView renders Max rounds field with default 30") {
+                textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "30"
+                    && containsText("Up to 30 rounds", in: window)
+                    && element("workflow-duplicate-configuration", in: window).map(isEnabled) == true
+            }
+            #expect(nav.activeStartDraft?.hasUncommittedChanges == false)
+
+            // Valid custom input updates live preview & marks draft dirty (purely from Max rounds).
+            try await setTextField("workflow-start-preset-max-rounds-field", to: "5", in: window)
+            try await waitUntil("Live preview updates to Up to 5 rounds and marks draft dirty") {
+                containsText("Up to 5 rounds", in: window)
+                    && nav.activeStartDraft?.hasUncommittedChanges == true
+                    && element("workflow-duplicate-configuration", in: window).map(isEnabled) == true
+            }
+
+            // Duplicate inherits custom max rounds (5) into editor sheet (D4).
+            _ = try press(#require(element("workflow-duplicate-configuration", in: window)))
+            try await waitUntil("Duplicate editor inherits 5 rounds") {
+                window.sheets.contains { containsText("up to 5 rounds", in: $0) }
+            }
+            if let sheet = window.sheets.first {
+                window.endSheet(sheet)
+            }
+            try await waitUntil("Duplicate sheet closed") { window.sheets.isEmpty }
+
+            // Invalid inputs preserve raw text, show inline error, mark dirty, and disable Duplicate (P2 #4).
+            for invalid in ["", "0", "-1", "abc", "2147483648"] {
+                try await setTextField("workflow-start-preset-max-rounds-field", to: invalid, in: window)
+                try await waitUntil("Embedded invalid input '\(invalid)' blocks Duplicate and marks dirty") {
+                    textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == invalid
+                        && element("workflow-start-preset-max-rounds-error", in: window) != nil
+                        && element("workflow-duplicate-configuration", in: window).map { !isEnabled($0) } == true
+                        && nav.activeStartDraft?.hasUncommittedChanges == true
+                }
+            }
+
+            // Reset button restores default 30, clears error & dirty flag, and re-enables Duplicate.
+            _ = try press(#require(element("workflow-start-preset-max-rounds-reset", in: window)))
+            try await waitUntil("Reset restores default 30 and clears dirty flag") {
+                textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "30"
+                    && element("workflow-start-preset-max-rounds-error", in: window) == nil
+                    && containsText("Up to 30 rounds", in: window)
+                    && element("workflow-duplicate-configuration", in: window).map(isEnabled) == true
+                    && nav.activeStartDraft?.hasUncommittedChanges == false
+            }
+
+            // 2. Sheet Feature StartView (auto-prebinds both roles): invalid input disables Start, unconfirmed pending start preserves requestID & rounds across reopen, confirmed start resets next open to default 30.
+            let sheetNav = AgentWorkflowNavigation()
+            window.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: feature.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .sheet,
+                navigation: sheetNav,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            try await waitUntil("Sheet StartView auto-binds both roles and enables Start") {
+                textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "30"
+                    && containsText("Up to 30 rounds", in: window)
+                    && element("workflow-start-confirm", in: window).map(isEnabled) == true
+            }
+
+            for invalid in ["", "0", "-1", "abc", "2147483648"] {
+                try await setTextField("workflow-start-preset-max-rounds-field", to: invalid, in: window)
+                try await waitUntil("Sheet invalid input '\(invalid)' disables Start") {
+                    textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == invalid
+                        && element("workflow-start-preset-max-rounds-error", in: window) != nil
+                        && element("workflow-start-confirm", in: window).map { !isEnabled($0) } == true
+                }
+            }
+            _ = try press(#require(element("workflow-start-preset-max-rounds-reset", in: window)))
+            try await waitUntil("Sheet Reset re-enables Start") {
+                textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "30"
+                    && element("workflow-start-confirm", in: window).map(isEnabled) == true
+            }
+
+            try await setTextField("workflow-start-preset-max-rounds-field", to: "7", in: window)
+            try await waitUntil("Custom 7 applied in sheet summary") { containsText("Up to 7 rounds", in: window) }
+            failFirstStartUncertain = true
+            _ = try press(#require(element("workflow-start-confirm", in: window)))
+            try await waitUntil("Unconfirmed start banner appears") {
+                element("workflow-start-unconfirmed", in: window) != nil
+                    && startedOps.count == 1
+                    && startedOps[0].presetOptions == AgentWorkflowPresetOptions(maximumRounds: 7)
+            }
+            let firstRequestID = startedOps[0].requestID
+
+            // Remount sheet StartView: unconfirmed draft restores "7" and Retry sends identical requestID & maximumRounds: 7.
+            window.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: feature.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .sheet,
+                navigation: sheetNav,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            try await waitUntil("Reopened StartView restores unconfirmed 7 rounds") {
+                textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "7"
+                    && element("workflow-start-unconfirmed", in: window) != nil
+                    && element("workflow-start-confirm", in: window).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: window)))
+            try await waitUntil("Retry succeeds with identical requestID and rounds") {
+                startedOps.count == 2
+                    && startedOps[1].requestID == firstRequestID
+                    && startedOps[1].presetOptions == AgentWorkflowPresetOptions(maximumRounds: 7)
+            }
+
+            // Reopening Feature after confirmed start restores default 30 (D1 / P2 #4).
+            window.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: feature.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .sheet,
+                navigation: sheetNav,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            try await waitUntil("Fresh open after confirmed start restores default 30") {
+                textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "30"
+                    && element("workflow-start-unconfirmed", in: window) == nil
+                    && element("workflow-start-confirm", in: window).map(isEnabled) == true
+            }
+
+            // 2. Non-looping Investigation hides Max rounds completely (D2).
+            let invNav = AgentWorkflowNavigation()
+            invNav.path = [.host("local"), .configuration(route: "local", hostID: hostID, id: investigation.id)]
+            window.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: investigation.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
+                navigation: invNav,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            try await waitUntil("Investigation loads without Max rounds") {
+                containsText("Investigation", in: window)
+                    && element("workflow-start-confirm", in: window) != nil
+            }
+            #expect(element("workflow-start-preset-max-rounds-field", in: window) == nil)
+
+            // 3. Release Publish toggle: off hides Max rounds; on shows default 10; off clears custom 4; on restores 10 (D2 / P2 #4).
+            let relNav = AgentWorkflowNavigation()
+            relNav.path = [.host("local"), .configuration(route: "local", hostID: hostID, id: release.id)]
+            window.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: release.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
+                navigation: relNav,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            try await waitUntil("Release loads with Publish off and no Max rounds") {
+                element("workflow-start-preset-publish", in: window) != nil
+                    && element("workflow-start-preset-max-rounds-field", in: window) == nil
+            }
+            _ = try press(#require(element("workflow-start-preset-publish", in: window)))
+            try await waitUntil("Publish ON reveals Max rounds default 10") {
+                textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "10"
+                    && containsText("Up to 10 rounds", in: window)
+            }
+            try await setTextField("workflow-start-preset-max-rounds-field", to: "4", in: window)
+            try await waitUntil("Release custom 4 applied") { containsText("Up to 4 rounds", in: window) }
+
+            // #4a: Remounting Release StartView with persisted Publish + custom 4 rounds MUST NOT silently reset to 10.
+            try await waitUntil("Release custom 4 persisted in draft") {
+                relNav.localStartDraft(for: .init(route: "local", hostID: hostID, definitionID: release.id))?.presetOptions
+                    == AgentWorkflowPresetOptions(publish: true, maximumRounds: 4)
+            }
+            window.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: release.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
+                navigation: relNav,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            try await waitUntil("Restored Release draft shows custom 4 rounds") {
+                textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "4"
+                    && containsText("Up to 4 rounds", in: window)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "4")
+            #expect(containsText("Up to 4 rounds", in: window))
+
+            // #4a sibling: Invalid raw text ("0") on Release + Publish also survives remount without resetting to 10.
+            try await setTextField("workflow-start-preset-max-rounds-field", to: "0", in: window)
+            try await waitUntil("Release invalid '0' persisted") {
+                relNav.localStartDraft(for: .init(route: "local", hostID: hostID, definitionID: release.id))?.presetMaxRoundsText == "0"
+                    && element("workflow-start-preset-max-rounds-error", in: window) != nil
+                    && element("workflow-duplicate-configuration", in: window).map { !isEnabled($0) } == true
+            }
+            window.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: release.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
+                navigation: relNav,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            try await waitUntil("Restored Release draft keeps invalid raw '0'") {
+                textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "0"
+                    && element("workflow-start-preset-max-rounds-error", in: window) != nil
+                    && element("workflow-duplicate-configuration", in: window).map { !isEnabled($0) } == true
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "0")
+
+            // Preserved path: Interactive Publish OFF hides & clears, then Publish ON restores default 10.
+            _ = try press(#require(element("workflow-start-preset-publish", in: window)))
+            try await waitUntil("Publish OFF hides Max rounds and clears override") {
+                element("workflow-start-preset-max-rounds-field", in: window) == nil
+                    && !containsText("Up to 4 rounds", in: window)
+            }
+            _ = try press(#require(element("workflow-start-preset-publish", in: window)))
+            try await waitUntil("Publish ON again restores default 10") {
+                textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "10"
+                    && containsText("Up to 10 rounds", in: window)
+            }
+
+            // #4b + #4a sibling (cross-window):
+            // 1. Sibling window B starts Feature with 7 rounds -> timeout stores shared unconfirmed request.
+            // 2. Embedded window A loads that shared unconfirmed 7-round request.
+            // 3. Window B retries and confirms -> Window A automatically resets from 7 back to default 30 (and does NOT re-persist 7 as a draft).
+            let sharedStore = AgentWorkflowUnconfirmedStartStore()
+            let navA = AgentWorkflowNavigation(unconfirmedStartStore: sharedStore)
+            let navB = AgentWorkflowNavigation(unconfirmedStartStore: sharedStore)
+            navA.path = [.host("local"), .configuration(route: "local", hostID: hostID, id: feature.id)]
+            navA.configurationPresentation = .quickStart
+            let featureKey = AgentWorkflowNavigation.StartDraftKey(route: "local", hostID: hostID, definitionID: feature.id)
+
+            let winB = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 760, height: 860), styleMask: .titled, backing: .buffered, defer: false)
+            winB.isReleasedWhenClosed = false
+            winB.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: feature.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .sheet,
+                navigation: navB,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winB.orderBack(nil)
+            defer { winB.close() }
+
+            try await waitUntil("Window B ready") {
+                textField("workflow-start-preset-max-rounds-field", in: winB)?.stringValue == "30"
+                    && element("workflow-start-confirm", in: winB).map(isEnabled) == true
+            }
+            try await setTextField("workflow-start-preset-max-rounds-field", to: "7", in: winB)
+            failFirstStartUncertain = true
+            let opsBeforeDual = startedOps.count
+            _ = try press(#require(element("workflow-start-confirm", in: winB)))
+            try await waitUntil("Window B timed out and recorded shared 7-round unconfirmed start") {
+                startedOps.count == opsBeforeDual + 1
+                    && element("workflow-start-unconfirmed", in: winB) != nil
+                    && sharedStore.draft(for: featureKey)?.presetOptions == AgentWorkflowPresetOptions(maximumRounds: 7)
+            }
+
+            // Mount embedded Window A on the same configuration: it restores the unconfirmed 7-round start.
+            window.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: feature.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
+                navigation: navA,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            try await waitUntil("Window A displays shared unconfirmed 7-round start") {
+                textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "7"
+                    && containsText("Up to 7 rounds", in: window)
+                    && element("workflow-start-unconfirmed", in: window) != nil
+            }
+
+            // Window B retries and succeeds -> Window A resets to default 30 rounds without re-persisting 7.
+            _ = try press(#require(element("workflow-start-confirm", in: winB)))
+            try await waitUntil("Window B confirmed and Window A reset back to default 30 rounds") {
+                startedOps.count == opsBeforeDual + 2
+                    && textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "30"
+                    && containsText("Up to 30 rounds", in: window)
+                    && element("workflow-start-unconfirmed", in: window) == nil
+                    && navA.localStartDraft(for: featureKey)?.presetOptions == nil
+            }
+
+            // #4b round 2 (cross-window definite rejection):
+            // Window A sets Feature to 7 rounds + Commit ON and times out -> Window B takes over retry
+            // and receives a definite Host start rejection -> Window A exits Retry mode while PRESERVING
+            // both 7 rounds and Commit ON (and can then submit a fresh confirmed start with those options).
+            try await setTextField("workflow-start-preset-max-rounds-field", to: "7", in: window)
+            _ = try press(#require(element("workflow-start-preset-commit", in: window)))
+            try await waitUntil("Window A configured Feature with 7 rounds and Commit ON") {
+                textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "7"
+                    && containsText("Up to 7 rounds", in: window)
+                    && navA.localStartDraft(for: featureKey)?.presetOptions == AgentWorkflowPresetOptions(commit: true, maximumRounds: 7)
+            }
+            failFirstStartUncertain = true
+            let opsBeforeRejectedDual = startedOps.count
+            _ = try press(#require(element("workflow-start-confirm", in: window)))
+            try await waitUntil("Window A timed out and stored shared unconfirmed 7-round + Commit start") {
+                startedOps.count == opsBeforeRejectedDual + 1
+                    && element("workflow-start-unconfirmed", in: window) != nil
+                    && sharedStore.draft(for: featureKey)?.presetOptions == AgentWorkflowPresetOptions(commit: true, maximumRounds: 7)
+            }
+
+            let navBReject = AgentWorkflowNavigation(unconfirmedStartStore: sharedStore)
+            let winBReject = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 760, height: 860), styleMask: .titled, backing: .buffered, defer: false)
+            winBReject.isReleasedWhenClosed = false
+            winBReject.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: feature.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .sheet,
+                navigation: navBReject,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winBReject.orderBack(nil)
+            defer { winBReject.close() }
+
+            try await waitUntil("Window B loaded shared unconfirmed 7-round + Commit start") {
+                element("workflow-start-unconfirmed", in: winBReject) != nil
+                    && textField("workflow-start-preset-max-rounds-field", in: winBReject)?.stringValue == "7"
+                    && element("workflow-start-confirm", in: winBReject).map(isEnabled) == true
+            }
+            rejectNextStart = AgentWorkflowStartRejection("Dev Agent is currently busy in another workflow.")
+            _ = try press(#require(element("workflow-start-confirm", in: winBReject)))
+            try await waitUntil("Window B retry rejected -> Window A exits Retry while preserving 7 rounds and Commit ON") {
+                startedOps.count == opsBeforeRejectedDual + 2
+                    && element("workflow-start-unconfirmed", in: window) == nil
+                    && textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "7"
+                    && containsText("Up to 7 rounds", in: window)
+                    && navA.localStartDraft(for: featureKey)?.pendingStart == nil
+                    && navA.localStartDraft(for: featureKey)?.presetOptions == AgentWorkflowPresetOptions(commit: true, maximumRounds: 7)
+            }
+            // Submitting a fresh start from Window A sends the preserved 7 rounds + Commit ON, then resets to default 30.
+            _ = try press(#require(element("workflow-start-confirm", in: window)))
+            try await waitUntil("Window A fresh start after rejection uses preserved 7 rounds + Commit and resets after confirm") {
+                startedOps.count == opsBeforeRejectedDual + 3
+                    && startedOps.last?.presetOptions == AgentWorkflowPresetOptions(commit: true, maximumRounds: 7)
+                    && textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "30"
+                    && containsText("Up to 30 rounds", in: window)
+                    && navA.localStartDraft(for: featureKey)?.presetOptions == nil
+            }
+
+            // #4b round 2 sibling (Release Publish + custom rounds preserved on cross-window rejection):
+            let relKey = AgentWorkflowNavigation.StartDraftKey(route: "local", hostID: hostID, definitionID: release.id)
+            let navRelB = AgentWorkflowNavigation(unconfirmedStartStore: sharedStore)
+            let winRelB = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 760, height: 860), styleMask: .titled, backing: .buffered, defer: false)
+            winRelB.isReleasedWhenClosed = false
+            winRelB.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: release.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .sheet,
+                navigation: navRelB,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winRelB.orderBack(nil)
+            defer { winRelB.close() }
+            try await waitUntil("Release Window B ready") {
+                element("workflow-start-preset-publish", in: winRelB) != nil
+                    && element("workflow-start-confirm", in: winRelB).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-preset-publish", in: winRelB)))
+            try await waitUntil("Release Publish ON reveals Max rounds") {
+                textField("workflow-start-preset-max-rounds-field", in: winRelB)?.stringValue == "10"
+            }
+            try await setTextField("workflow-start-preset-max-rounds-field", to: "4", in: winRelB)
+            try await waitUntil("Release Window B set to Publish ON + 4 rounds") {
+                containsText("Up to 4 rounds", in: winRelB)
+            }
+            failFirstStartUncertain = true
+            let opsBeforeRelReject = startedOps.count
+            _ = try press(#require(element("workflow-start-confirm", in: winRelB)))
+            try await waitUntil("Release Window B timed out with Publish ON + 4 rounds") {
+                startedOps.count == opsBeforeRelReject + 1
+                    && element("workflow-start-unconfirmed", in: winRelB) != nil
+                    && sharedStore.draft(for: relKey)?.presetOptions == AgentWorkflowPresetOptions(publish: true, maximumRounds: 4)
+            }
+            let navRelA = AgentWorkflowNavigation(unconfirmedStartStore: sharedStore)
+            navRelA.path = [.host("local"), .configuration(route: "local", hostID: hostID, id: release.id)]
+            navRelA.configurationPresentation = .quickStart
+            window.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: release.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .embedded(onOpenDetails: { }, onEdit: { }, onDeleted: nil),
+                navigation: navRelA,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            try await waitUntil("Release Window A loaded shared unconfirmed Publish ON + 4 rounds start") {
+                element("workflow-start-unconfirmed", in: window) != nil
+                    && textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "4"
+                    && containsText("Up to 4 rounds", in: window)
+            }
+            rejectNextStart = AgentWorkflowStartRejection("Dev Agent is currently busy in another workflow.")
+            _ = try press(#require(element("workflow-start-confirm", in: winRelB)))
+            try await waitUntil("Release Window B retry rejected -> Window A preserves Publish ON and 4 rounds") {
+                startedOps.count == opsBeforeRelReject + 2
+                    && element("workflow-start-unconfirmed", in: window) == nil
+                    && textField("workflow-start-preset-max-rounds-field", in: window)?.stringValue == "4"
+                    && containsText("Up to 4 rounds", in: window)
+                    && navRelA.localStartDraft(for: relKey)?.pendingStart == nil
+                    && navRelA.localStartDraft(for: relKey)?.presetOptions == AgentWorkflowPresetOptions(publish: true, maximumRounds: 4)
+            }
+
+            // 4. Older Host (supportsEnhancements: true, supportsPresetMaxRounds: false) disables Max rounds while keeping Commit & Start working.
+            supportsPresetMaxRounds = false
+            let oldHostNav = AgentWorkflowNavigation()
+            window.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: makeEndpoint(),
+                hostID: hostID,
+                definitionID: feature.id,
+                initialActiveRuns: [],
+                preboundAgent: sharedDev.target,
+                presentationStyle: .sheet,
+                navigation: oldHostNav,
+                openAgent: { _ in }
+            ).environment(roomStore).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            try await waitUntil("Older Host disables Max rounds with upgrade hint while Commit and Start stay enabled") {
+                element("workflow-start-preset-max-rounds-unsupported", in: window) != nil
+                    && textField("workflow-start-preset-max-rounds-field", in: window)?.isEnabled == false
+                    && element("workflow-start-preset-commit", in: window).map(isEnabled) == true
+                    && element("workflow-start-confirm", in: window).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-preset-commit", in: window)))
+            try await Task.sleep(for: .milliseconds(50))
+            let opsBeforeOldHost = startedOps.count
+            _ = try press(#require(element("workflow-start-confirm", in: window)))
+            try await waitUntil("Older Host starts cleanly with Commit and nil maximumRounds") {
+                startedOps.count == opsBeforeOldHost + 1
+                    && startedOps.last?.presetOptions == AgentWorkflowPresetOptions(commit: true, maximumRounds: nil)
+            }
         }
     }
 #endif

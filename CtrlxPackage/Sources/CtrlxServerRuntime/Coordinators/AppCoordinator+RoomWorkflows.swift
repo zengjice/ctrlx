@@ -95,10 +95,7 @@
                         .controlInvocation(roomID: roomID, runID: runID, invocationID: invocationID, action: action),
                         to: hostID
                     )
-                    guard let snapshot = response.invocation else {
-                        throw AgentWorkflowError("Participant Host did not return a control snapshot.")
-                    }
-                    return snapshot
+                    return try RemoteAgentWorkflowTransport.decodeControlInvocationResponse(response)
                 },
                 provisionRole: { [weak self] hostID, request in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -185,6 +182,10 @@
                         throw AgentWorkflowError("\(name) did not return a model snapshot for this Agent.")
                     }
                     return snapshot
+                },
+                validateAcceptanceSupport: { [weak self] hostID in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    try await self.validateRemoteHostWorkflowAcceptance(hostID: hostID)
                 }
             )
         }
@@ -204,6 +205,7 @@
             hostRoomWorkflowVersion: Int?,
             hostSupportsRemoteModels: Bool,
             hostSupportsWorkflowEnhancements: Bool = false,
+            hostSupportsWorkflowAcceptance: Bool = false,
             hostName: String
         ) throws {
             guard isConnected else {
@@ -217,6 +219,9 @@
             }
             if request.requiresEnhancementsCapability, !hostSupportsWorkflowEnhancements {
                 throw AgentWorkflowError("Update CtrlX on \(hostName) to use workflow auto-create Fork or auto-recycle.")
+            }
+            if request.requiresAcceptanceCapability, !hostSupportsWorkflowAcceptance {
+                throw AgentWorkflowError("Update CtrlX on \(hostName) to run workflow acceptance verification steps with return-to-loop.")
             }
         }
 
@@ -234,6 +239,20 @@
             }
         }
 
+        func validateRemoteHostWorkflowAcceptance(hostID targetHostID: UUID) throws {
+            let name = hostDisplayName(for: targetHostID)
+            let connection = pairID(forRemoteHostID: targetHostID).flatMap { viewerConnectionManager?.connection(for: $0) }
+            guard connection?.isHostConnected == true else {
+                throw AgentWorkflowStartRejection("\(name) is offline or not paired with this Coordinator Host.")
+            }
+            guard connection?.relayClient.hostRoomWorkflowVersion == AgentWorkflowWire.roomWorkflowVersion else {
+                throw AgentWorkflowStartRejection("Update CtrlX on \(name) to participate in cross-Host Room workflows.")
+            }
+            guard connection?.relayClient.hostSupportsWorkflowAcceptance == true else {
+                throw AgentWorkflowStartRejection("Update CtrlX on \(name) to run workflow acceptance verification (Verify test cases / return-to-loop).")
+            }
+        }
+
         private func sendRemoteWorkflowRequest(
             _ request: RemoteWorkflowRequest,
             to targetHostID: UUID
@@ -246,6 +265,7 @@
                 hostRoomWorkflowVersion: connection?.relayClient.hostRoomWorkflowVersion,
                 hostSupportsRemoteModels: connection?.relayClient.hostSupportsRemoteWorkflowModels == true,
                 hostSupportsWorkflowEnhancements: connection?.relayClient.hostSupportsWorkflowEnhancements == true,
+                hostSupportsWorkflowAcceptance: connection?.relayClient.hostSupportsWorkflowAcceptance == true,
                 hostName: name
             )
             guard let connection else {
@@ -305,6 +325,39 @@
             } catch {
                 throw AgentWorkflowError(error.localizedDescription)
             }
+        }
+
+        /// Verifies Room membership for a single-Host local workflow start (D1/D6).
+        /// Uses a fresh authoritative refresh when online, and falls back to the local cached
+        /// Room snapshot when operating in offline read-only cache mode so confirmed local
+        /// members can still start and run while ungrouped or non-member Agents are rejected.
+        package func verifyLocalRoomWorkflowMembership(
+            roomID: UUID,
+            members: [WorkspaceRoomMember]
+        ) async throws -> String? {
+            let room: WorkspaceRoom
+            if let fresh = await workspaceRoomStore.refresh(forceFresh: true) {
+                guard let found = fresh.room(id: roomID) else {
+                    throw AgentWorkflowError("This Room no longer exists.")
+                }
+                room = found
+            } else if workspaceRoomStore.isReadOnlyCache || !workspaceRoomStore.canMutate,
+                      let cached = workspaceRoomStore.room(id: roomID) {
+                room = cached
+            } else {
+                throw AgentWorkflowError("This Room could not be found. Refresh Rooms and try again.")
+            }
+            for member in members {
+                let agentID = AgentID(hostID: member.hostID, paneID: member.paneID)
+                guard room.contains(agentID: agentID) else {
+                    throw AgentWorkflowError("All participating Agents must belong to Room \"\(room.name)\".")
+                }
+            }
+            return room.name
+        }
+
+        package func roomWorkflowDisplayName(roomID: UUID) -> String? {
+            workspaceRoomStore.room(id: roomID)?.name
         }
 
         /// Aggregates Coordinator + authorized paired Participant Host instances belonging to `roomID`.

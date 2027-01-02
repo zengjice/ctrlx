@@ -82,6 +82,7 @@
             case isRecentRoomsSectionCollapsed
             case recentRoomsRetention
             case roomVisitHistory
+            case agentVisitHistory
             case primaryRoomHostPairID
         }
 
@@ -233,6 +234,13 @@
             didSet { preferences.setData(roomVisitHistory.encoded(), Keys.roomVisitHistory) }
         }
 
+        /// Device-local per-Agent visit timestamps keyed by durable `AgentID`
+        /// (`hostID::paneID`), combined with Host per-pane interaction/activity
+        /// timestamps when choosing the most recently visited Agent on entry.
+        public private(set) var agentVisitHistory = AgentVisitHistory() {
+            didSet { preferences.setData(agentVisitHistory.encoded(), Keys.agentVisitHistory) }
+        }
+
         // MARK: - Computed Properties
 
         /// Whether at least one host is paired
@@ -315,6 +323,10 @@
                 rawValue: preferences.string(Keys.recentRoomsRetention) ?? ""
             ) ?? .defaultValue
             self.roomVisitHistory = RoomVisitHistory.decoded(from: preferences.data(Keys.roomVisitHistory))
+            self.agentVisitHistory = AgentVisitHistory.decoded(
+                from: preferences.data(Keys.agentVisitHistory),
+                relativeTo: Date()
+            )
 
             // didSet doesn't fire during init, so refresh the App Group mirror
             // explicitly so the Notification Service Extension can label
@@ -504,6 +516,14 @@
 
         public func lastVisitedRoom(hostID: String, sessionName: String) -> Date? {
             roomVisitHistory.lastVisited(host: .remote(hostID: hostID), sessionName: sessionName)
+        }
+
+        public func recordAgentVisit(_ agentID: AgentID, at now: Date = Date()) {
+            agentVisitHistory.record(agentID, at: now)
+        }
+
+        public func lastVisitedAgent(_ agentID: AgentID) -> Date? {
+            agentVisitHistory.lastVisited(agentID, relativeTo: Date())
         }
 
         public func remoteSessionOrder(for hostId: String) -> [String] {

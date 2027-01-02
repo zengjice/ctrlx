@@ -572,7 +572,8 @@
                 runtime: state.handle.runtime,
                 isPrimary: state.paneID.map { primaryDevices[$0] == state.id } == true,
                 resourceSessionID: state.resourceRoom?.id,
-                grant: state.grant
+                grant: state.grant,
+                sourceRoomID: state.sourceRoomID
             )
         }
 
@@ -842,7 +843,11 @@
             }
         }
 
-        package func openResourceSimulator(session: ResourceRoom, validateSession: @escaping @MainActor () throws -> Void) async throws -> RemoteSimulatorTab {
+        package func openResourceSimulator(
+            session: ResourceRoom,
+            sourceRoomID: UUID? = nil,
+            validateSession: @escaping @MainActor () throws -> Void
+        ) async throws -> RemoteSimulatorTab {
             guard let coordinator, !closing else { throw SimulatorFailure("Simulator host is unavailable") }
             let state = try await createDevice(
                 parameters: ["new": .bool(true)],
@@ -850,6 +855,7 @@
                 conversation: nil,
                 sourcePane: nil,
                 resourceRoom: session,
+                sourceRoomID: sourceRoomID,
                 coordinator: coordinator,
                 resolve: {
                     try validateSession()
@@ -981,6 +987,7 @@
             conversation: AgentResourceIdentity?,
             sourcePane: PaneInfo?,
             resourceRoom: ResourceRoom? = nil,
+            sourceRoomID: UUID? = nil,
             coordinator: SimulatorCoordinator,
             resolve: @escaping @MainActor () async throws -> PaneInfo?
         ) async throws -> SimulatorTabState {
@@ -1044,7 +1051,13 @@
                 throw SimulatorFailure("Simulator source is no longer available")
             }
             let state = SimulatorTabState(
-                handle: handle, owner: owner, source: source, workspaceID: detachedWorkspaceID, view: view, service: self
+                handle: handle,
+                owner: owner,
+                source: source,
+                sourceRoomID: sourceRoomID,
+                workspaceID: detachedWorkspaceID,
+                view: view,
+                service: self
             )
             state.conversation = conversation
             tabs[state.id] = state
@@ -2360,6 +2373,7 @@
             sourcePane?.paneId
         }
 
+        package let sourceRoomID: UUID?
         package var grant: ResourceTabGrant?
         package var delegatedOwner: SimulatorOwner?
         package var grantRevision = 0
@@ -2418,13 +2432,15 @@
         }
 
         package init(
-            handle: SimulatorDeviceHandle, owner: SimulatorOwner?, source: SimulatorTabSource, workspaceID: UUID, view: SimulatorMetalView,
+            handle: SimulatorDeviceHandle, owner: SimulatorOwner?, source: SimulatorTabSource, sourceRoomID: UUID? = nil,
+            workspaceID: UUID, view: SimulatorMetalView,
             service: AgentSimulatorService
         ) {
             self.handle = handle
             self.owner = owner
             self.writer = owner
             self.source = source
+            self.sourceRoomID = sourceRoomID
             self.workspaceID = workspaceID
             self.view = view
             self.service = service

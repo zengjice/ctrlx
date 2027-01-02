@@ -6,6 +6,7 @@
     /// View displaying a list of active Claude sessions and terminals from all paired hosts.
     struct RoomListView: View {
         @Binding var navigationPath: NavigationPath
+        var hasPendingExternalNavigation = false
         let onOpenSettings: () -> Void
         let onOpenDashboard: () -> Void
         var onOpenAttention: () -> Void = { }
@@ -75,14 +76,10 @@
             workspaceRoomStore?.claimedAgentIDs ?? []
         }
 
-        private var promotedWorkspaceRoomIDs: Set<UUID> {
-            Set((workspaceRoomStore?.rooms ?? []).map(\.id))
-        }
-
         private func unassignedRemoteRooms(for hostID: String) -> [RemoteRoom] {
             let hostUUID = roomStore.workspaceCatalogsByHost[hostID]?.scope.hostID
-            let claimed = claimedWorkspaceAgentIDs
-            let promoted = promotedWorkspaceRoomIDs
+            let claimed = workspaceRoomStore?.claimedAgentIDs(forRemotePairID: hostID) ?? []
+            let promoted = workspaceRoomStore?.promotedRoomIDs(forRemotePairID: hostID) ?? []
             return roomStore.rooms(for: hostID).compactMap {
                 $0.excludingClaimedPanes(
                     hostID: hostUUID,
@@ -245,7 +242,7 @@
             .searchable(
                 text: $searchText,
                 placement: .navigationBarDrawer(displayMode: .automatic),
-                prompt: "Search rooms or hosts"
+                prompt: "Search rooms, folders, or hosts"
             )
             .safeAreaInset(edge: .top, spacing: 0) { SharedItemsNotice() }
             .navigationBarTitleDisplayMode(.inline)
@@ -274,28 +271,40 @@
                     automaticallyFitOnEntry: destination != createdRoomDestination,
                     onMoved: { target in
                         initialSessionFit = nil
-                        if
-                            let paneID = target.paneSelection?.paneID,
-                            let hostUUID = roomStore.workspaceCatalogsByHost[target.hostId]?.scope.hostID,
-                            let paneUUID = roomStore.panes(for: target.hostId)
-                                .first(where: { $0.paneId == paneID })?.workspaceIdentity?.paneID,
-                            case let .openWorkspaceRoom(roomID, agentID) = WorkspaceRoomHandoffReturnTarget.resolve(
-                                currentRoomID: nil,
-                                targetAgentID: AgentID(hostID: hostUUID, paneID: paneUUID),
-                                rooms: workspaceRoomStore?.rooms ?? []
-                            ) {
-                            navigationPath = NavigationPath([WorkspaceRoomNavigation(roomID: roomID, initialSelectedAgentID: agentID)])
-                        } else {
-                            navigationPath = NavigationPath([target])
+                        switch IOSWorkspaceNavigationDestination.resolve(
+                            target,
+                            catalog: roomStore.workspaceCatalogsByHost[target.hostId],
+                            rooms: workspaceRoomStore?.rooms ?? [],
+                            allowsWorkspaceRoom: workspaceRoomStore?.allowsRemoteHost(pairID: target.hostId) != false
+                        ) {
+                        case let .workspaceRoom(roomDestination):
+                            navigationPath = NavigationPath([roomDestination])
+                        case let .folder(folderDestination):
+                            navigationPath = NavigationPath([folderDestination])
+                        case let .unavailable(message):
+                            roomActionError = message
                         }
                     }
                 )
                 .id(destination)
                 .toolbarVisibility(.hidden, for: .tabBar)
             }
+            .onChange(of: hasPendingExternalNavigation, initial: true) { _, pending in
+                if pending {
+                    attemptedNavigationRecovery = true
+                }
+            }
             .onChange(of: fileWorkspaces.catalogs, initial: true) {
+                if hasPendingExternalNavigation {
+                    attemptedNavigationRecovery = true
+                    return
+                }
                 guard
-                    !attemptedNavigationRecovery, navigationPath.isEmpty,
+                    IOSNavigationRecoveryPolicy.shouldRestoreSavedSession(
+                        attemptedRecovery: attemptedNavigationRecovery,
+                        navigationDepth: navigationPath.count,
+                        hasPendingExternalNavigation: hasPendingExternalNavigation
+                    ),
                     let saved = fileWorkspaces.recovery.selectedSession,
                     let route = fileWorkspaces.catalogs[saved.pairID]?.resolve(saved) else { return }
                 attemptedNavigationRecovery = true
@@ -377,7 +386,7 @@
                 roomCreation.cancel()
             }
             .sensoryFeedback(.selection, trigger: pinFeedbackTrigger)
-            .alert("Room Creation Failed", isPresented: .init(
+            .alert("Folder Launch Failed", isPresented: .init(
                 get: { creationError != nil },
                 set: {
                     if !$0 {
@@ -393,7 +402,7 @@
                     Text(error)
                 }
             }
-            .alert("Room Update Failed", isPresented: .init(
+            .alert("Update Failed", isPresented: .init(
                 get: { roomActionError != nil },
                 set: {
                     if !$0 {
@@ -407,7 +416,7 @@
                     Text(roomActionError)
                 }
             }
-            .alert("Close Room?", isPresented: .init(
+            .alert("Close Folder?", isPresented: .init(
                 get: { closeConfirmation != nil },
                 set: {
                     if !$0 {
@@ -429,10 +438,10 @@
                 Button("Cancel", role: .cancel) { closeConfirmation = nil }
             } message: {
                 if let confirmation = closeConfirmation {
-                    Text("Room: \(confirmation.target.sessionName)\n\n\(confirmation.message)")
+                    Text("Folder: \(confirmation.target.sessionName)\n\n\(confirmation.message)")
                 }
             }
-            .alert("Room Close Failed", isPresented: .init(
+            .alert("Folder Close Failed", isPresented: .init(
                 get: { closeError != nil },
                 set: {
                     if !$0 {
@@ -447,7 +456,7 @@
                 }
             }
             .alert(
-                "Could Not Archive Room",
+                "Could Not Archive Folder",
                 isPresented: Binding(
                     get: { pendingArchiveCloseRecovery != nil },
                     set: {
@@ -473,7 +482,7 @@
                     pendingArchiveCloseRecovery = nil
                 }
             } message: { failure in
-                Text("\(failure.message)\n\nYou can keep the room open or close it without saving to the archive.")
+                Text("\(failure.message)\n\nYou can keep the folder open or close it without saving to the archive.")
             }
             .sheet(item: $selectedHostForNewRoom, onDismiss: {
                 // Our success dismissal retains the pane while its snapshot is
@@ -607,7 +616,7 @@
                 }
                 Button("Cancel", role: .cancel) { deletingWorkspaceRoom = nil }
             } message: {
-                Text("Deleting this Room removes the grouping only. All Agents remain running on their Hosts.")
+                Text("Deleting this Room removes the grouping only. All Agents remain running in their Host folders.")
             }
             .confirmationDialog(
                 "Choose Notes Storage Host for “\(pendingWorkspaceRoomNotesHostChoice?.room.name ?? "")”",
@@ -639,8 +648,7 @@
 
         // MARK: - Toolbar Controls
 
-        @ViewBuilder
-        private var newRoomToolbarButton: some View {
+        @ViewBuilder private var newRoomToolbarButton: some View {
             let online = connectedHosts
             let canCreateUnifiedRoom = workspaceRoomStore?.canMutate == true
             if canCreateUnifiedRoom || !online.isEmpty {
@@ -649,7 +657,7 @@
                         Button {
                             showingCreateWorkspaceRoomSheet = true
                         } label: {
-                            Label("New Room…", symbol: .folderBadgePlus)
+                            Label("New Room…", symbol: .rectangleStackBadgePlus)
                         }
                         if !online.isEmpty {
                             Divider()
@@ -661,8 +669,8 @@
                             selectedHostForNewRoom = host
                         } label: {
                             Label(
-                                "New Agent on \(host.displayName(showUsername: settings.hasDuplicateHostName(for: host)))…",
-                                symbol: .laptopcomputer
+                                "Start in Folder on \(host.displayName(showUsername: settings.hasDuplicateHostName(for: host)))…",
+                                symbol: .folderBadgePlus
                             )
                         }
                     }
@@ -983,7 +991,7 @@
                             RoomEmojiBadge(emoji: emoji)
                                 .font(.title3)
                         } else {
-                            Symbols.folderFill.image
+                            Symbols.rectangleStackFill.image
                                 .font(.title3)
                                 .foregroundStyle(color?.swiftUIColor ?? Color.accentColor)
                         }
@@ -1325,7 +1333,7 @@
                     // Always pre-protect Notes on the target Host before committing promotion in
                     // both hosted Relay mode and self-hosted Primary Host mode (including when
                     // promoting a session on the Primary Host itself) (#11).
-                    let requiresRemotePin: Bool = switch workspaceRoomStore.source {
+                    let requiresRemotePin = switch workspaceRoomStore.source {
                     case .relayAccount,
                          .primaryRemoteHost:
                         true
@@ -1695,7 +1703,7 @@
             let resolvedResource = connectionManager.connection(for: target.hostId)?.relayClient.resourceRooms.first(where: { $0.name == target.sessionName })
             let resolvedSessionID = resolvedResource?.id ?? binding.workspaceIdentity?.sessionID
             if sessionHasClaimedPanes(hostID: target.hostId, sessionID: resolvedSessionID, sessionName: target.sessionName) {
-                closeError = "This directory still contains Agents belonging to a Room. Open it and close individual unassigned tabs instead."
+                closeError = "This folder still contains Agents belonging to a Room. Open it and close individual unassigned tabs instead."
                 return
             }
             let confirmedPaneIDs: [String] = {
@@ -1733,7 +1741,7 @@
                     return
                 }
                 guard !sessionHasClaimedPanes(hostID: target.hostId, sessionID: binding.workspaceIdentity?.sessionID, sessionName: target.sessionName) else {
-                    closeError = "This directory now contains Agents belonging to a Room. Close individual unassigned tabs instead."
+                    closeError = "This folder now contains Agents belonging to a Room. Close individual unassigned tabs instead."
                     return
                 }
                 switch result {
@@ -1778,7 +1786,7 @@
             let resolvedSessionID = resourceSessionID ?? inputBinding.workspaceIdentity?.sessionID
             if sessionHasClaimedPanes(hostID: target.hostId, sessionID: resolvedSessionID, sessionName: target.sessionName) {
                 closeConfirmation = nil
-                closeError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                closeError = "This folder contains Agents belonging to a Room and cannot be closed as a whole."
                 return
             }
             let frozenSourceToken = expectedSourceToken ?? workspaceRoomStore?.captureSourceToken()
@@ -1838,7 +1846,7 @@
                 return
             }
             if sessionHasClaimedPanes(hostID: target.hostId, sessionID: inputBinding.workspaceIdentity?.sessionID, sessionName: target.sessionName) {
-                closeError = "This directory contains Agents belonging to a Room and cannot be closed as a whole."
+                closeError = "This folder contains Agents belonging to a Room and cannot be closed as a whole."
                 return
             }
             let frozenSourceToken = expectedSourceToken ?? workspaceRoomStore?.captureSourceToken()
@@ -1941,7 +1949,8 @@
             let navigation = RoomNavigation(
                 sessionName: destination.sessionName,
                 hostId: destination.hostID,
-                reference: roomStore.workspaceCatalogsByHost[destination.hostID]?.reference(sessionName: destination.sessionName)
+                reference: roomStore.workspaceCatalogsByHost[destination.hostID]?.reference(sessionName: destination.sessionName),
+                paneSelection: .init(paneID: destination.paneID)
             )
             createdRoomDestination = navigation
             navigationPath.append(navigation)
@@ -2142,10 +2151,7 @@
                     .accessibilityIdentifier("room-row-new-note-\(host.id)-\(session.sessionName)")
                 }
             }
-            .modifier(RoomWorktreeStatusModifier(
-                repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [],
-                paths: Set(session.windows.flatMap(\.panes).compactMap(\.gitWorktreePath))
-            ))
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, 16)
             .padding(.bottom, 16)
             .overlay(alignment: .leading) {
@@ -2307,8 +2313,6 @@
                     } else if hasAlert {
                         EmptyView()
                     } else if hasContent {
-                        WorktreeStatusButton(repositories: roomStore.worktreeRepositoriesByHost[host.id] ?? [])
-                            .moveDisabled(true)
                         if let overview = roomStore.usageOverview(for: host.id), !overview.isEmpty {
                             UsageOverviewView(overview: overview)
                                 .moveDisabled(true)
@@ -2340,7 +2344,7 @@
                         }
                         .onMove(perform: moveSessions)
                     } else if connection?.isHostConnected == true {
-                        Text("No active rooms")
+                        Text("No active folders")
                             .foregroundStyle(.secondary)
                     } else {
                         Text("Host offline")
@@ -2437,7 +2441,7 @@
                 }
                 .disabled(connection?.isHostConnected != true)
                 .buttonStyle(.ctrlxToolbarIcon)
-                .accessibilityLabel("New Room")
+                .accessibilityLabel("Start in Folder")
             }
             .padding(.vertical, 2)
         }
@@ -2918,7 +2922,7 @@
                             Button {
                                 showsDirectoryForm = true
                             } label: {
-                                Label("Start in Directory…", symbol: .folderBadgePlus)
+                                Label("Start in Folder…", symbol: .folderBadgePlus)
                             }
                             .disabled(isCreating)
                             .accessibilityIdentifier("new-session-custom-directory")
@@ -2945,7 +2949,7 @@
                                         VStack(alignment: .leading) {
                                             Text("New Terminal")
                                                 .foregroundStyle(.primary)
-                                            Text("Start in home directory")
+                                            Text("Start in home folder")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
@@ -2965,7 +2969,7 @@
                         // Project list
                         if !filteredProjects.isEmpty {
                             Section {
-                                Text("Discovered from agent history on this Host. Select a directory to start a new room.")
+                                Text("Discovered from agent history on this Host. Select a folder to start here.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 ForEach(filteredProjects) { project in
@@ -3018,19 +3022,19 @@
                                     .disabled(isCreating)
                                 }
                             } header: {
-                                Text("Recent Directories")
+                                Text("Recent Folders")
                             }
                         } else if !searchText.isEmpty {
                             Section {
-                                Text("No matching directories")
+                                Text("No matching folders")
                                     .foregroundStyle(.secondary)
                             }
                         } else if !roomStore.hasReceivedState(for: host.id) {
-                            Section("Recent Directories") {
+                            Section("Recent Folders") {
                                 HStack {
                                     ProgressView()
                                         .controlSize(.small)
-                                    Text("Loading recent directories…")
+                                    Text("Loading recent folders…")
                                         .foregroundStyle(.secondary)
                                 }
                             }
@@ -3044,7 +3048,7 @@
                         pickerContent
                     } else {
                         pickerContent
-                            .searchable(text: $searchText, prompt: "Search directories")
+                            .searchable(text: $searchText, prompt: "Search folders")
                             .onSubmit(of: .search) {
                                 if filteredProjects.count == 1 {
                                     onSelect(.project(filteredProjects[0]))
@@ -3052,7 +3056,7 @@
                             }
                     }
                 }
-                .navigationTitle("New Room on \(host.displayName)")
+                .navigationTitle("Start in Folder on \(host.displayName)")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {

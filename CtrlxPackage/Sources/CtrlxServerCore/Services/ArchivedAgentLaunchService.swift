@@ -220,7 +220,7 @@ final package class ArchivedAgentLaunchService {
 
         let projectPath = record.descriptor.projectPath
         guard directoryExists(projectPath) else {
-            throw ArchivedAgentLaunchError("The original project directory no longer exists: \(projectPath)")
+            throw ArchivedAgentLaunchError("The original project folder no longer exists: \(projectPath)")
         }
         guard let core = resumingCore(record.descriptor.pluginID) else {
             throw ArchivedAgentLaunchError("This Agent plugin (\(record.descriptor.pluginID)) is unavailable or does not support Resume.")
@@ -242,7 +242,7 @@ final package class ArchivedAgentLaunchService {
     private func performFork(_ record: ArchivedAgentRecord) async throws -> ArchivedAgentLaunchResult {
         let projectPath = record.descriptor.projectPath
         guard directoryExists(projectPath) else {
-            throw ArchivedAgentLaunchError("The original project directory no longer exists: \(projectPath)")
+            throw ArchivedAgentLaunchError("The original project folder no longer exists: \(projectPath)")
         }
         guard let core = forkingCore(record.descriptor.pluginID) else {
             throw ArchivedAgentLaunchError("This Agent plugin (\(record.descriptor.pluginID)) is unavailable or does not support Fork.")

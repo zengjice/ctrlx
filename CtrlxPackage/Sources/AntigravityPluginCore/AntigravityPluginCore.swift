@@ -1313,7 +1313,6 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         .init(
             prompt: "> ",
             enclosedByRules: true,
-            pendingInputHints: ["media attached"],
             coloredPlaceholders: [
                 "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
                 "Plan mode: research & plan only (shift+tab to cycle)",

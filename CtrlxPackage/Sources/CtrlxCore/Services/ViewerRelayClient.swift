@@ -146,10 +146,13 @@ final public class ViewerRelayClient {
     public private(set) var hostRoomWorkflowVersion: Int?
     public private(set) var hostSupportsRemoteWorkflowModels = false
     public private(set) var hostSupportsWorkflowEnhancements = false
+    public private(set) var hostSupportsPresetMaxRounds = false
+    public private(set) var hostSupportsWorkflowAcceptance = false
     public var onRoomsChanged: (@MainActor @Sendable (Int) -> Void)?
 
     public private(set) var hostSupportsIndependentResources = false
     public private(set) var hostSupportsResourceAuthorization = false
+    public private(set) var hostSupportsResourceRoomAttribution = false
     public private(set) var fileTabs: [HostFileTab] = []
     public private(set) var hostSupportsRepositoryFileLinks = false
     public private(set) var hostSupportsFileDownloads = false
@@ -528,8 +531,11 @@ final public class ViewerRelayClient {
             hostRoomWorkflowVersion = nil
             hostSupportsRemoteWorkflowModels = false
             hostSupportsWorkflowEnhancements = false
+            hostSupportsPresetMaxRounds = false
+            hostSupportsWorkflowAcceptance = false
             hostSupportsIndependentResources = false
             hostSupportsResourceAuthorization = false
+            hostSupportsResourceRoomAttribution = false
         }
         self.serverURL = serverURL
         self.pairId = pairId
@@ -797,7 +803,7 @@ final public class ViewerRelayClient {
         switch command.commandType {
         case let .moveAgentTab(spec):
             guard workspaceInputState.canMoveAgentTab(spec, paneID: paneId) else {
-                return .failure(ViewerRelayClientError.commandFailed("The Agent or room changed. Refresh the tabs and try again."))
+                return .failure(ViewerRelayClientError.commandFailed("The Agent or folder changed. Refresh the tabs and try again."))
             }
         case let .markHandled(spec) where spec.isConditional && !workspaceInputState.supportsConditionalMarkHandled:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to synchronize read replies."))
@@ -806,9 +812,9 @@ final public class ViewerRelayClient {
         case let .createTmuxWindow(spec) where spec.resourceSessionID != nil && !hostSupportsIndependentResources:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to add a terminal to this session."))
         case let .setSessionPinned(spec) where spec.resourceSessionID != nil && !hostSupportsIndependentResources:
-            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to pin this room."))
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to pin this folder."))
         case .manageRoomNotes where !hostSupportsRoomNotes:
-            return .failure(ViewerRelayClientError.commandFailed("Update the Host to use shared Room notes."))
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host to use shared notes."))
         case .manageArchivedAgents where !hostSupportsArchivedAgents:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use Archived Agent Tabs."))
         case .manageWorkspaceRooms where !hostSupportsWorkspaceRooms:
@@ -816,9 +822,9 @@ final public class ViewerRelayClient {
         case let .killTmuxWindow(spec) where (spec.skipArchive == true || spec.archiveNote != nil) && !hostSupportsArchivedAgents:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing tabs."))
         case let .killTmuxSession(spec) where (spec.skipArchive == true || spec.archiveNote != nil) && !hostSupportsArchivedAgents:
-            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing rooms."))
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing folders."))
         case let .resourceTab(spec) where spec.skipArchive == true && !hostSupportsArchivedAgents:
-            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing rooms."))
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing folders."))
         case let .closeTerminalTab(spec) where (spec.skipArchive == true || spec.archiveNote != nil) && !hostSupportsArchivedAgents:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing tabs."))
         case let .manageRoomNotes(request):
@@ -840,29 +846,31 @@ final public class ViewerRelayClient {
             case .synchronize,
                  .readChanges,
                  .savePatch:
-                guard hostSupportsRoomNoteSync else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use incremental Room notes.")) }
+                guard hostSupportsRoomNoteSync else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use incremental notes.")) }
             case .saveContent,
                  .writeChunk:
-                guard hostSupportsRoomNoteImages else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use images in Room notes.")) }
+                guard hostSupportsRoomNoteImages else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use images in notes.")) }
             case .setCompleted:
-                guard hostSupportsRoomNoteCompletion else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to complete Room notes.")) }
+                guard hostSupportsRoomNoteCompletion else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to complete notes.")) }
             case .setStatus:
-                guard hostSupportsRoomNoteStatus else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use pending acceptance for Room notes.")) }
+                guard hostSupportsRoomNoteStatus else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use pending acceptance for notes.")) }
             case .setReminderDate:
-                guard hostSupportsRoomNoteDates else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to set Room note reminder dates.")) }
+                guard hostSupportsRoomNoteDates else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to set note reminder dates.")) }
             case .setPinned:
-                guard hostSupportsRoomNotePinning else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to pin Room notes.")) }
+                guard hostSupportsRoomNotePinning else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to pin notes.")) }
             case let .importLegacy(notes):
                 if notes.contains(where: { $0.reminderDate != nil }) {
                     guard hostSupportsRoomNoteDates else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to import notes with reminder dates.")) }
                 }
                 if notes.contains(where: { $0.pinnedAt != nil }) {
-                    guard hostSupportsRoomNotePinning else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to import pinned Room notes.")) }
+                    guard hostSupportsRoomNotePinning else { return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to import pinned notes.")) }
                 }
             default: break
             }
         case .resourceTab where !hostSupportsIndependentResources:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use independent resource tabs."))
+        case let .resourceTab(spec) where spec.sourceRoomID != nil && !hostSupportsResourceRoomAttribution:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to open resources attributed to a unified Room."))
         case let .forkAgentSession(spec) where spec.inheritsSourceConfiguration == true && !hostSupportsAgentForkInheritance:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to Fork with the source configuration."))
         case let .forkAgentSession(spec) where spec.useContextFork == true && !hostSupportsSameAgentContextFork:
@@ -887,6 +895,10 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to load remote models and effort options."))
         case let .manageAgentWorkflows(spec) where spec.operation.requiresEnhancementsCapability && !hostSupportsWorkflowEnhancements:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use workflow auto-create Fork, auto-recycle, built-in preset options, or start-time Room selection."))
+        case let .manageAgentWorkflows(spec) where spec.operation.requiresPresetMaxRoundsCapability && !hostSupportsPresetMaxRounds:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to customize max rounds for built-in workflows."))
+        case let .manageAgentWorkflows(spec) where spec.operation.requiresAcceptanceCapability && !hostSupportsWorkflowAcceptance:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use workflow acceptance testing (Design/Verify test cases and return-to-loop)."))
         case .trustAgentHooks where !hostSupportsAgentHookTrust:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to approve hooks from CtrlX."))
         case .setAgentModelShortcuts where !hostSupportsSharedAgentModelShortcuts:
@@ -1021,7 +1033,7 @@ final public class ViewerRelayClient {
         case let .setSessionPinned(spec):
             if let resourceSessionID = spec.resourceSessionID {
                 guard resourceRooms.contains(where: { $0.id == resourceSessionID && $0.name == spec.sessionName }) else {
-                    return .failure(ViewerRelayClientError.commandFailed("The room changed. Refresh the room list and try again."))
+                    return .failure(ViewerRelayClientError.commandFailed("The folder changed. Refresh the folder list and try again."))
                 }
                 targetBinding = nil
             } else {
@@ -1260,7 +1272,7 @@ final public class ViewerRelayClient {
         case let .manageArchivedAgents(spec):
             return (try? await sendCommand(spec, paneId: "").get())?.success == true
         case let .resourceTab(spec):
-            guard hostSupportsIndependentResources else { return false }
+            guard hostSupportsIndependentResources, spec.sourceRoomID == nil || hostSupportsResourceRoomAttribution else { return false }
             return (try? await sendCommand(spec, paneId: "").get())?.success == true
         case let .manageAgentChat(spec):
             return (try? await sendCommand(spec, paneId: paneId).get())?.success == true
@@ -1905,8 +1917,11 @@ final public class ViewerRelayClient {
             hostRoomWorkflowVersion = sessionState.roomWorkflowProtocolVersion
             hostSupportsRemoteWorkflowModels = sessionState.supportsRemoteWorkflowModels == true
             hostSupportsWorkflowEnhancements = sessionState.supportsWorkflowEnhancements == true
+            hostSupportsPresetMaxRounds = sessionState.supportsPresetMaxRounds == true
+            hostSupportsWorkflowAcceptance = sessionState.supportsWorkflowAcceptance == true
             hostSupportsIndependentResources = sessionState.independentResources != nil
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
+            hostSupportsResourceRoomAttribution = sessionState.supportsResourceRoomAttribution == true
             hostSupportsRepositoryFileLinks = sessionState.supportsRepositoryFileLinks == true
             hostSupportsFileDownloads = sessionState.supportsFileDownloads == true
             hostFileDownloadChunkBytes = max(
@@ -2734,6 +2749,9 @@ final public class ViewerRelayClient {
             hostRoomWorkflowVersion = nil
             hostSupportsRemoteWorkflowModels = false
             hostSupportsWorkflowEnhancements = false
+            hostSupportsPresetMaxRounds = false
+            hostSupportsWorkflowAcceptance = false
+            hostSupportsResourceRoomAttribution = false
             sharedReads.reset()
             readCache.reset()
             let retiredTransport = peerTransport

@@ -113,6 +113,7 @@ package actor OrbieQueryService {
             }
             if method == "orbie.workflows.runs" {
                 allowed.insert("id")
+                allowed.insert("roomID")
             }
             try OrbieAPIParameters.only(p, allowed)
             let query = p["query"]?.stringValue ?? ""
@@ -178,9 +179,11 @@ package actor OrbieQueryService {
             guard let archive = try await workflows(), archive.hostID == caller.hostID else { throw AgentWorkflowError("Workflows are unavailable.") }
             if method == "orbie.workflows.runs" {
                 let definitionID = try p["id"].map { _ in try OrbieAPIParameters.uuid(p, "id") }
+                let roomID = try p["roomID"].map { _ in try OrbieAPIParameters.uuid(p, "roomID") }
                 let found = archive.runs.filter { run in
                     let matchesDate = since.map { run.createdAt >= $0 } ?? true
-                    return (definitionID == nil || run.definition.id == definitionID) && (query.isEmpty || run.definition.name.localizedStandardContains(query)) && matchesDate
+                    let matchesRoom = roomID == nil || run.effectiveRoomID == roomID
+                    return (definitionID == nil || run.definition.id == definitionID) && matchesRoom && (query.isEmpty || run.definition.name.localizedStandardContains(query)) && matchesDate
                 }.sorted { $0.createdAt > $1.createdAt }
                 return try page(found.map { run in
                     try OrbieAPIParameters.encode(AgentWorkflowRunSummary(
@@ -233,10 +236,42 @@ package actor OrbieQueryService {
             return try ["messages": .array(history.messages.map { try OrbieAPIParameters.encode(OrbieMessageSummary($0)) }), "olderPageEndID": history.olderPageEndID.map { .string($0.uuidString) } ?? .null]
         }
         if method == "orbie.workflows.show" || method == "orbie.workflows.run" {
-            try OrbieAPIParameters.only(p, ["id"])
+            try OrbieAPIParameters.only(
+                p,
+                method == "orbie.workflows.show"
+                    ? ["id", "presetOptions", "commit", "acceptance", "publish", "requiresArtifacts"]
+                    : ["id"]
+            )
             let id = try OrbieAPIParameters.uuid(p, "id")
             guard let archive = try await workflows(), archive.hostID == caller.hostID else { throw AgentWorkflowError("Workflows are unavailable.") }
-            if method == "orbie.workflows.show", let definition = archive.definition(id: id) {
+            if method == "orbie.workflows.show", var definition = archive.definition(id: id) {
+                let presetOptions: AgentWorkflowPresetOptions?
+                let topLevelOptionKeys = ["commit", "acceptance", "publish", "requiresArtifacts"]
+                let hasTopLevelOptions = topLevelOptionKeys.contains { p[$0] != nil && p[$0] != .null }
+                if let rawOptions = p["presetOptions"], rawOptions != .null {
+                    if hasTopLevelOptions {
+                        throw AgentWorkflowError("Pass either presetOptions or top-level preset option flags (commit, acceptance, publish, requiresArtifacts), not both.")
+                    }
+                    let decoded = try JSONDecoder().decode(AgentWorkflowPresetOptions.self, from: JSONEncoder().encode(rawOptions))
+                    presetOptions = decoded.isEmpty ? nil : decoded
+                } else {
+                    guard topLevelOptionKeys.allSatisfy({ p[$0] == nil || p[$0] == .null || p[$0]?.boolValue != nil }) else {
+                        throw AgentWorkflowError("Expected boolean preset option flags.")
+                    }
+                    let built = AgentWorkflowPresetOptions(
+                        commit: p["commit"]?.boolValue,
+                        acceptance: p["acceptance"]?.boolValue,
+                        publish: p["publish"]?.boolValue,
+                        requiresArtifacts: p["requiresArtifacts"]?.boolValue
+                    )
+                    presetOptions = built.isEmpty ? nil : built
+                }
+                if let presetOptions {
+                    guard definition.isReadOnlyBuiltIn, let scenario = definition.builtInScenario else {
+                        throw AgentWorkflowError("Preset options are only supported for built-in workflow presets.")
+                    }
+                    definition = try scenario.builtInDefinition(hostID: archive.hostID, options: presetOptions)
+                }
                 return try ["definition": OrbieAPIParameters.encode(definition)]
             }
             if method == "orbie.workflows.run", let run = archive.runs.first(where: { $0.id == id }) {
@@ -245,7 +280,7 @@ package actor OrbieQueryService {
                 return try [
                     "run": OrbieAPIParameters.encode(AgentWorkflowRunState(
                         run,
-                        currentInstances: run.definition.roomID != nil ? archive.allInstances : archive.instances,
+                        currentInstances: run.isCrossHost ? archive.allInstances : archive.instances,
                         backgroundWaitingInvocationIDs: archive.backgroundWaitingInvocationIDs(in: run)
                     )),
                     "results": .array(run.reportedInvocations.compactMap { invocation in

@@ -1,3 +1,4 @@
+import CtrlxNetworking
 import SwiftUI
 
 public enum PaneTabGroupStyle {
@@ -7,6 +8,22 @@ public enum PaneTabGroupStyle {
         let hash = source.utf8.reduce(UInt64(5_381)) { ($0 &* 33) &+ UInt64($1) }
         let colors: [Color] = [.teal, .blue, .purple, .orange, .pink, .indigo]
         return colors[Int(hash % UInt64(colors.count))]
+    }
+
+    public static func color(for kind: ResourceTabKind) -> Color {
+        switch kind {
+        case .files: .blue
+        case .browser: .teal
+        case .simulator: .indigo
+        }
+    }
+
+    public static func symbol(for kind: ResourceTabKind) -> Symbols {
+        switch kind {
+        case .files: .folder
+        case .browser: .globe
+        case .simulator: .iphone
+        }
     }
 }
 

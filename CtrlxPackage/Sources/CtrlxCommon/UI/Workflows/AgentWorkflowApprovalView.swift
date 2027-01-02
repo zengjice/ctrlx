@@ -24,7 +24,7 @@ struct AgentWorkflowApprovalView: View {
                 Section(summary.name) {
                     LabeledContent("Host", value: endpoint.name)
                     LabeledContent("Agent", value: approval.target.displayName)
-                    LabeledContent("Directory", value: approval.target.workingDirectory)
+                    LabeledContent("Folder", value: approval.target.workingDirectory)
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         let remaining = approval.expiresAt.timeIntervalSince(context.date)
                         if remaining <= 0 {

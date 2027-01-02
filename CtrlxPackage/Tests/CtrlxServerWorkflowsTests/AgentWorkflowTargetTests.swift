@@ -222,7 +222,7 @@ struct AgentWorkflowTargetTests {
         let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("ledger.json"), hostID: base.definition.hostID)
         let catalog = try await store.reconcile(base.instances.map(AgentWorkflowObservation.init))
         let definition = try await store.saveDefinition(base.definition.resolvingAgents(in: catalog), expectedRevision: nil)
-        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         _ = try await store.reconcile([])
         let writes = Writes()
         let runner = AgentWorkflowRunner(store: store, transport: .init(inspect: { $0 }, prepare: { _, _ in }, write: { invocation, _ in
@@ -283,16 +283,16 @@ struct AgentWorkflowTargetTests {
         }
         definition.agentTargets = nil
         let saved = try await store.saveDefinition(definition, expectedRevision: nil)
-        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         try await store.update(runID: run.id) { $0.pause(reason: "Operator") }
         let live = try await store.reconcile(catalog.map(restarted).map(AgentWorkflowObservation.init))
         #expect(live.map(\.id) != catalog.map(\.id))
         #expect(saved.resolvingAgents(in: live).agentInstanceIDs == saved.agentInstanceIDs)
         await #expect(throws: AgentWorkflowStartRejection.self) {
-            try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+            try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         }
         try await store.update(runID: run.id) { $0.end() }
-        let next = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let next = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         #expect(next.instances == live)
         #expect(next.definition.agentInstanceIDs == saved.agentInstanceIDs)
     }

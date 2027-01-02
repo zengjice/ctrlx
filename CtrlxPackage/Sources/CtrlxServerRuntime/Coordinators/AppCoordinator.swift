@@ -1,6 +1,4 @@
 #if os(macOS)
-    import CtrlxServerCore
-    import CtrlxServerWorkflows
     import AntigravityPluginCore
     import AppKit
     import ClaudeCodePluginCore
@@ -9,6 +7,8 @@
     import CtrlxEncryption
     import CtrlxNetworking
     import CtrlxPluginProtocol
+    import CtrlxServerCore
+    import CtrlxServerWorkflows
     import CtrlxVaultCore
     import CtrlxVaultProtocol
     import Dependencies
@@ -308,7 +308,7 @@
         @ObservationIgnored package var openCodeControlRuntimeByPane: [String: String] = [:]
         @ObservationIgnored package var antigravityPresenceRootByPane: [String: (runtimeID: String, root: String)] = [:]
         @ObservationIgnored package var terminalInteractionProbeTasks: [TerminalInteractionProbeKey: Task<Void, Never>] = [:]
-        @ObservationIgnored package var pendingTerminalInteractionProbes: Set<TerminalInteractionProbeKey> = []
+        @ObservationIgnored package var pendingTerminalInteractionProbes: [TerminalInteractionProbeKey: Date] = [:]
         @ObservationIgnored package let agentModelReads = AgentModelReadRequests()
         @ObservationIgnored package let agentModelDisplayCache = AgentModelDisplayCache()
         @ObservationIgnored package let agentModelSwitches = AgentModelSwitches()
@@ -1018,8 +1018,7 @@
         @ObservationIgnored
         @Dependency(VaultMetadataClient.self) package var vaultMetadataClient
 
-        @ObservationIgnored
-        private var auxiliaryWorkflowNavigations: [ObjectIdentifier: WeakAuxiliaryWorkflowNavigation] = [:]
+        @ObservationIgnored private var auxiliaryWorkflowNavigations: [ObjectIdentifier: WeakAuxiliaryWorkflowNavigation] = [:]
 
         final private class WeakAuxiliaryWorkflowNavigation {
             package weak var value: AgentWorkflowNavigation?
@@ -1277,6 +1276,9 @@
             await setupConnectedViewerManager()
             reconcilePendingArchivesAfterStartup()
             workspaceAgentDiscoveryComplete = true
+            if let agentWorkflowService {
+                Task { await agentWorkflowService.markHostStartupReady() }
+            }
             await handleOrbieStartupFolderTrust()
             // Start update triggers only now: setupConnectedViewerManager's
             // initial refreshPanes/detectAgentPanes pass has populated the pane
@@ -1289,6 +1291,9 @@
             startAgentCLICheck()
             await setupViewerConnectionManager()
             await autoConnectIfConfigured()
+            if let agentWorkflowService {
+                Task { await agentWorkflowService.notifyStartupConnectivityReady() }
+            }
 
             // Probe whether the user's rc files clobber CtrlX's `$VISUAL`
             // (issue #591). Detached so the ~1–10s probe never blocks launch; any
@@ -1815,11 +1820,12 @@
                     }
                 }
             )
-            ingressSocketServer = server
             do {
                 try await server.start()
+                ingressSocketServer = server
                 logger.info("Plugin ingress socket listening at \(paths.ingressSocketPath.path)")
             } catch {
+                ingressSocketServer = nil
                 logger.error("Failed to start plugin ingress socket: \(error)")
             }
 
@@ -1836,6 +1842,10 @@
                     seedE2EDeterministicProjects()
                 }
             #endif
+        }
+
+        package var isAgentIngressReady: Bool {
+            ingressSocketServer != nil
         }
 
         package func synchronizeAgentIngress() async throws {
@@ -5007,7 +5017,7 @@
                 if request.method == "simulator.action" {
                     return await agentSimulator.handle(request)
                 }
-                if ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments", "workflow.status"].contains(request.method) {
+                if ["workflow.finish", "workflow.exitLoop", "workflow.returnToLoop", "workflow.completeStep", "workflow.attachments", "workflow.status"].contains(request.method) {
                     guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
                     return await self.handleWorkflowAgentCommand(request, peer: peer)
                 }
@@ -6244,6 +6254,7 @@
                     ctrlXAppUpdate: await self?.ctrlXAppUpdateService.state,
                     independentResources: await self?.independentResourceCatalog,
                     supportsResourceAuthorization: await self?.agentBrowser.supportsResourceGrants,
+                    supportsResourceRoomAttribution: true,
                     agentTabMoves: authoritativePanes ? await self?.agentTabMoveCatalog : nil,
                     sessionTabLayouts: await self?.sharedSessionTabLayouts,
                     roomNotesRevision: await self?.agentNotes.revision,
@@ -6270,7 +6281,10 @@
                     workspaceRoomsRevision: await self?.hostWorkspaceRoomsRevision(),
                     roomWorkflowProtocolVersion: AgentWorkflowWire.roomWorkflowVersion,
                     supportsRemoteWorkflowModels: true,
-                    supportsWorkflowEnhancements: true
+                    supportsWorkflowEnhancements: true,
+                    supportsWorkflowAcceptance: true,
+                    supportsRequiredStartRoomID: true,
+                    supportsPresetMaxRounds: true
                 ).fittingUnreadCompletedWorkflows(unreadCompletedWorkflows, watermark: unreadCompletedWorkflowWatermark)
             }
 
@@ -7471,7 +7485,7 @@
             } catch {
                 return .failure(
                     for: command.id,
-                    error: "Failed to create drop directory: \(error.localizedDescription)"
+                    error: "Failed to create drop folder: \(error.localizedDescription)"
                 )
             }
 
@@ -7614,8 +7628,8 @@
                         let needsScopeProbe = self.workspaceRoomStore.needsRemoteScopeProbe(pairID: state.pairId)
                         if
                             needsScopeProbe
-                                || !self.workspaceRoomStore.isAuthoritativeOnline
-                                || (self.settings.primaryRoomHostPairID == state.pairId && self.workspaceRoomStore.source != .primaryRemoteHost(pairID: state.pairId, hostID: state.workspaceIdentity?.hostID ?? UUID(), hostName: hostName)) {
+                            || !self.workspaceRoomStore.isAuthoritativeOnline
+                            || (self.settings.primaryRoomHostPairID == state.pairId && self.workspaceRoomStore.source != .primaryRemoteHost(pairID: state.pairId, hostID: state.workspaceIdentity?.hostID ?? UUID(), hostName: hostName)) {
                             Task { [weak self] in
                                 await self?.refreshWorkspaceRoomSource()
                             }

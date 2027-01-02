@@ -25,8 +25,8 @@ both saved project workflows and the 8 read-only built-in preset configurations
 (`Feature`, `Bugfix`, `Hotfix`, `Refactor`, `Performance`, `Release`,
 `Investigation`, `Code Review`). Reuse a suitable saved project workflow before
 starting a built-in configuration directly with `--task`, fresh `--bindings` /
-`--launch-specs`, optional `--commit` / `--publish` / `--no-artifacts`, and
-optional `--room-id`.
+`--launch-specs`, optional `--commit` / `--acceptance` / `--publish` /
+`--no-artifacts` / `--max-rounds N`, and required `--room-id`.
 
 When intent, scope, target and authorization are clear, act and explain why.
 For material ambiguity—or a borderline medium engineering task where single Agent
@@ -49,19 +49,30 @@ gate to work around a blocked action.
   `feature`, `bugfix`, `hotfix`, `refactor`, `performance`, `release`,
   `investigation`, `code-review`). Built-in presets cannot be edited or deleted
   and upgrade automatically with CtrlX.
-- `workflows show DEF_UUID` inspects the full roles, steps, and revision of any
-  saved or built-in configuration.
+- `workflows show DEF_UUID [--acceptance] [--commit] [--publish [--no-artifacts]]`
+  inspects the full roles (including deterministic QA role ID when `--acceptance`
+  is set), steps, and revision of any saved or built-in configuration.
 - Start a built-in preset directly via `workflows start DEF_UUID --revision N`
   with `--bindings` / `--launch-specs` (supports Fresh or Fork mode and
   optional `autoRecycle` to close idle auto-created tabs without archiving when
   the run ends or completes):
-  - Use `--commit` only for authorized local commits in development presets.
+  - Use `--acceptance` on development presets (`feature`, `bugfix`, `hotfix`,
+    `refactor`, `performance`) to add a 3rd `QA` role with explicit
+    `Design test cases` (pre-implementation) and `Verify test cases`
+    (post-review, supports `return-to-loop` to same-round `Judge findings`).
+  - Use `--commit` only for authorized local commits in development presets
+    (freely combinable with `--acceptance`).
   - Only `release` supports `--publish` (adds verification loop, mandatory human
     approval, one publication and read-only verification); add `--no-artifacts`
     only for remote or container releases without local Git/artifact manifest
     checks (human approval remains mandatory).
-  - Pass `--room-id ROOM_UUID` to run a built-in preset in a Room (including
-    cross-Host Room members) without mutating the preset definition.
+  - Pass `--max-rounds N` (`1...2147483647`) to override the loop round limit
+    for this run only on looping built-in presets (`feature`, `bugfix`, `hotfix`,
+    `refactor`, `performance`, and `release --publish`); non-looping presets
+    (`investigation`, `code-review`, and `release` without `--publish`) reject it.
+  - Always pass `--room-id ROOM_UUID` when starting any saved configuration or
+    built-in preset; all participating Agents (including cross-Host Room
+    members) must belong to that Room without mutating the configuration.
 - `workflows run` returns round-1 pre-loop baseline results alongside
   final-round results labeled with `nodeName`, `roleName` and `round`.
 - If `run.summary.pendingApprovalID` is present, direct the user to Review

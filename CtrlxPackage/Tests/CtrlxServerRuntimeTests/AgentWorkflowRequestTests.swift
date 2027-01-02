@@ -63,7 +63,8 @@ struct AgentWorkflowRequestTests {
     private func start(_ f: Fixture, id: UUID = UUID()) async throws -> AgentWorkflowRunState {
         try #require(try await f.service.handle(.init(.start(
             definitionID: f.definition.id, expectedRevision: f.definition.revision,
-            requestID: id, authorizationExpiresAt: now.addingTimeInterval(3_600)
+            requestID: id, authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         ), expectedHostID: f.hostID)).run)
     }
 
@@ -76,7 +77,8 @@ struct AgentWorkflowRequestTests {
         for _ in 0..<20 {
             let run = try await f.service.start(
                 definitionID: f.definition.id, expectedRevision: f.definition.revision, requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600), initialInput: .init(text: text)
+                authorizationExpiresAt: now.addingTimeInterval(3_600), initialInput: .init(text: text),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             _ = try await f.service.end(runID: run.id, expectedRevision: run.revision)
             ids.append(run.id)
@@ -116,7 +118,8 @@ struct AgentWorkflowRequestTests {
             ), expectedRevision: nil)
             var run = try await f.service.start(
                 definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(),
-                authorizationExpiresAt: now.addingTimeInterval(3_600)
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
             )
             if index.isMultiple(of: 2) {
                 run = try await f.service.pause(runID: run.id, expectedRevision: run.revision)
@@ -138,7 +141,8 @@ struct AgentWorkflowRequestTests {
         let requestID = UUID()
         let response = try await f.service.handle(.init(.start(
             definitionID: definition.id, expectedRevision: definition.revision, requestID: requestID,
-            authorizationExpiresAt: now.addingTimeInterval(3_600)
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         ), expectedHostID: f.hostID))
         let conflicts = try #require(response.startRejection).conflicts
         #expect(response.run == nil && conflicts.count == AgentWorkflowWire.maximumNodes)
@@ -173,7 +177,7 @@ struct AgentWorkflowRequestTests {
         let legacy = try #require(try await reopened.snapshot().definitions.first)
         #expect(legacy.agentTargets == [f.instances[0].id: f.instances[0].target])
         let service = AgentWorkflowService(store: reopened, scan: { _ in [] }, schedule: { _ in }, now: { now })
-        let response = try await service.handle(.init(.start(definitionID: legacy.id, expectedRevision: legacy.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600)), expectedHostID: f.hostID))
+        let response = try await service.handle(.init(.start(definitionID: legacy.id, expectedRevision: legacy.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!), expectedHostID: f.hostID))
         #expect(response.run == nil)
         #expect(response.startRejection?.conflicts.map(\.id) == [occupied.summary.id])
         #expect(response.startRejection?.conflicts.first?.agentNames == [f.instances[0].displayName])
@@ -190,7 +194,7 @@ struct AgentWorkflowRequestTests {
         if targetOccupied {
             let node = AgentWorkflowNode(name: "Use B", agentInstanceID: b.id)
             let definition = try await f.service.save(.init(name: "Occupying B", hostID: f.hostID, nodes: [node], edges: [], entryNodeID: node.id), expectedRevision: nil)
-            let run = try await f.service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600))
+            let run = try await f.service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             _ = try await f.service.pause(runID: run.id, expectedRevision: run.revision)
             occupyingTargetRunID = run.id
         }
@@ -207,7 +211,7 @@ struct AgentWorkflowRequestTests {
         }
         let current = observations
         let service = AgentWorkflowService(store: f.store, scan: { _ in current }, schedule: { _ in }, now: { now })
-        let response = try await service.handle(.init(.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600)), expectedHostID: f.hostID))
+        let response = try await service.handle(.init(.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!), expectedHostID: f.hostID))
         let after = try await f.store.snapshot()
         #expect(after.runs.first { $0.id == originalRun.summary.id }?.instances.map(\.agentID) == [a.agentID])
         if targetOccupied {
@@ -243,12 +247,12 @@ struct AgentWorkflowRequestTests {
         let reopened = AgentWorkflowStore(fileURL: f.root.appendingPathComponent("ledger.json"), hostID: f.hostID)
         let loaded = try #require(try await reopened.snapshot().definitions.first { $0.id == saved.id })
         #expect(loaded.agentTargets == draft.agentTargets)
-        let started = try await f.service.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let started = try await f.service.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         #expect(started.instances.map(\.agentID) == [f.instances[1].agentID])
         var used = saved
         used.nodes[0].agentInstanceID = unusedID
         let updated = try await f.service.save(used, expectedRevision: saved.revision)
-        let response = try await f.service.handle(.init(.start(definitionID: updated.id, expectedRevision: updated.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600)), expectedHostID: f.hostID))
+        let response = try await f.service.handle(.init(.start(definitionID: updated.id, expectedRevision: updated.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!), expectedHostID: f.hostID))
         #expect(response.startRejection?.conflicts.map(\.id) == [occupied.summary.id])
     }
 
@@ -261,14 +265,14 @@ struct AgentWorkflowRequestTests {
         let secondDefinition = try await f.service.save(.init(
             name: "Other workflow", hostID: f.hostID, nodes: [secondNode], edges: [], entryNodeID: secondNode.id
         ), expectedRevision: nil)
-        let second = try await f.service.start(definitionID: secondDefinition.id, expectedRevision: secondDefinition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let second = try await f.service.start(definitionID: secondDefinition.id, expectedRevision: secondDefinition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         _ = try await f.service.pause(runID: second.id, expectedRevision: second.revision)
         let nodes = f.instances.map { AgentWorkflowNode(name: $0.displayName, agentInstanceID: $0.id) }
         let combined = try await f.service.save(.init(
             name: "New workflow", hostID: f.hostID, nodes: nodes,
             edges: [.init(source: nodes[0].id, target: nodes[1].id), .init(source: nodes[1].id, target: nodes[2].id)], entryNodeID: nodes[0].id
         ), expectedRevision: nil)
-        let attempt = ManageAgentWorkflows(.start(definitionID: combined.id, expectedRevision: combined.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600)), expectedHostID: f.hostID)
+        let attempt = ManageAgentWorkflows(.start(definitionID: combined.id, expectedRevision: combined.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!), expectedHostID: f.hostID)
         let response = try await f.service.handle(attempt)
         #expect(response.run == nil)
         let rejection = try #require(response.startRejection)
@@ -332,7 +336,8 @@ struct AgentWorkflowRequestTests {
         }
         let request = ManageAgentWorkflows(.start(
             definitionID: f.definition.id, expectedRevision: f.definition.revision,
-            requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), initialInput: input
+            requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), initialInput: input,
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         ), expectedHostID: f.hostID)
         let response = try await service.handle(request)
         #expect(response.run == nil)
@@ -361,7 +366,8 @@ struct AgentWorkflowRequestTests {
         let accepted = try await start(f)
         let request = ManageAgentWorkflows(.start(
             definitionID: f.definition.id, expectedRevision: f.definition.revision, requestID: accepted.summary.id,
-            authorizationExpiresAt: now.addingTimeInterval(3_600), initialInput: .init(text: "Different task")
+            authorizationExpiresAt: now.addingTimeInterval(3_600), initialInput: .init(text: "Different task"),
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         ), expectedHostID: f.hostID)
         await #expect(throws: AgentWorkflowError.self) { try await f.service.handle(request) }
         #expect(try await f.store.snapshot().runs.count == 1)
@@ -405,7 +411,8 @@ struct AgentWorkflowRequestTests {
         let paused = try await f.service.pause(runID: active.summary.id, expectedRevision: active.summary.revision)
         let duplicate = try await f.service.handle(.init(.start(
             definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(),
-            authorizationExpiresAt: now.addingTimeInterval(3_600), roleBindings: [role: f.instances[0].target]
+            authorizationExpiresAt: now.addingTimeInterval(3_600), roleBindings: [role: f.instances[0].target],
+            startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         ), expectedHostID: f.hostID))
         #expect(paused.status == .paused && duplicate.run == nil)
         #expect(duplicate.startRejection?.conflicts.map(\.id) == [active.summary.id])
@@ -463,7 +470,7 @@ struct AgentWorkflowRequestTests {
         _ = try await service.end(runID: oldRun.summary.id, expectedRevision: reserved.summary.revision)
         let node = AgentWorkflowNode(name: "Replacement", agentInstanceID: live.id)
         let definition = try await service.save(.init(name: "New workflow", hostID: f.hostID, nodes: [node], edges: [], entryNodeID: node.id), expectedRevision: nil)
-        let newRun = try await service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let newRun = try await service.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let oldState = try #require(await f.store.snapshot().runs.first { $0.id == oldRun.summary.id })
         #expect(oldState.status == .ended)
 

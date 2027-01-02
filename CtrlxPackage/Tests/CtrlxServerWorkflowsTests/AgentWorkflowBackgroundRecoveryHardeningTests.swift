@@ -198,7 +198,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
             .init(name: "Background Flow", hostID: hostID, nodes: [step, next], edges: [.init(source: step.id, target: next.id)], entryNodeID: step.id, initialInput: .init(text: "Ship")),
             expectedRevision: nil
         )
-        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200))
+        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         var busyObs = obs
         busyObs.readiness = .busy
         let busyObservation = busyObs
@@ -325,7 +325,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
             ], edges: [.init(source: step.id, target: next.id)], entryNodeID: step.id, initialInput: .init(text: "Ship")),
             expectedRevision: nil
         )
-        let finalStart = try await finalStore.start(definitionID: finalDef.id, expectedRevision: finalDef.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200))
+        let finalStart = try await finalStore.start(definitionID: finalDef.id, expectedRevision: finalDef.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let finalRun = try await finalStore.update(runID: finalStart.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: step.id, now: baseNow)
             try execution.beginWriting(invocationID: prepared.id, instance: finalDev, now: baseNow)
@@ -388,7 +388,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
             ),
             expectedRevision: nil
         )
-        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200))
+        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let running = try await store.update(runID: started.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: reviewNode.id, now: baseNow)
             try execution.beginWriting(invocationID: prepared.id, instance: dev, now: baseNow)
@@ -504,7 +504,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
                 .init(name: "Dual Track", hostID: hostID, nodes: [step, next], edges: [.init(source: step.id, target: next.id)], entryNodeID: step.id, initialInput: .init(text: "Implement feature")),
                 expectedRevision: nil
             )
-            let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200))
+            let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
 
             let turn1ID = pluginID == "antigravity" ? "step-0" : "turn-1"
             let turn2ID = pluginID == "antigravity" ? "step-2" : "turn-2"
@@ -723,7 +723,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
             ),
             expectedRevision: nil
         )
-        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200))
+        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let running = try await store.update(runID: started.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: reviewNode.id, now: baseNow)
             try execution.beginWriting(invocationID: prepared.id, instance: dev, now: baseNow)
@@ -1013,7 +1013,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
         // 1. Non-approval explicit WITHOUT completionRequested -> allowed with confirmedUnrequestedCompletion; legacy rejected.
         let nonApprovalStep = AgentWorkflowNode(name: "Implement", agentInstanceID: dev.id, completion: .explicit)
         let def1 = try await store.saveDefinition(.init(name: "Unrequested Explicit", hostID: hostID, nodes: [nonApprovalStep], edges: [], entryNodeID: nonApprovalStep.id, initialInput: .init(text: "Build")), expectedRevision: nil)
-        let run1Start = try await store.start(definitionID: def1.id, expectedRevision: def1.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200))
+        let run1Start = try await store.start(definitionID: def1.id, expectedRevision: def1.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run1Prep = try await store.update(runID: run1Start.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: nonApprovalStep.id, now: baseNow)
             try execution.beginWriting(invocationID: prepared.id, instance: dev, now: baseNow)
@@ -1121,7 +1121,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
         try draft.insertApproval(before: actNode.id)
         let savedProtected = try await approvalStore.saveDefinition(draft, expectedRevision: nil)
         let gateNodeID = try #require(savedProtected.nodes.first(where: { $0.kind == .approval })?.id)
-        let run2Start = try await approvalStore.start(definitionID: savedProtected.id, expectedRevision: savedProtected.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200))
+        let run2Start = try await approvalStore.start(definitionID: savedProtected.id, expectedRevision: savedProtected.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let run2Active = try await approvalStore.update(runID: run2Start.id) { execution in
             _ = try execution.prepareInvocation(nodeID: prepNode.id, now: baseNow)
             let req = try execution.prepareInvocation(nodeID: gateNodeID, now: baseNow)
@@ -1212,7 +1212,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
             .init(name: "Continuation Anchor", hostID: hostID, nodes: [step], edges: [], entryNodeID: step.id, initialInput: .init(text: "Initial task")),
             expectedRevision: nil
         )
-        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200))
+        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let running = try await store.update(runID: started.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: step.id, now: baseNow)
             try execution.beginWriting(invocationID: prepared.id, instance: dev, now: baseNow)
@@ -1342,7 +1342,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
         try draft.insertApproval(before: actNode.id)
         let saved = try await store.saveDefinition(draft, expectedRevision: nil)
         let gateID = try #require(saved.nodes.first(where: { $0.kind == .approval })?.id)
-        let started = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200))
+        let started = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let paused = try await store.update(runID: started.id) { execution in
             _ = try execution.prepareInvocation(nodeID: prepNode.id, now: baseNow)
             let req = try execution.prepareInvocation(nodeID: gateID, now: baseNow)
@@ -1441,7 +1441,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
             .init(name: "R3 Guard", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "Build")),
             expectedRevision: nil
         )
-        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200))
+        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let running = try await store.update(runID: started.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: node.id, now: baseNow)
             try execution.beginWriting(invocationID: prepared.id, instance: dev, now: baseNow)
@@ -1539,7 +1539,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
             .init(name: "R4 Question", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "Implement")),
             expectedRevision: nil
         )
-        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200))
+        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let running = try await store.update(runID: started.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: node.id, now: baseNow)
             try execution.beginWriting(invocationID: prepared.id, instance: dev, now: baseNow)
@@ -1688,7 +1688,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
             .init(name: "R6 Finishing", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "Ship")),
             expectedRevision: nil
         )
-        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200))
+        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(7_200), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let expectedStatus: AgentWorkflowRunStatus = mode == "finish" ? .finishing : .running
         let activeRun = try await store.update(runID: started.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: node.id, now: baseNow)
@@ -1843,7 +1843,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
         }
         let def = try await store.saveDefinition(draft, expectedRevision: nil)
         let gateNodeID = def.nodes.first(where: { $0.kind == .approval })?.id
-        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(3_600))
+        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let running = try await store.update(runID: started.id) { execution in
             if let gateNodeID {
                 _ = try execution.prepareInvocation(nodeID: prepNode.id, now: baseNow)
@@ -1961,7 +1961,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
             try draft.insertApproval(before: action.id)
             let def = try await store.saveDefinition(draft, expectedRevision: nil)
             let gateNodeID = try #require(def.nodes.first(where: { $0.kind == .approval })?.id)
-            let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(3_600))
+            let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             let running = try await store.update(runID: started.id) { execution in
                 _ = try execution.prepareInvocation(nodeID: prepNode.id, now: baseNow)
                 let req = try execution.prepareInvocation(nodeID: gateNodeID, now: baseNow)
@@ -2061,7 +2061,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
             .init(name: "R3 Race", hostID: hostID, nodes: [reviewNode], edges: [], entryNodeID: reviewNode.id, initialInput: .init(text: "Ship"))
         }
         let def = try await store.saveDefinition(draft, expectedRevision: nil)
-        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(3_600))
+        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let running = try await store.update(runID: started.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: reviewNode.id, now: baseNow)
             try execution.beginWriting(invocationID: prepared.id, instance: dev, now: baseNow)
@@ -2176,7 +2176,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
             .init(name: "R1 Superseded", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "Ship feature")),
             expectedRevision: nil
         )
-        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(3_600))
+        let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let running = try await store.update(runID: started.id) { execution in
             let prepared = try execution.prepareInvocation(nodeID: node.id, now: baseNow)
             try execution.beginWriting(invocationID: prepared.id, instance: dev, now: baseNow)
@@ -2293,7 +2293,7 @@ struct AgentWorkflowBackgroundRecoveryHardeningTests {
             }
             let def = try await store.saveDefinition(draft, expectedRevision: nil)
             let gateNodeID = def.nodes.first(where: { $0.kind == .approval })?.id
-            let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(3_600))
+            let started = try await store.start(definitionID: def.id, expectedRevision: def.revision, requestID: UUID(), now: baseNow, authorizationExpiresAt: baseNow.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             let running = try await store.update(runID: started.id) { execution in
                 if let gateNodeID {
                     _ = try execution.prepareInvocation(nodeID: prepNode.id, now: baseNow)

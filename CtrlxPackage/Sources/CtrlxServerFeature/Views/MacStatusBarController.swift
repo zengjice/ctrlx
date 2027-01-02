@@ -1,9 +1,9 @@
 #if os(macOS)
-    import CtrlxServerCore
-    import CtrlxServerRuntime
     import AppKit
     import CtrlxCommon
     import CtrlxNetworking
+    import CtrlxServerCore
+    import CtrlxServerRuntime
     import Dependencies
     import Observation
     import SwiftUI
@@ -389,11 +389,11 @@
             })
 
             menu.addItem(.separator())
-            let allRoomsItem = NSMenuItem(title: "All Rooms", action: nil, keyEquivalent: "")
-            let allRoomsMenu = NSMenu(title: "All Rooms")
+            let allRoomsItem = NSMenuItem(title: "All Folders", action: nil, keyEquivalent: "")
+            let allRoomsMenu = NSMenu(title: "All Folders")
             allRoomsMenu.autoenablesItems = false
             if !hasAny {
-                allRoomsMenu.addItem(makeHeaderItem("No active rooms"))
+                allRoomsMenu.addItem(makeHeaderItem("No active folders"))
             } else {
                 for session in local {
                     addLocalRoomItems(to: allRoomsMenu, session: session, presentedStates: presentedLocal, waitingOnly: false)

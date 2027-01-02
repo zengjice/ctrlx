@@ -645,8 +645,15 @@ struct AntigravityNativeReplyTests {
     }
 
     @Test(
-        "Forward AntigravityWorkflowTranscript handles verified omitted step_type=17 errors while failing closed on unverified gaps",
-        arguments: ["recoveredAfterMidTurnError", "closingAfterOmittedErrorClearsPreErrorInterim", "unverifiedGapNoDB", "unverifiedGapNonError"]
+        "Forward AntigravityWorkflowTranscript handles verified omitted step_type=17 errors and canceled tool steps while failing closed on unverified gaps",
+        arguments: [
+            "recoveredAfterMidTurnError",
+            "recoveredAfterMidTurnCanceledTool",
+            "closingAfterOmittedErrorClearsPreErrorInterim",
+            "unverifiedGapNoDB",
+            "unverifiedGapNonError",
+            "unverifiedGapDoneTool",
+        ]
     )
     func workflowTranscriptHandlesOmittedNativeErrorStepsAndRejectsUnverifiedGaps(scenario: String) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-fwd-gap-\(UUID())")
@@ -661,8 +668,13 @@ struct AntigravityNativeReplyTests {
             var nativeDB: OpaquePointer?
             try #require(sqlite3_open(nativeDBPath.path, &nativeDB) == SQLITE_OK)
             defer { sqlite3_close(nativeDB) }
-            let stepType = scenario == "unverifiedGapNonError" ? 14 : 17
-            try #require(sqlite3_exec(nativeDB, "CREATE TABLE steps(idx,step_type,status); INSERT INTO steps VALUES(2,\(stepType),3);", nil, nil, nil) == SQLITE_OK)
+            let (stepType, status): (Int, Int) = switch scenario {
+            case "unverifiedGapNonError": (14, 3)
+            case "recoveredAfterMidTurnCanceledTool": (132, 6)
+            case "unverifiedGapDoneTool": (132, 3)
+            default: (17, 3)
+            }
+            try #require(sqlite3_exec(nativeDB, "CREATE TABLE steps(idx,step_type,status); INSERT INTO steps VALUES(2,\(stepType),\(status));", nil, nil, nil) == SQLITE_OK)
         }
 
         let candidate = scenario == "closingAfterOmittedErrorClearsPreErrorInterim" ? "Interim reply" : "Recovered final"
@@ -677,7 +689,7 @@ struct AntigravityNativeReplyTests {
             // step 2 omitted, step 3 SYSTEM_MESSAGE, step 4 final PLANNER_RESPONSE.
             _ = try parser.consume(Data(#"{"step_index":3,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","content":"Background done"}"#.utf8))
             _ = try parser.consume(Data(#"{"step_index":4,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Recovered final","tool_calls":[]}"#.utf8))
-            if scenario == "recoveredAfterMidTurnError" {
+            if scenario == "recoveredAfterMidTurnError" || scenario == "recoveredAfterMidTurnCanceledTool" {
                 #expect(parser.recoveredCompletion == .succeeded("Recovered final"))
             } else {
                 #expect(parser.recoveredCompletion == nil)
@@ -1105,6 +1117,239 @@ struct AntigravityNativeReplyTests {
             // Active/non-idle snapshots must never trigger online reply recovery or latest-reply adoption.
             #expect(try await core.recoverNativeReply(conversationID: id, nativeTurnID: "step-0", transcriptPath: log.path) == nil)
             #expect(try await core.latestCompletedReply(conversationID: id, afterNativeTurnID: "step-0", transcriptPath: log.path) == nil)
+        }
+    }
+
+    @Test(
+        "Omitted canceled tool steps (step_type=132, status=6) allow recovery, idle detection, and forward verification while standalone cancels do not fabricate terminal errors and non-canceled tool gaps stay fail-closed",
+        arguments: [
+            "canceledToolBeforeErrorFollowUp",
+            "canceledToolBeforeTailError",
+            "idleWithStandaloneCanceledTail",
+            "notFullyIdleWithActiveChildAndStandaloneCanceledTail",
+            "notFullyIdleFakeBusyWithStandaloneCanceledTailRejected",
+            "standaloneCanceledToolBeforeFollowUp",
+            "runningWithCanceledAndInFlightTail",
+            "runningWithStandaloneCanceledTailStaysUnknown",
+            "doneToolGapRejected",
+            "runningToolGapRejected",
+            "waitingToolGapRejected",
+            "plannerReplyGapRejected",
+        ]
+    )
+    func nativeReplyHandlesOmittedCanceledToolStepsAndRejectsNonCanceledToolGaps(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-canceled-tool-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID().uuidString.lowercased()
+        let cliRoot = root.appendingPathComponent("antigravity-cli")
+        let fullLog = cliRoot.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript_full.jsonl")
+        let compactLog = cliRoot.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(at: fullLog.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        var rows: [[String: Any]] = [
+            ["step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\nFix accepted items\n</USER_REQUEST>"],
+            ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Interim background reply", "tool_calls": []],
+            ["step_index": 2, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": "Background finished"],
+            ["step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "", "tool_calls": [["name": "edit_file"], ["name": "run_command"]]],
+            ["step_index": 4, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "Made 1 replacement"],
+        ]
+        var summaryStatus = "CASCADE_RUN_STATUS_IDLE"
+        var notFullyIdle = 0
+        var lastUserInputStep = 0
+        var stepCount = 7
+        var nativeSteps: [(Int, Int, Int)] = [(5, 132, 6), (6, 17, 3)]
+        var includeActiveChild = false
+
+        switch scenario {
+        case "canceledToolBeforeErrorFollowUp":
+            rows.append(["step_index": 7, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"])
+            rows.append(["step_index": 8, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Final verified repair report", "tool_calls": []])
+            lastUserInputStep = 7
+            stepCount = 9
+        case "canceledToolBeforeTailError":
+            break
+        case "idleWithStandaloneCanceledTail":
+            stepCount = 6
+            nativeSteps = [(5, 132, 6)]
+        case "notFullyIdleWithActiveChildAndStandaloneCanceledTail":
+            notFullyIdle = 1
+            stepCount = 6
+            nativeSteps = [(5, 132, 6)]
+            includeActiveChild = true
+        case "notFullyIdleFakeBusyWithStandaloneCanceledTailRejected":
+            notFullyIdle = 1
+            stepCount = 6
+            nativeSteps = [(5, 132, 6)]
+        case "standaloneCanceledToolBeforeFollowUp":
+            rows.append(["step_index": 6, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"])
+            rows.append(["step_index": 7, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Final verified repair report", "tool_calls": []])
+            lastUserInputStep = 6
+            stepCount = 8
+            nativeSteps = [(5, 132, 6)]
+        case "runningWithCanceledAndInFlightTail":
+            summaryStatus = "CASCADE_RUN_STATUS_RUNNING"
+            notFullyIdle = 1
+            stepCount = 7
+            nativeSteps = [(5, 132, 6), (6, 132, 2)]
+        case "runningWithStandaloneCanceledTailStaysUnknown":
+            summaryStatus = "CASCADE_RUN_STATUS_RUNNING"
+            notFullyIdle = 1
+            stepCount = 6
+            nativeSteps = [(5, 132, 6)]
+        case "doneToolGapRejected":
+            rows.append(["step_index": 7, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"])
+            rows.append(["step_index": 8, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Final verified repair report", "tool_calls": []])
+            lastUserInputStep = 7
+            stepCount = 9
+            nativeSteps = [(5, 132, 3), (6, 17, 3)]
+        case "runningToolGapRejected":
+            rows.append(["step_index": 7, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"])
+            rows.append(["step_index": 8, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Final verified repair report", "tool_calls": []])
+            lastUserInputStep = 7
+            stepCount = 9
+            nativeSteps = [(5, 132, 2), (6, 17, 3)]
+        case "waitingToolGapRejected":
+            rows.append(["step_index": 7, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"])
+            rows.append(["step_index": 8, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Final verified repair report", "tool_calls": []])
+            lastUserInputStep = 7
+            stepCount = 9
+            nativeSteps = [(5, 132, 9), (6, 17, 3)]
+        default: // "plannerReplyGapRejected"
+            rows.append(["step_index": 7, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>"])
+            rows.append(["step_index": 8, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Final verified repair report", "tool_calls": []])
+            lastUserInputStep = 7
+            stepCount = 9
+            nativeSteps = [(5, 15, 3), (6, 17, 3)]
+        }
+
+        let payload = try rows.map { row -> String in
+            let data = try JSONSerialization.data(withJSONObject: row)
+            return try #require(String(bytes: data, encoding: .utf8))
+        }.joined(separator: "\n") + "\n"
+        try Data(payload.utf8).write(to: fullLog)
+        try Data(payload.utf8).write(to: compactLog)
+
+        var summaryDB: OpaquePointer?
+        try #require(sqlite3_open(cliRoot.appendingPathComponent("conversation_summaries.db").path, &summaryDB) == SQLITE_OK)
+        defer { sqlite3_close(summaryDB) }
+        try #require(sqlite3_exec(
+            summaryDB,
+            """
+            CREATE TABLE conversation_summaries(
+                conversation_id,status,not_fully_idle,step_count,last_modified_time,last_user_input_step_index,killed,has_waiting_steps,parent_conversation_id
+            );
+            INSERT INTO conversation_summaries VALUES('\(id)','\(summaryStatus)',\(notFullyIdle),\(stepCount),'r1',\(lastUserInputStep),0,0,'');
+            """,
+            nil, nil, nil
+        ) == SQLITE_OK)
+        if includeActiveChild {
+            let childID = UUID().uuidString.lowercased()
+            try #require(sqlite3_exec(
+                summaryDB,
+                "INSERT INTO conversation_summaries VALUES('\(childID)','CASCADE_RUN_STATUS_RUNNING',1,1,'rc',0,0,0,'\(id)');",
+                nil, nil, nil
+            ) == SQLITE_OK)
+        }
+
+        let nativeDBPath = cliRoot.appendingPathComponent("conversations/\(id).db")
+        try FileManager.default.createDirectory(at: nativeDBPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var nativeDB: OpaquePointer?
+        try #require(sqlite3_open(nativeDBPath.path, &nativeDB) == SQLITE_OK)
+        defer { sqlite3_close(nativeDB) }
+        try #require(sqlite3_exec(nativeDB, "CREATE TABLE steps(idx,step_type,status);", nil, nil, nil) == SQLITE_OK)
+        for (idx, stepType, status) in nativeSteps {
+            try #require(sqlite3_exec(nativeDB, "INSERT INTO steps VALUES(\(idx),\(stepType),\(status));", nil, nil, nil) == SQLITE_OK)
+        }
+
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            let bgStatus = try await core.backgroundReplyStatus(
+                conversationID: id,
+                nativeTurnID: "step-0",
+                transcriptPath: fullLog.path,
+                savedReplyText: "Interim background reply"
+            )
+            let latest = try await core.latestCompletedReply(conversationID: id, afterNativeTurnID: "step-0", transcriptPath: fullLog.path)
+
+            switch scenario {
+            case "canceledToolBeforeErrorFollowUp":
+                let snap = try #require(try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: fullLog.path))
+                #expect(snap.idle && snap.answer == nil && !snap.isLatestTurn && snap.endedWithError)
+                #expect(snap.supersededAnswers.contains("Interim background reply"))
+                #expect(latest == .init(turnID: "step-7", text: "Final verified repair report", isFollowUpTurn: true))
+                guard case let .superseded(reason) = bgStatus else {
+                    Issue.record("Expected .superseded for canceledToolBeforeErrorFollowUp, got \(bgStatus)")
+                    return
+                }
+                #expect(reason != nil)
+                // Forward parser must still withhold the pre-cancel interim reply when turn closes across [5, 6].
+                var parser = AntigravityWorkflowTranscript(nativeTurnID: "step-0", candidate: "Interim background reply", transcriptPath: fullLog.path)
+                for row in rows {
+                    _ = try parser.consume(try JSONSerialization.data(withJSONObject: row))
+                }
+                #expect(parser.recoveredCompletion == nil)
+            case "canceledToolBeforeTailError":
+                let snap = try #require(try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: fullLog.path))
+                #expect(snap.idle && snap.answer == nil && snap.isLatestTurn && snap.endedWithError)
+                #expect(latest == nil)
+                guard case let .superseded(reason) = bgStatus else {
+                    Issue.record("Expected .superseded for canceledToolBeforeTailError, got \(bgStatus)")
+                    return
+                }
+                #expect(reason != nil)
+                let recovered = try await core.recoverNativeReply(conversationID: id, nativeTurnID: "step-0", transcriptPath: fullLog.path)
+                guard case .interrupted = recovered else {
+                    Issue.record("Expected .interrupted for canceledToolBeforeTailError, got \(String(describing: recovered))")
+                    return
+                }
+                // Native idle state polling also recognizes the settled [5=(132,6), 6=(17,3)] tail.
+                let stateClient = AntigravityNativeStateClient.liveCached()
+                #expect(try await stateClient.idleRevision(root.path, id) == "0:7:r1")
+            case "idleWithStandaloneCanceledTail":
+                // R1: A standalone canceled tool step without a committed (17, 3/5) error must NOT fabricate endedWithError,
+                // while still withholding the pre-cancel interim reply from being treated as an intact final answer.
+                let snap = try #require(try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: fullLog.path))
+                #expect(snap.idle && snap.answer == nil && snap.isLatestTurn && !snap.endedWithError)
+                #expect(snap.supersededAnswers.contains("Interim background reply"))
+                #expect(bgStatus == .superseded(interruptedReason: nil))
+                #expect(try await core.recoverNativeReply(conversationID: id, nativeTurnID: "step-0", transcriptPath: fullLog.path) == nil)
+                #expect(latest == nil)
+            case "notFullyIdleWithActiveChildAndStandaloneCanceledTail":
+                // R1: With confirmed active background work (live running child) and only a standalone canceled tool step
+                // at the tail, passive background monitoring must remain active instead of being blocked by a fake error.
+                let snap = try #require(try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: fullLog.path, allowActive: true))
+                #expect(!snap.idle && snap.answer == nil && snap.isLatestTurn && !snap.endedWithError)
+                #expect(snap.supersededAnswers.contains("Interim background reply"))
+                #expect(bgStatus == .active)
+                #expect(core.isActiveBackgroundTurnUnchangedSync(
+                    conversationID: id,
+                    nativeTurnID: "step-0",
+                    transcriptPath: fullLog.path,
+                    savedReplyText: "Interim background reply"
+                ))
+                #expect(try await core.recoverNativeReply(conversationID: id, nativeTurnID: "step-0", transcriptPath: fullLog.path) == nil)
+                #expect(latest == nil)
+            case "standaloneCanceledToolBeforeFollowUp":
+                // R1 sibling (mid-transcript gap): Standalone canceled tool before follow-up does not fabricate endedWithError,
+                // while follow-up turn status still reports .superseded via !isLatestTurn and unlocks latest reply.
+                let snap = try #require(try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: fullLog.path))
+                #expect(snap.idle && snap.answer == nil && !snap.isLatestTurn && !snap.endedWithError)
+                #expect(snap.supersededAnswers.contains("Interim background reply"))
+                #expect(latest == .init(turnID: "step-6", text: "Final verified repair report", isFollowUpTurn: true))
+                guard case let .superseded(reason) = bgStatus else {
+                    Issue.record("Expected .superseded for standaloneCanceledToolBeforeFollowUp, got \(bgStatus)")
+                    return
+                }
+                #expect(reason != nil)
+            case "runningWithCanceledAndInFlightTail":
+                #expect(bgStatus == .active)
+                #expect(latest == nil)
+            default:
+                #expect(bgStatus == .unknown)
+                #expect(latest == nil)
+            }
         }
     }
 }

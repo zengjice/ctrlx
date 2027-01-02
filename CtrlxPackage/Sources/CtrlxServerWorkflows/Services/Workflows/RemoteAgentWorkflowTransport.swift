@@ -37,6 +37,7 @@ package struct RemoteWorkflowPeerClient: Sendable {
     ) async throws -> AgentModelSnapshot = { _, _, _, _ in
         throw AgentWorkflowError("Remote Agent model lookup is unavailable on this Participant Host.")
     }
+    package var validateAcceptanceSupport: @Sendable (_ hostID: UUID) async throws -> Void = { _ in }
 
     package init(
         catalog: @escaping @Sendable (_ hostID: UUID, _ roomID: UUID, _ runID: UUID?) async throws -> RemoteWorkflowResponse,
@@ -69,7 +70,8 @@ package struct RemoteWorkflowPeerClient: Sendable {
             _ refresh: Bool
         ) async throws -> AgentModelSnapshot = { _, _, _, _ in
             throw AgentWorkflowError("Remote Agent model lookup is unavailable on this Participant Host.")
-        }
+        },
+        validateAcceptanceSupport: @escaping @Sendable (_ hostID: UUID) async throws -> Void = { _ in }
     ) {
         self.catalog = catalog
         self.reserve = reserve
@@ -84,6 +86,7 @@ package struct RemoteWorkflowPeerClient: Sendable {
         self.verifyCandidate = verifyCandidate
         self.launchModelCatalog = launchModelCatalog
         self.instanceModels = instanceModels
+        self.validateAcceptanceSupport = validateAcceptanceSupport
     }
 
     /// Reads the complete paged result text for a succeeded remote delegated invocation.
@@ -108,6 +111,21 @@ package struct RemoteWorkflowPeerClient: Sendable {
 /// Host Agents dispatch through delegated E2EE RPCs without ever blindingly resending on
 /// transport uncertainty.
 package enum RemoteAgentWorkflowTransport {
+    /// Decodes a `RemoteWorkflowRequest.controlInvocation` response on Coordinator Host,
+    /// reconstructing confirmed pre-commit rejections (`AgentWorkflowInputNotWritten`) while
+    /// keeping missing snapshots or transport errors fail-closed without blind rollback.
+    package static func decodeControlInvocationResponse(
+        _ response: RemoteWorkflowResponse
+    ) throws -> RemoteWorkflowInvocationSnapshot {
+        if let reason = response.inputNotWrittenReason {
+            throw AgentWorkflowInputNotWritten(reason: reason)
+        }
+        guard let snapshot = response.invocation else {
+            throw AgentWorkflowError("Participant Host did not return a control snapshot.")
+        }
+        return snapshot
+    }
+
     package static func compose(
         localHostID: UUID,
         store: AgentWorkflowStore,
@@ -125,7 +143,7 @@ package enum RemoteAgentWorkflowTransport {
                     let run = archive.runs.first(where: {
                         !$0.status.isTerminal && $0.instances.contains { $0.agentID == instance.agentID }
                     }),
-                    let roomID = run.definition.roomID else {
+                    let roomID = run.effectiveRoomID else {
                     throw AgentWorkflowInspectionUnavailable()
                 }
                 let response: RemoteWorkflowResponse
@@ -157,7 +175,7 @@ package enum RemoteAgentWorkflowTransport {
                 let archive = try await store.snapshot()
                 guard
                     let run = archive.runs.first(where: { $0.id == invocation.delivery.runID }),
-                    run.definition.roomID != nil else {
+                    run.effectiveRoomID != nil else {
                     throw AgentWorkflowError("Cross-Host workflow dispatch requires a Room-bound workflow.")
                 }
                 guard run.definition.nodes.contains(where: { $0.id == invocation.nodeID }) else {
@@ -200,7 +218,7 @@ package enum RemoteAgentWorkflowTransport {
         let archive = try await store.snapshot()
         guard
             let run = archive.runs.first(where: { $0.id == invocation.delivery.runID }),
-            let roomID = run.definition.roomID,
+            let roomID = run.effectiveRoomID,
             let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }) else {
             throw AgentWorkflowInputNotWritten(reason: "The cross-Host workflow run or step no longer exists.")
         }
@@ -286,6 +304,7 @@ package enum RemoteAgentWorkflowTransport {
             nodeCompletion: node.completion,
             allowsFinish: node.allowsFinish,
             allowsLoopExit: run.definition.loopExit?.source == node.id,
+            allowsLoopReentry: run.definition.isLoopReentrySource(node.id) ? true : nil,
             modelSelection: modelSelection,
             authorizationExpiresAt: run.authorizationExpiresAt,
             stagedAttachmentIDs: stagedAttachmentIDs.isEmpty ? nil : stagedAttachmentIDs

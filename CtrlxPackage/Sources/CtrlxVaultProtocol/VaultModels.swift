@@ -860,7 +860,9 @@ public enum VaultCapabilityStatus: Codable, Sendable, Equatable {
     case unavailable(reason: VaultUnavailableReason)
 
     public var isAvailable: Bool {
-        if case .available = self { return true }
+        if case .available = self {
+            return true
+        }
         return false
     }
 }
@@ -1307,9 +1309,9 @@ public enum VaultError: Error, LocalizedError, Sendable, Equatable {
         case let .duplicateAlias(alias):
             "An account with alias '\(alias)' already exists."
         case let .duplicateAccount(existingAlias, existingPath):
-            "This official account is already signed in under '\(existingAlias)' (\(existingPath)). Avoid duplicating the same login across two directories."
+            "This official account is already signed in under '\(existingAlias)' (\(existingPath)). Avoid duplicating the same login across two folders."
         case let .sunLenExceeded(path, socketBytes, maxBytes):
-            "Config directory path '\(path)' would exceed macOS Unix socket path limit (\(socketBytes) >= \(maxBytes) bytes). Use a shorter path under ~/.ctrlx/a/."
+            "Config folder path '\(path)' would exceed macOS Unix socket path limit (\(socketBytes) >= \(maxBytes) bytes). Use a shorter path under ~/.ctrlx/a/."
         case let .unsupportedPlugin(id):
             "Unsupported plugin '\(id)'. Supported plugins: codex, claude-code, antigravity."
         case let .nonInteractiveConfirmationRequired(detail):

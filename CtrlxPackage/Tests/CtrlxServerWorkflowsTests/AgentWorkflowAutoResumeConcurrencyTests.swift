@@ -29,7 +29,7 @@ struct AgentWorkflowAutoResumeConcurrencyTests {
             edges: [.init(source: nodes[0].id, target: nodes[1].id), .init(source: nodes[0].id, target: nodes[2].id)],
             entryNodeID: nodes[0].id, initialInput: .init(text: "Original task")
         ), expectedRevision: nil)
-        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let failed = try await store.update(runID: run.id) { execution in
             let entry = try execution.prepareInvocation(nodeID: nodes[0].id, now: now)
             try execution.beginWriting(invocationID: entry.id, instance: instances[0], now: now)

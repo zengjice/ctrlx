@@ -267,6 +267,7 @@ let localOnlyRPCMethods: Set = [
     "workflow.attachments",
     "workflow.completeStep",
     "workflow.exitLoop",
+    "workflow.returnToLoop",
     "workflow.finish",
     "events.subscribe",
     "terminal.stream",

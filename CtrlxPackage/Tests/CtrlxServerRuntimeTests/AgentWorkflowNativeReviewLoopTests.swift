@@ -343,7 +343,7 @@ struct AgentWorkflowNativeReviewLoopTests {
             try TestReviewLoopFixture.apply(to: &draft, developerID: #require(instances.first { $0.pluginID == "codex" }?.id), reviewerID: #require(instances.first { $0.pluginID == "claude-code" }?.id))
             draft.nodes[2].input.attachmentIDs = [imageID]
             let definition = try await store.saveDefinition(draft, expectedRevision: nil)
-            let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(180))
+            let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(180), startRoomID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
             await runner.schedule(runID: run.id)
             var latest = run
             for _ in 0..<1_800 {
