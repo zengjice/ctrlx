@@ -7,6 +7,19 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.71 — Scheduled automation and lower background CPU
+
+- Schedule one-time or recurring Agent messages and Workflow runs from the UI
+  and CLI, with shared timer management across Hosts.
+- Reduce background CPU in history scans, terminal delivery, inactive-window
+  animations and Antigravity SQLite inspection.
+- Wait for Codex 0.180+ startup bootstrap before Workflow input, and defer
+  terminal redraws until the pending submission has been checked.
+- Confirm Antigravity 1.6 image receipts and allow idle staged-media retries.
+- Give Rooms deterministic identicons across Mac and iOS.
+- Preserve iOS Note selection and landscape editing, and add a sticky Alt key
+  to the terminal accessory keyboard.
+
 ## 3.1.70 — Resource navigation and Workflow controls
 
 - Group resource tabs by type across Folders and unified Rooms.
