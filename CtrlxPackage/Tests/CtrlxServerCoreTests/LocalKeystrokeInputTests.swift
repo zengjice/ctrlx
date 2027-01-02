@@ -64,6 +64,40 @@
             #expect(commands == ["send-keys -t %7 Escape BSpace"])
         }
 
+        @Test("Alt, Ctrl+Alt, and extended keyboard payloads round-trip JSON and encode as single tmux commands")
+        func altCtrlAltAndExtendedKeyboardPayloadsEncodeAtomically() throws {
+            let cases: [([TmuxKey], String)] = [
+                ([.alt("b")], "send-keys -t %7 M-b"),
+                ([.alt("B")], "send-keys -t %7 M-B"),
+                ([.alt("1")], "send-keys -t %7 M-1"),
+                ([.ctrlAlt("x")], "send-keys -t %7 C-M-x"),
+                ([.text("\u{1b}.")], "send-keys -t %7 -H 1b 2e"),
+                ([.text("\u{1b}\u{7f}")], "send-keys -t %7 -H 1b 7f"),
+                ([.text("\u{1b}\u{08}")], "send-keys -t %7 -H 1b 08"),
+                ([.text("\u{1b}[1;3D")], "send-keys -t %7 -H 1b 5b 31 3b 33 44"),
+                ([.text("\u{1b}[1;3C")], "send-keys -t %7 -H 1b 5b 31 3b 33 43"),
+                ([.text("\u{1b}[1;3A")], "send-keys -t %7 -H 1b 5b 31 3b 33 41"),
+                ([.text("\u{1b}[1;3B")], "send-keys -t %7 -H 1b 5b 31 3b 33 42"),
+                ([.text("\u{1b}\r")], "send-keys -t %7 -H 1b 0d"),
+                ([.text("\u{1b}\t")], "send-keys -t %7 -H 1b 09"),
+                ([.text("\u{1b} ")], "send-keys -t %7 -H 1b 20"),
+                ([.text("\u{1b}$")], "send-keys -t %7 -H 1b 24"),
+                ([.text("\u{1b}OP")], "send-keys -t %7 -H 1b 4f 50"),
+                ([.text("\u{1b}[15~")], "send-keys -t %7 -H 1b 5b 31 35 7e"),
+                ([.text("\u{1b}[21~")], "send-keys -t %7 -H 1b 5b 32 31 7e"),
+                ([.text("\u{1b}[2~")], "send-keys -t %7 -H 1b 5b 32 7e"),
+                ([.pageUp], "send-keys -t %7 PageUp"),
+                ([.pageDown], "send-keys -t %7 PageDown"),
+            ]
+
+            for (keys, expectedCommand) in cases {
+                let encoded = try JSONEncoder().encode(keys)
+                let decoded = try JSONDecoder().decode([TmuxKey].self, from: encoded)
+                #expect(decoded == keys)
+                #expect(TmuxControlInputEncoder.commands(paneId: "%7", keys: decoded) == [expectedCommand])
+            }
+        }
+
         @Test("Control mode preserves mixed input order and named modifier keys")
         func controlModePreservesMixedInputOrder() {
             let commands = TmuxControlInputEncoder.commands(

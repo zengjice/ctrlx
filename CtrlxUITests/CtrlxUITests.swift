@@ -30,18 +30,33 @@ final class CtrlxUITests: XCTestCase {
         }
         XCTAssertEqual(rootProbe["selectedTab"], "0")
         XCTAssertTrue(app.tabBars.firstMatch.exists && app.tabBars.firstMatch.isHittable)
+        // TC4: Verify unified WorkspaceRooms render deterministic 5x5 identicons & custom emoji override.
+        let alphaRow = app.descendants(matching: .any)["ios-workspace-room-row-11111111-2222-3333-4444-555555555551"].firstMatch
+        let betaRow = app.descendants(matching: .any)["ios-workspace-room-row-22222222-3333-4444-5555-666666666662"].firstMatch
+        let rocketRow = app.descendants(matching: .any)["ios-workspace-room-row-33333333-4444-5555-6666-777777777773"].firstMatch
+        XCTAssertTrue(alphaRow.waitForExistence(timeout: 5), "Expected Alpha Identicon room row")
+        XCTAssertTrue(betaRow.waitForExistence(timeout: 5), "Expected Beta Emerald room row")
+        XCTAssertTrue(rocketRow.waitForExistence(timeout: 5), "Expected Rocket Override room row")
+        XCTAssertTrue(alphaRow.label.contains("Room icon"), "Default room must expose identicon label; got: \(alphaRow.label)")
+        XCTAssertTrue(betaRow.label.contains("Room icon"), "Colored room must expose identicon label; got: \(betaRow.label)")
+        XCTAssertTrue(rocketRow.label.contains("emoji 🚀"), "Emoji room must expose RoomEmojiBadge label; got: \(rocketRow.label)")
+        XCTAssertFalse(rocketRow.label.contains("Room icon"), "Custom emoji room must not expose fallback identicon; got: \(rocketRow.label)")
         attachScreenshot(named: "01-root-rooms-list")
+        saveVerificationScreenshot(named: "01-root-rooms-list.png")
 
         // Verify list can scroll before opening a room, then bring `ux` back into view and tap by ID.
         let list = app.collectionViews.firstMatch
         XCTAssertTrue(list.waitForExistence(timeout: 5))
-        list.swipeUp()
         let lowerRoom = app.descendants(matching: .any)["room-row-host-1-room-10"].firstMatch
+        for _ in 0..<3 where !lowerRoom.exists {
+            list.swipeUp()
+        }
         XCTAssertTrue(lowerRoom.waitForExistence(timeout: 5), "Expected scrolled lower room row to be reachable")
 
         // Scroll back to top so `ux` row is visible, then tap by accessibility identifier (F03).
-        list.swipeDown()
-        list.swipeDown()
+        for _ in 0..<3 where !uxRow.isHittable {
+            list.swipeDown()
+        }
         XCTAssertTrue(uxRow.waitForExistence(timeout: 5))
         uxRow.tap()
 
@@ -65,6 +80,10 @@ final class CtrlxUITests: XCTestCase {
         XCTAssertEqual(collapsedProbe["selectedTab"], "0")
         let sendButton = app.buttons["terminal-return-control"].firstMatch
         XCTAssertTrue(sendButton.waitForExistence(timeout: 5))
+        let ctrlKey = app.buttons["terminal-accessory-ctrl"].firstMatch
+        let altKey = app.buttons["terminal-accessory-alt"].firstMatch
+        XCTAssertTrue(ctrlKey.waitForExistence(timeout: 5), "Expected ctrl button on CtrlxTerminalAccessory")
+        XCTAssertTrue(altKey.waitForExistence(timeout: 5), "Expected alt button next to ctrl on CtrlxTerminalAccessory")
         XCTAssertFalse(app.tabBars.buttons["Workflows"].isHittable, "Workflows tab button must not be hittable inside Agent room")
         XCTAssertFalse(app.tabBars.buttons["Rooms"].isHittable, "Rooms tab button must not be hittable inside Agent room")
         attachScreenshot(named: "02-agent-room-keyboard-collapsed")
@@ -160,7 +179,9 @@ final class CtrlxUITests: XCTestCase {
             list.swipeDown()
         }
         XCTAssertTrue(searchField.waitForExistence(timeout: 5), "Rooms search bar must remain available after returning")
-        list.swipeUp()
+        for _ in 0..<3 where !lowerRoom.exists {
+            list.swipeUp()
+        }
         XCTAssertTrue(lowerRoom.waitForExistence(timeout: 5), "Rooms list scrolling must remain functional after returning")
         attachScreenshot(named: "06-rooms-restored-after-back")
         saveVerificationScreenshot(named: "06-rooms-restored-after-back.png")

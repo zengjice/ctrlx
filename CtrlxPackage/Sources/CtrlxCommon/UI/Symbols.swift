@@ -20,6 +20,7 @@ public enum Symbols: String {
     case arrowDownRightAndArrowUpLeft = "arrow.down.right.and.arrow.up.left"
     case arrowLeft = "arrow.left"
     case arrowRight = "arrow.right"
+    case arrowRightToLineCompact = "arrow.right.to.line.compact"
     case arrowTriangleBranch = "arrow.triangle.branch"
     case arrowTurnLeftUp = "arrow.turn.left.up"
     case arrowUp = "arrow.up"
@@ -54,6 +55,8 @@ public enum Symbols: String {
     case circle
     case circleLefthalfFilled = "circle.lefthalf.filled"
     case clockCircle = "clock.circle"
+    case control = "control"
+    case deleteForward = "delete.forward"
     case docBadgeGearshapeFill = "doc.badge.gearshape.fill"
     case docOnClipboard = "doc.on.clipboard"
     case docOnDoc = "doc.on.doc"
@@ -111,6 +114,7 @@ public enum Symbols: String {
     case noteText = "note.text"
     case noteTextBadgePlus = "note.text.badge.plus"
     case number
+    case option = "option"
     case paintpalette
     case paperclip
     case paperplaneFill = "paperplane.fill"
@@ -163,3 +167,15 @@ public enum Symbols: String {
     case xmarkCircleFill = "xmark.circle.fill"
     // swiftformat:sort:end
 }
+
+#if canImport(UIKit)
+    import UIKit
+
+    public extension Symbols {
+        /// Renders this symbol as a `UIImage` using the provided symbol configuration.
+        func uiImage(configuration: UIImage.SymbolConfiguration? = nil) -> UIImage? {
+            // swiftlint:disable:next custom_sf_symbols
+            UIImage(systemName: rawValue, withConfiguration: configuration)
+        }
+    }
+#endif

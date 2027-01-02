@@ -39,11 +39,16 @@ extension RoomNoteClipboardClient: DependencyKey {
         let source = clipboard
         return Self(
             hasContent: {
-                source.hasImage() || source.hasDataTypes([contentType, UTType.flatRTFD.identifier, UTType.utf8PlainText.identifier])
+                source.hasImage() || source.hasDataTypes([contentType, UTType.flatRTFD.identifier, UTType.utf8PlainText.identifier, UTType.plainText.identifier])
             },
             read: {
-                try decode(custom: source.getData(contentType), rtfd: source.getData(UTType.flatRTFD.identifier), image: { source.getImage()?.data })
-                    ?? source.getString().map { RoomNoteContent(text: $0) }
+                let custom = source.hasDataTypes([contentType]) ? source.getData(contentType) : nil
+                let rtfd = custom == nil && source.hasDataTypes([UTType.flatRTFD.identifier]) ? source.getData(UTType.flatRTFD.identifier) : nil
+                return try decode(
+                    custom: custom,
+                    rtfd: rtfd,
+                    image: { source.hasImage() ? source.getImage()?.data : nil }
+                ) ?? source.getString().map { RoomNoteContent(text: $0) }
             },
             write: { content in
                 try source.setItems(representations(content))

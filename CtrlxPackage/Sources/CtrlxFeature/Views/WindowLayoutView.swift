@@ -145,8 +145,11 @@
         /// Terminal shortcuts remain available when this is false.
         @State private var isKeyboardActive: Bool
 
-        /// Ordered sender shared by keyboard and one-shot toolbar input.
+        /// Ordered sender shared by non-key toolbar actions (voice, phrases, agent commands, custom buttons).
         @State private var externalInputSenders: [String: @MainActor ([TmuxKey], Bool) -> Bool] = [:]
+        /// Dedicated sender for explicit single-key buttons on `TerminalKeyboardBar`.
+        @State private var toolbarKeySenders: [String: @MainActor (TmuxKey, UUID?) -> InteractiveTerminalView.ToolbarKeyResolution?] = [:]
+        @State private var toolbarInputTokens: [String: @MainActor () -> UUID?] = [:]
         @State private var voiceInputContextProviders: [String: TerminalVoiceInputContextProvider] = [:]
         @State private var cursorNavigationCancellations: [String: @MainActor () -> Void] = [:]
         @State private var terminalInputReadiness: [String: @MainActor () -> Bool] = [:]
@@ -796,9 +799,10 @@
                         voiceSession: voiceSession,
                         relayClient: relayClient,
                         clipboardPaste: $clipboardImagePaste,
-                        isEnabled: relayClient.isHostConnected && activePaneId != nil,
+                        isEnabled: relayClient.isHostConnected && activePaneId != nil && activeToolbarInputToken != nil,
+                        activeStreamToken: activeToolbarInputToken,
                         contextProvider: activeVoiceInputContext,
-                        sendKeys: sendVoiceKeys,
+                        sendKey: sendExplicitToolbarKey,
                         phraseContext: activePhraseContext,
                         quickActionPresentation: $quickActionPresentation,
                         customButtonStore: settings.customButtons,
@@ -3488,6 +3492,12 @@
                         onExternalInputSenderChange: { sender in
                             externalInputSenders[pane.paneId] = sender
                         },
+                        onToolbarKeySenderChange: { sender in
+                            toolbarKeySenders[pane.paneId] = sender
+                        },
+                        onToolbarInputTokenChange: { tokenProvider in
+                            toolbarInputTokens[pane.paneId] = tokenProvider
+                        },
                         onTerminalInputReadinessChange: { readiness in
                             terminalInputReadiness[pane.paneId] = readiness
                         },
@@ -3896,17 +3906,34 @@
             await relayClient.send(command, paneId: paneId, inputBinding: inputBinding)
         }
 
-        private func sendVoiceKeys(_ keys: [TmuxKey]) {
-            if keys == [.escape], voiceSession.cancelIfPresented() {
-                return
-            }
-            guard
-                !keys.isEmpty,
-                relayClient.isHostConnected,
-                let activePaneId
-            else { return }
+        private var activeToolbarInputToken: UUID? {
+            activePaneId.flatMap { toolbarInputTokens[$0]?() }
+        }
 
-            enqueueToolbarKeys(keys, paneId: activePaneId)
+        @discardableResult
+        private func sendExplicitToolbarKey(
+            _ key: TmuxKey,
+            expectedTarget: TerminalToolbarKeyTarget? = nil
+        ) -> TerminalToolbarKeySendResult {
+            let currentToken = activeToolbarInputToken
+            let liveTarget = TerminalToolbarKeyTarget(
+                hostID: hostId,
+                paneID: activePaneId,
+                inputBinding: activePaneId.map { relayClient.workspaceInputState.binding(paneID: $0) },
+                streamToken: currentToken
+            )
+            return TerminalToolbarKeyDispatch.send(
+                key,
+                expectedTarget: expectedTarget,
+                isHostConnected: relayClient.isHostConnected,
+                liveTarget: liveTarget,
+                cancelVoiceIfEscape: { voiceSession.cancelIfPresented() },
+                deliver: { key, expectedStreamToken in
+                    guard let activePaneId else { return nil }
+                    return toolbarKeySenders[activePaneId]?(key, expectedStreamToken)
+                },
+                onSentKeys: { terminalInputRevision &+= 1 }
+            )
         }
 
         private func insertVoiceTranscript(_ text: String) -> Bool {

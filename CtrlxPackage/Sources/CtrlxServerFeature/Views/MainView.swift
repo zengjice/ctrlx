@@ -2426,16 +2426,14 @@ public struct MainView: View {
                     HStack(spacing: 8) {
                         RoomColorBar(color: color, width: 3)
                             .frame(height: 22)
-                        if let emoji = room.emoji, !emoji.isEmpty {
-                            RoomEmojiBadge(emoji: emoji)
-                                .font(.callout)
-                                .frame(width: 18)
-                        } else {
-                            Symbols.rectangleStackFill.image
-                                .font(.callout)
-                                .foregroundStyle(color?.swiftUIColor ?? Color.accentColor)
-                                .frame(width: 18)
-                        }
+                        WorkspaceRoomIconView(
+                            roomID: room.id,
+                            emoji: room.emoji,
+                            color: color,
+                            size: 18,
+                            emojiFont: .callout
+                        )
+                        .frame(width: 18, height: 18)
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 5) {
                                 Text(room.name)
@@ -5541,7 +5539,9 @@ public struct MainView: View {
                 isAvailable: true,
                 status: nil,
                 isPinned: room.isPinned,
-                activityTimeLabel: nil
+                activityTimeLabel: nil,
+                emoji: room.emoji,
+                color: room.color
             )
         }
         let layout = crossHostRoomsLayout(localSessions: sortedLocalRooms, now: now)

@@ -50,6 +50,8 @@ struct CtrlxApp: App {
         #if DEBUG
             if CommandLine.arguments.contains("--ui-test-room-tabbar") {
                 IOSTabBarUITestHostView.prepareTestDependencies()
+            } else if CommandLine.arguments.contains("--ui-test-room-notes") {
+                IOSRoomNotesUITestHostView.prepareTestDependencies()
             }
         #endif
     }
@@ -59,6 +61,8 @@ struct CtrlxApp: App {
             #if DEBUG
                 if CommandLine.arguments.contains("--ui-test-room-tabbar") {
                     IOSTabBarUITestHostView()
+                } else if CommandLine.arguments.contains("--ui-test-room-notes") {
+                    IOSRoomNotesUITestHostView()
                 } else {
                     ContentView()
                 }

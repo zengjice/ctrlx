@@ -9,6 +9,71 @@
         static let buttonWidth: CGFloat = 44
     }
 
+    /// Result of attempting to send one explicit single key from `TerminalKeyboardBar`.
+    enum TerminalToolbarKeySendResult: Equatable {
+        /// Key was delivered to the bound target and ordinary auto-repeat may continue.
+        case sentAllowRepeat
+        /// Key consumed or dropped a sticky modifier (A2); stop repeating until release.
+        case sentStopRepeat
+        /// Send was rejected (target changed, disconnected, pane not ready, or voice cancelled);
+        /// stop repeating immediately so recovery cannot replay stale keys (P1-3).
+        case rejected
+    }
+
+    /// Exact target identity captured when a repeating toolbar key press starts (P1-3).
+    struct TerminalToolbarKeyTarget: Equatable {
+        let hostID: String
+        let paneID: String?
+        let inputBinding: ViewerWorkspaceInputBinding?
+        let streamToken: UUID?
+
+        /// Validates that this live target is ready for input and still matches the
+        /// exact target/stream session captured when a repeating press started (P1-3).
+        func canSend(expectedTarget: Self?) -> Bool {
+            guard
+                paneID != nil,
+                let inputBinding,
+                inputBinding != .unavailable,
+                streamToken != nil else {
+                return false
+            }
+            if let expectedTarget {
+                return self == expectedTarget
+            }
+            return true
+        }
+    }
+
+    /// Shared dispatch and target-session guard used by both `WindowLayoutView` and
+    /// standalone `LiveTerminalView` explicit single-key toolbar buttons (P1-3).
+    enum TerminalToolbarKeyDispatch {
+        @MainActor
+        static func send(
+            _ key: TmuxKey,
+            expectedTarget: TerminalToolbarKeyTarget?,
+            isHostConnected: Bool,
+            liveTarget: TerminalToolbarKeyTarget,
+            cancelVoiceIfEscape: () -> Bool,
+            deliver: (TmuxKey, UUID?) -> InteractiveTerminalView.ToolbarKeyResolution?,
+            onSentKeys: () -> Void = { }
+        ) -> TerminalToolbarKeySendResult {
+            if key == .escape, cancelVoiceIfEscape() {
+                return .rejected
+            }
+            guard isHostConnected, liveTarget.canSend(expectedTarget: expectedTarget) else {
+                return .rejected
+            }
+            let expectedToken = expectedTarget?.streamToken ?? liveTarget.streamToken
+            guard let resolution = deliver(key, expectedToken) else {
+                return .rejected
+            }
+            if !resolution.keys.isEmpty {
+                onSentKeys()
+            }
+            return resolution.shouldSuppressRepeat ? .sentStopRepeat : .sentAllowRepeat
+        }
+    }
+
     /// A dedicated terminal-input control that stays outside terminal content.
     struct TerminalKeyboardBar: View {
         @Environment(IOSShareInbox.self) private var shareInbox
@@ -19,8 +84,11 @@
         let relayClient: ViewerRelayClient
         @Binding var clipboardPaste: TerminalImagePasteRequest?
         let isEnabled: Bool
+        let activeStreamToken: UUID?
         var contextProvider: TerminalVoiceInputContextProvider = { nil }
-        let sendKeys: ([TmuxKey]) -> Void
+        /// Sends one explicit single key press, optionally verifying that the active
+        /// target still matches `expectedTarget` captured when a hold began (P1-3).
+        let sendKey: (TmuxKey, TerminalToolbarKeyTarget?) -> TerminalToolbarKeySendResult
         let phraseContext: TerminalPhraseContext
         @Binding var quickActionPresentation: TerminalQuickActionPresentation
         let customButtonStore: TerminalCustomButtonStore
@@ -33,6 +101,17 @@
         /// Editing disables terminal keystrokes, not the panel toggles.
         private var terminalInputEnabled: Bool {
             isEnabled && !quickActionPresentation.suspendsTerminalInput
+        }
+
+        var currentTarget: TerminalToolbarKeyTarget {
+            let paneID = phraseContext.target.paneID
+            let binding = paneID.map { relayClient.workspaceInputState.binding(paneID: $0) }
+            return TerminalToolbarKeyTarget(
+                hostID: phraseContext.target.hostID,
+                paneID: paneID,
+                inputBinding: binding,
+                streamToken: activeStreamToken
+            )
         }
 
         var body: some View {
@@ -126,7 +205,8 @@
                     accessibilityLabel: "Move Left",
                     accessibilityIdentifier: "terminal-left-control",
                     isEnabled: terminalInputEnabled,
-                    sendKeys: sendKeys
+                    target: currentTarget,
+                    sendKey: sendKey
                 )
 
                 RepeatingTerminalKeyButton(
@@ -135,7 +215,8 @@
                     accessibilityLabel: "Move Right",
                     accessibilityIdentifier: "terminal-right-control",
                     isEnabled: terminalInputEnabled,
-                    sendKeys: sendKeys
+                    target: currentTarget,
+                    sendKey: sendKey
                 )
 
                 if agentPluginID != nil {
@@ -158,7 +239,8 @@
                     accessibilityLabel: "Delete",
                     accessibilityIdentifier: "terminal-delete-control",
                     isEnabled: terminalInputEnabled,
-                    sendKeys: sendKeys
+                    target: currentTarget,
+                    sendKey: sendKey
                 )
 
                 Button(action: sendEscape) {
@@ -226,19 +308,156 @@
 
         private func sendReturn() {
             sendFeedbackTrigger &+= 1
-            sendKeys([.enter])
+            _ = sendKey(.enter, nil)
         }
 
         private func sendEscape() {
-            sendKeys([.escape])
+            _ = sendKey(.escape, nil)
         }
 
         private func sendSpace() {
-            sendKeys([.space])
+            _ = sendKey(.space, nil)
         }
 
         private func sendDollar() {
-            sendKeys([.text("$")])
+            _ = sendKey(.text("$"), nil)
+        }
+    }
+
+    /// Coordinates touch-down, cancelled scroll/swipe gestures, discrete taps,
+    /// and target-bound press-and-hold auto-repeat for `TerminalKeyboardBar` keys.
+    ///
+    /// - Touch-down (`pressBegan`) arms a pending hold timer without emitting
+    ///   immediately, so horizontal scroll or vertical swipe gestures that cancel
+    ///   the button never fire an accidental key (P2-4).
+    /// - Short tap (`activateTap` before `initialDelay`) cancels the hold timer
+    ///   and emits exactly 1 key.
+    /// - Confirmed hold (past `initialDelay`) emits press #1 bound to the target
+    ///   captured at press start; `.sentStopRepeat` (A2 Alt consumption) or
+    ///   `.rejected` (P1-3 pane switch / binding change / disconnect) terminates
+    ///   repeat immediately.
+    @MainActor
+    final class TerminalKeyRepeatController {
+        let initialDelay: Duration
+        let repeatInterval: Duration
+        private var repeatTask: Task<Void, Never>?
+        private var isPressActive = false
+        private var suppressCurrentPressTap = false
+        private var lastSuppressedPressEndedAt: ContinuousClock.Instant?
+        private var holdGeneration: UInt64 = 0
+
+        init(
+            initialDelay: Duration = .milliseconds(500),
+            repeatInterval: Duration = .milliseconds(100)
+        ) {
+            self.initialDelay = initialDelay
+            self.repeatInterval = repeatInterval
+        }
+
+        var isRepeating: Bool {
+            repeatTask != nil && repeatTask?.isCancelled == false
+        }
+
+        func pressBegan(send: @escaping @MainActor () -> TerminalToolbarKeySendResult) {
+            cancelPendingHold()
+            isPressActive = true
+            suppressCurrentPressTap = false
+            lastSuppressedPressEndedAt = nil
+            holdGeneration &+= 1
+            let generation = holdGeneration
+
+            let delay = initialDelay
+            let interval = repeatInterval
+            repeatTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled, self.holdGeneration == generation else { return }
+
+                self.suppressCurrentPressTap = true
+                let firstResult = send()
+                guard firstResult == .sentAllowRepeat else {
+                    if self.holdGeneration == generation {
+                        self.repeatTask = nil
+                    }
+                    return
+                }
+
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(for: interval)
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled, self.holdGeneration == generation else { return }
+                    let nextResult = send()
+                    if nextResult != .sentAllowRepeat {
+                        if self.holdGeneration == generation {
+                            self.repeatTask = nil
+                        }
+                        return
+                    }
+                }
+            }
+        }
+
+        func pressEnded() {
+            let shouldSuppressRelease = suppressCurrentPressTap
+            isPressActive = false
+            cancelPendingHold()
+            if shouldSuppressRelease {
+                lastSuppressedPressEndedAt = ContinuousClock.now
+            }
+        }
+
+        /// Stops any active repeat immediately and suppresses the tap release
+        /// of an in-flight touch (e.g. target switch or temporary disable mid-hold).
+        func cancelActivePress() {
+            cancelPendingHold()
+            if isPressActive {
+                suppressCurrentPressTap = true
+            }
+        }
+
+        func reset() {
+            cancelPendingHold()
+            isPressActive = false
+            suppressCurrentPressTap = false
+            lastSuppressedPressEndedAt = nil
+        }
+
+        func activateTap(send: @escaping @MainActor () -> TerminalToolbarKeySendResult) {
+            cancelPendingHold()
+            if suppressCurrentPressTap {
+                let isSameTouchRelease = isPressActive
+                    || lastSuppressedPressEndedAt.map { ContinuousClock.now - $0 < .milliseconds(150) } == true
+                suppressCurrentPressTap = false
+                lastSuppressedPressEndedAt = nil
+                if isSameTouchRelease {
+                    return
+                }
+            }
+            _ = send()
+        }
+
+        private func cancelPendingHold() {
+            holdGeneration &+= 1
+            repeatTask?.cancel()
+            repeatTask = nil
+        }
+    }
+
+    private struct RepeatingCtrlxPillButtonStyle: ButtonStyle {
+        let onPressedChange: (Bool) -> Void
+
+        func makeBody(configuration: Configuration) -> some View {
+            CtrlxPillButtonStyle()
+                .makeBody(configuration: configuration)
+                .onChange(of: configuration.isPressed) { _, pressed in
+                    onPressedChange(pressed)
+                }
         }
     }
 
@@ -248,25 +467,54 @@
         let accessibilityLabel: String
         let accessibilityIdentifier: String
         let isEnabled: Bool
-        let sendKeys: ([TmuxKey]) -> Void
+        let target: TerminalToolbarKeyTarget
+        let sendKey: (TmuxKey, TerminalToolbarKeyTarget?) -> TerminalToolbarKeySendResult
+
+        @State private var repeatController = TerminalKeyRepeatController()
 
         var body: some View {
-            Button(action: sendKey) {
+            Button(action: handleTap) {
                 Text(title)
                     .terminalInputControlStyle()
                     .terminalInputHitTarget()
             }
-            .buttonStyle(.ctrlxPill)
-            .buttonRepeatBehavior(.enabled)
+            .buttonStyle(RepeatingCtrlxPillButtonStyle(onPressedChange: handlePressedChange))
             .disabled(!isEnabled)
             .opacity(isEnabled ? 1 : 0.4)
             .accessibilityLabel(accessibilityLabel)
             .accessibilityHint("Press and hold to repeat")
             .accessibilityIdentifier(accessibilityIdentifier)
+            .onChange(of: isEnabled) { _, enabled in
+                if !enabled {
+                    repeatController.cancelActivePress()
+                }
+            }
+            .onChange(of: target) { _, _ in
+                repeatController.cancelActivePress()
+            }
+            .onDisappear {
+                repeatController.reset()
+            }
         }
 
-        private func sendKey() {
-            sendKeys([key])
+        private func handlePressedChange(_ pressed: Bool) {
+            if pressed {
+                guard isEnabled else { return }
+                let capturedTarget = target
+                repeatController.pressBegan {
+                    sendKey(key, capturedTarget)
+                }
+            } else {
+                repeatController.pressEnded()
+            }
+        }
+
+        private func handleTap() {
+            guard isEnabled else { return }
+            let capturedTarget = target
+            repeatController.activateTap {
+                sendKey(key, capturedTarget)
+            }
         }
     }
 #endif

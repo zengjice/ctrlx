@@ -256,6 +256,8 @@ import SwiftUI
             editor.adjustsFontForContentSizeCategory = true
             editor.textContainerInset = .init(top: 12, left: 10, bottom: 12, right: 10)
             editor.attributedText = RoomNoteRichText.attributed(content)
+            editor.refreshAttachmentState(hasAttachments: !content.images.isEmpty, fittedWidth: nil)
+            context.coordinator.lastSyncedContent = content
             editor.typingAttributes = RoomNoteRichText.textAttributes
             editor.delegate = context.coordinator
             editor.updateEditable(isEnabled)
@@ -271,8 +273,14 @@ import SwiftUI
         func updateUIView(_ editor: AgentNoteNativeTextView, context: Context) {
             context.coordinator.parent = self
             editor.updateEditable(isEnabled)
-            if (try? RoomNoteRichText.content(editor.attributedText)) != content, editor.markedTextRange == nil {
-                editor.attributedText = RoomNoteRichText.attributed(content, width: editor.imageWidth)
+            if context.coordinator.lastSyncedContent != content, editor.markedTextRange == nil {
+                if (try? RoomNoteRichText.content(editor.attributedText)) != content {
+                    let hasWidth = editor.bounds.width > 0
+                    let width = hasWidth ? editor.imageWidth : 600
+                    editor.attributedText = RoomNoteRichText.attributed(content, width: width)
+                    editor.refreshAttachmentState(hasAttachments: !content.images.isEmpty, fittedWidth: hasWidth ? width : nil)
+                }
+                context.coordinator.lastSyncedContent = content
             }
             editor.supportsImages = supportsImages
             editor.onError = onError
@@ -289,8 +297,10 @@ import SwiftUI
 
         final class Coordinator: NSObject, UITextViewDelegate {
             var parent: AgentNoteTextEditor
+            var lastSyncedContent: RoomNoteContent
             init(_ parent: AgentNoteTextEditor) {
                 self.parent = parent
+                self.lastSyncedContent = parent.content
             }
 
             func textView(_ textView: UITextView, shouldChangeTextIn _: NSRange, replacementText _: String) -> Bool {
@@ -299,26 +309,142 @@ import SwiftUI
             }
 
             func textViewDidChange(_ editor: UITextView) {
-                do { parent.content = try RoomNoteRichText.content(editor.attributedText) }
-                catch {
-                    editor.attributedText = RoomNoteRichText.attributed(parent.content)
+                do {
+                    let parsed = try RoomNoteRichText.content(editor.attributedText)
+                    lastSyncedContent = parsed
+                    if let native = editor as? AgentNoteNativeTextView {
+                        native.syncAttachmentsAfterEdit(hasAttachments: !parsed.images.isEmpty)
+                    }
+                    parent.content = parsed
+                } catch {
+                    let native = editor as? AgentNoteNativeTextView
+                    let hasWidth = (native?.bounds.width ?? 0) > 0
+                    let width = hasWidth ? (native?.imageWidth ?? 600) : 600
+                    editor.attributedText = RoomNoteRichText.attributed(parent.content, width: width)
+                    native?.refreshAttachmentState(hasAttachments: !parent.content.images.isEmpty, fittedWidth: hasWidth ? width : nil)
+                    lastSyncedContent = parent.content
                     parent.onError(error.localizedDescription)
                 }
             }
         }
     }
 
-    final class AgentNoteNativeTextView: UITextView {
+    final class AgentNoteNativeTextView: UITextView, UIGestureRecognizerDelegate {
         @Dependency(RoomNoteClipboardClient.self) private var clipboard
         var selectOnFocus = false
         var supportsImages = true
         var onError: ((String) -> Void)?
         var onCopyNote: (() -> Void)?
         private(set) var requestedEditable = true
+        private(set) var suppressesSoftwareKeyboard = false
+        private(set) var attachmentResizePassCount = 0
+        private(set) var maxObservedLayoutDepth = 0
+        private var activeLayoutDepth = 0
+        private var hasAttachments = false
+        private var lastAttachmentLayoutWidth: CGFloat?
+        private var suppressedKeyboardInputView: UIView?
         private var focusTask: Task<Void, Never>?
         private var editabilityTask: Task<Void, Never>?
+        private lazy var keyboardRevealTapRecognizer: UITapGestureRecognizer = {
+            let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleTapToRevealKeyboard(_:)))
+            recognizer.cancelsTouchesInView = false
+            recognizer.delaysTouchesBegan = false
+            recognizer.delaysTouchesEnded = false
+            recognizer.delegate = self
+            recognizer.isEnabled = false
+            return recognizer
+        }()
+
+        override init(frame: CGRect, textContainer: NSTextContainer?) {
+            super.init(frame: frame, textContainer: textContainer)
+            addGestureRecognizer(keyboardRevealTapRecognizer)
+        }
+
+        @available(*, unavailable)
+        required init?(coder _: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override var attributedText: NSAttributedString! {
+            didSet {
+                hasAttachments = textStorage.containsAttachments(in: NSRange(location: 0, length: textStorage.length))
+                lastAttachmentLayoutWidth = nil
+            }
+        }
+
         var imageWidth: CGFloat {
             max(1, bounds.width - textContainerInset.left - textContainerInset.right - textContainer.lineFragmentPadding * 2)
+        }
+
+        func refreshAttachmentState(hasAttachments: Bool, fittedWidth: CGFloat?) {
+            self.hasAttachments = hasAttachments
+            lastAttachmentLayoutWidth = hasAttachments ? fittedWidth : nil
+        }
+
+        func syncAttachmentsAfterEdit(hasAttachments: Bool) {
+            self.hasAttachments = hasAttachments
+            if !hasAttachments {
+                lastAttachmentLayoutWidth = nil
+            } else if bounds.width <= 0 {
+                lastAttachmentLayoutWidth = nil
+            }
+        }
+
+        func revealSoftwareKeyboard() {
+            let hasSuppressedView = suppressedKeyboardInputView != nil && inputView === suppressedKeyboardInputView
+            guard suppressesSoftwareKeyboard || hasSuppressedView else { return }
+            suppressesSoftwareKeyboard = false
+            keyboardRevealTapRecognizer.isEnabled = false
+            if hasSuppressedView {
+                inputView = nil
+                if isFirstResponder {
+                    reloadInputViews()
+                }
+            }
+        }
+
+        private func suppressSoftwareKeyboardForInitialSelection() {
+            let emptyInputView = suppressedKeyboardInputView ?? UIView(frame: .zero)
+            suppressedKeyboardInputView = emptyInputView
+            suppressesSoftwareKeyboard = true
+            inputView = emptyInputView
+            keyboardRevealTapRecognizer.isEnabled = true
+        }
+
+        private func clearSuppressedSoftwareKeyboardWithoutReload() {
+            suppressesSoftwareKeyboard = false
+            keyboardRevealTapRecognizer.isEnabled = false
+            if let suppressedKeyboardInputView, inputView === suppressedKeyboardInputView {
+                inputView = nil
+            }
+        }
+
+        @objc
+        private func handleTapToRevealKeyboard(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended, suppressesSoftwareKeyboard, requestedEditable, isEditable else { return }
+            let point = recognizer.location(in: self)
+            if
+                selectedRange == NSRange(location: 0, length: attributedText.length),
+                let position = closestPosition(to: point) {
+                let offset = offset(from: beginningOfDocument, to: position)
+                selectedRange = NSRange(location: offset, length: 0)
+            }
+            revealSoftwareKeyboard()
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer
+        ) -> Bool {
+            gestureRecognizer === keyboardRevealTapRecognizer
+        }
+
+        override func resignFirstResponder() -> Bool {
+            let accepted = super.resignFirstResponder()
+            if accepted {
+                clearSuppressedSoftwareKeyboardWithoutReload()
+            }
+            return accepted
         }
 
         func updateEditable(_ editable: Bool) {
@@ -424,7 +550,10 @@ import SwiftUI
         private func replace(_ content: RoomNoteContent, range: NSRange, selection: NSRange? = nil) throws {
             let previous = try RoomNoteRichText.content(attributedText.attributedSubstring(from: range))
             let oldSelection = selectedRange
-            let value = RoomNoteRichText.attributed(content, width: imageWidth)
+            let hadAttachments = hasAttachments
+            let hasWidth = bounds.width > 0
+            let width = hasWidth ? imageWidth : 600
+            let value = RoomNoteRichText.attributed(content, width: width)
             let inserted = NSRange(location: range.location, length: value.length)
             undoManager?.registerUndo(withTarget: self) { editor in
                 MainActor.assumeIsolated {
@@ -433,6 +562,12 @@ import SwiftUI
                 }
             }
             textStorage.replaceCharacters(in: range, with: value)
+            let containsAttachments = textStorage.containsAttachments(in: NSRange(location: 0, length: textStorage.length))
+            let existingFitted = !hadAttachments || lastAttachmentLayoutWidth.map { abs($0 - width) < 1 } == true
+            refreshAttachmentState(
+                hasAttachments: containsAttachments,
+                fittedWidth: hasWidth && existingFitted ? width : nil
+            )
             selectedRange = selection ?? .init(location: inserted.location + inserted.length, length: 0)
             typingAttributes = RoomNoteRichText.textAttributes
             delegate?.textViewDidChange?(self)
@@ -452,9 +587,71 @@ import SwiftUI
         }
 
         override func layoutSubviews() {
+            activeLayoutDepth += 1
+            maxObservedLayoutDepth = max(maxObservedLayoutDepth, activeLayoutDepth)
+            defer { activeLayoutDepth -= 1 }
             super.layoutSubviews()
-            if RoomNoteRichText.resizeAttachments(textStorage, width: imageWidth) {
-                layoutManager.invalidateLayout(forCharacterRange: .init(location: 0, length: textStorage.length), actualCharacterRange: nil)
+            guard hasAttachments, bounds.width > 0 else { return }
+            let width = imageWidth
+            if let lastWidth = lastAttachmentLayoutWidth, abs(width - lastWidth) < 1 {
+                return
+            }
+            lastAttachmentLayoutWidth = width
+            attachmentResizePassCount += 1
+            if RoomNoteRichText.resizeAttachments(textStorage, width: width) {
+                invalidateAttachmentLayout()
+            }
+        }
+
+        private func invalidateAttachmentLayout() {
+            if let textLayoutManager {
+                textLayoutManager.invalidateLayout(for: textLayoutManager.documentRange)
+            } else {
+                layoutManager.invalidateLayout(
+                    forCharacterRange: .init(location: 0, length: textStorage.length),
+                    actualCharacterRange: nil
+                )
+            }
+        }
+
+        override func scrollRangeToVisible(_ range: NSRange) {
+            guard
+                hasAttachments,
+                !suppressesSoftwareKeyboard,
+                activeLayoutDepth == 0,
+                bounds.width > 0,
+                let textLayoutManager,
+                let contentManager = textLayoutManager.textContentManager
+            else {
+                super.scrollRangeToVisible(range)
+                return
+            }
+            let targetEndOffset = min(max(0, range.location + range.length), textStorage.length)
+            if
+                let endLocation = contentManager.location(
+                    contentManager.documentRange.location,
+                    offsetBy: targetEndOffset
+                ),
+                let prefixRange = NSTextRange(location: contentManager.documentRange.location, end: endLocation) {
+                textLayoutManager.ensureLayout(for: prefixRange)
+                layoutIfNeeded()
+            }
+            super.scrollRangeToVisible(range)
+            if
+                bounds.height > 0,
+                range.length == 0,
+                let targetPosition = position(from: beginningOfDocument, offset: targetEndOffset),
+                !caretRect(for: targetPosition).intersects(bounds) {
+                layoutIfNeeded()
+                super.scrollRangeToVisible(range)
+            }
+        }
+
+        private func scrollToTopIfNotInteracting() {
+            guard !isDragging, !isTracking, !isDecelerating else { return }
+            let top = CGPoint(x: -adjustedContentInset.left, y: -adjustedContentInset.top)
+            if abs(contentOffset.y - top.y) > 0.5 || abs(contentOffset.x - top.x) > 0.5 {
+                setContentOffset(top, animated: false)
             }
         }
 
@@ -467,10 +664,17 @@ import SwiftUI
                 await Task.yield()
                 guard !Task.isCancelled, let self, window != nil, requestedEditable, isEditable else { return }
                 focusTask = nil
-                becomeFirstResponder()
-                if selectOnFocus {
+                if selectOnFocus, attributedText.length > 0 {
+                    suppressSoftwareKeyboardForInitialSelection()
+                    becomeFirstResponder()
                     selectAll(nil)
+                    scrollToTopIfNotInteracting()
+                    await Task.yield()
+                    guard !Task.isCancelled, window != nil, suppressesSoftwareKeyboard else { return }
+                    scrollToTopIfNotInteracting()
                 } else {
+                    revealSoftwareKeyboard()
+                    becomeFirstResponder()
                     selectedRange = .init(location: attributedText.length, length: 0)
                 }
             }

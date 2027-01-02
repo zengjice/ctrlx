@@ -40,6 +40,7 @@ enum TerminalCursorTapNavigation {
 
 #if os(iOS)
     import CtrlxCommon
+    import CtrlxCore
     import CtrlxNetworking
     import Dependencies
     import OSLog
@@ -238,6 +239,11 @@ enum TerminalCursorTapNavigation {
         /// Callback invoked when the terminal title changes (via OSC 0 or OSC 2 escape sequences).
         var onTitleChange: (@MainActor (String) -> Void)?
 
+        /// Optional live stream-session token provider wired by `TerminalStreamContainerView`.
+        /// When set, accessory key sends and auto-repeat require an active matching token so
+        /// atomic resets or stream reconnects abort stale holds immediately (P1-3).
+        var inputSessionTokenProvider: (@MainActor () -> UUID?)?
+
         /// Controls whether the terminal can accept keyboard input.
         /// When false, tapping the terminal won't show the keyboard.
         /// Use `updateInput(isEnabled:keyboardRequested:)` to control this.
@@ -283,6 +289,8 @@ enum TerminalCursorTapNavigation {
         }()
 
         private(set) var keyboardRequested = false
+        private var inputViewBeforeExtendedKeyboard: UIView?
+        private var hasSavedInputViewBeforeExtendedKeyboard = false
         private var cursorNavigation = TerminalCursorNavigation()
         private var isSendingCursorNavigation = false
         private var isForwardingProxyInput = false
@@ -290,27 +298,53 @@ enum TerminalCursorTapNavigation {
         /// halves of a click in one raw batch, never in the text-key converter.
         private var mouseTapBytes: Data?
 
+        struct ToolbarKeyResolution: Equatable {
+            let keys: [TmuxKey]
+            let didConsumeModifier: Bool
+            let shouldSuppressRepeat: Bool
+        }
+
+        var ctrlxAccessory: CtrlxTerminalAccessory? {
+            inputAccessoryView as? CtrlxTerminalAccessory
+        }
+
+        var activeModifierState: TerminalModifierState {
+            TerminalModifierState(
+                control: (ctrlxAccessory?.controlModifier ?? false) || controlModifier,
+                alt: (ctrlxAccessory?.altModifier ?? false) || metaModifier
+            )
+        }
+
         /// UIKit keyboard/IME state belongs to a native shadow editor. The
         /// terminal remains the renderer and byte encoder; the editor retains
         /// the context third-party keyboards expect and forwards only its delta.
         private lazy var inputProxy: TerminalInputProxyView = {
             let proxy = TerminalInputProxyView(frame: .zero)
+            proxy.onInterceptModifiedText = { [weak self] text in
+                self?.handleModifiedText(text) ?? false
+            }
+            proxy.onInterceptModifiedDeleteBackward = { [weak self] in
+                self?.handleModifiedDeleteBackward() ?? false
+            }
+            proxy.onClearModifiersForCommittedEdit = { [weak self] in
+                self?.clearModifiersState()
+            }
             proxy.onInsertText = { [weak self] text in
-                guard let self else { return }
-                forwardProxyInput { insertText(text) }
+                self?.insertCommittedProxyText(text)
             }
             proxy.onDeleteBackward = { [weak self] in
-                guard let self else { return }
-                forwardProxyInput { deleteBackward() }
+                self?.deleteCommittedProxyBackward()
             }
             proxy.onMoveCursor = { [weak self] steps in
                 guard let self, steps != 0 else { return }
                 forwardProxyInput {
+                    clearModifiersState()
                     onInput?(Array(repeating: steps < 0 ? .left : .right, count: abs(steps)))
                 }
             }
             proxy.onFocusChange = { [weak self] focused in
                 if !focused {
+                    self?.resetAccessoryInteractiveState()
                     self?.cancelCursorNavigation()
                     self?.cancelMouseScroll()
                     self?.cancelQuestionCheck()
@@ -322,6 +356,7 @@ enum TerminalCursorTapNavigation {
                 self?.updateInputCursor()
             }
             proxy.onCompositionStart = { [weak self] in
+                self?.clearModifiersState()
                 self?.onCompositionStart?()
                 self?.cancelCursorNavigation()
                 self?.cancelMouseScroll()
@@ -352,6 +387,7 @@ enum TerminalCursorTapNavigation {
         var isSceneActive = true {
             didSet {
                 if !isSceneActive {
+                    resetAccessoryInteractiveState()
                     cancelMouseScroll()
                 }
             }
@@ -432,15 +468,16 @@ enum TerminalCursorTapNavigation {
             // CtrlX owns single-tap mouse reporting and scrolling below. Default
             // multi-taps to local selection; the pane's More menu can opt in to mouse events.
             allowMouseReporting = false
-            if let accessory = inputAccessoryView as? TerminalAccessory {
-                accessory.configuration = .init(
-                    showsHorizontalArrows: false,
-                    showsFunctionKeys: false,
-                    buttonHeight: TerminalInputControlMetrics.buttonHeight,
-                    showsEscapeKey: false,
-                    showsTouchToggle: false
-                )
-            }
+            inputAccessoryView = CtrlxTerminalAccessory(
+                frame: CGRect(
+                    x: 0,
+                    y: 0,
+                    width: max(frame.width, 320),
+                    height: TerminalInputControlMetrics.buttonHeight + CtrlxTerminalAccessory.verticalPadding * 2
+                ),
+                buttonHeight: TerminalInputControlMetrics.buttonHeight,
+                terminalView: self
+            )
             // Always render cursor as filled on iOS since the user is typically viewing
             // the remote terminal, not typing. The hollow/filled distinction is less useful
             // here — cursor visibility (DECTCEM ?25l/?25h) handles show/hide instead.
@@ -462,12 +499,237 @@ enum TerminalCursorTapNavigation {
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window == nil {
+                resetAccessoryInteractiveState()
                 cancelCursorNavigation()
                 cancelMouseScroll()
                 cancelQuestionCheck()
             }
             inputFocusUpdates.setAttached(window != nil)
             updateInputCursor()
+        }
+
+        override func insertText(_ text: String) {
+            if handleModifiedText(text) {
+                return
+            }
+            super.insertText(text)
+        }
+
+        override func deleteBackward() {
+            if handleModifiedDeleteBackward() {
+                return
+            }
+            super.deleteBackward()
+        }
+
+        /// Forwards committed shadow-editor deltas (`replace(_:withText:)`, IME commit,
+        /// post-interception anchor backspace) as plain terminal edits without re-running
+        /// sticky modifier encoding (P1-1).
+        private func insertCommittedProxyText(_ text: String) {
+            forwardProxyInput {
+                clearModifiersState()
+                super.insertText(text)
+            }
+        }
+
+        private func deleteCommittedProxyBackward() {
+            forwardProxyInput {
+                super.deleteBackward()
+            }
+        }
+
+        func clearModifiersState() {
+            ctrlxAccessory?.clearModifiers()
+            if controlModifier {
+                controlModifier = false
+            }
+            if metaModifier {
+                metaModifier = false
+            }
+        }
+
+        func resetAccessoryInteractiveState() {
+            ctrlxAccessory?.resetInteractiveState()
+            if controlModifier {
+                controlModifier = false
+            }
+            if metaModifier {
+                metaModifier = false
+            }
+        }
+
+        private func clearExtendedKeyboardState() {
+            inputViewBeforeExtendedKeyboard = nil
+            hasSavedInputViewBeforeExtendedKeyboard = false
+            ctrlxAccessory?.isExtendedKeyboardActive = false
+        }
+
+        func toggleExtendedKeyboard() {
+            if inputView is CtrlxTerminalKeyboardView {
+                inputView = hasSavedInputViewBeforeExtendedKeyboard
+                    ? inputViewBeforeExtendedKeyboard
+                    : (keyboardRequested ? nil : hiddenKeyboardView)
+                clearExtendedKeyboardState()
+            } else {
+                inputViewBeforeExtendedKeyboard = inputView
+                hasSavedInputViewBeforeExtendedKeyboard = true
+                let containerBounds = window?.bounds ?? bounds
+                let width = max(containerBounds.width, 320)
+                let height = max(containerBounds.height / 5, CtrlxTerminalKeyboardView.minimumHeight)
+                inputView = CtrlxTerminalKeyboardView(
+                    frame: CGRect(x: 0, y: 0, width: width, height: height),
+                    terminalView: self
+                )
+                ctrlxAccessory?.isExtendedKeyboardActive = true
+            }
+            UIView.performWithoutAnimation {
+                reloadInputViews()
+            }
+        }
+
+        /// Resolves an explicit single-key press from `TerminalKeyboardBar` or
+        /// `CtrlxTerminalAccessory` against active sticky `Alt` / `Ctrl+Alt` modifiers.
+        /// When `Alt` is inactive (`Ctrl`-only or unmodified), toolbar and accessory
+        /// keys preserve their original unmodified behavior (P2-3).
+        func resolveExplicitToolbarKey(_ key: TmuxKey) -> ToolbarKeyResolution {
+            let modifiers = activeModifierState
+            guard modifiers.alt else {
+                return ToolbarKeyResolution(keys: [key], didConsumeModifier: false, shouldSuppressRepeat: false)
+            }
+            let outcome = TerminalModifierKeyEncoder.encodeSpecialKey(
+                key,
+                modifiers: modifiers,
+                backspaceSendsControlH: backspaceSendsControlH
+            )
+            switch outcome {
+            case let .passthrough(clearModifiers):
+                if clearModifiers {
+                    clearModifiersState()
+                }
+                return ToolbarKeyResolution(keys: [key], didConsumeModifier: clearModifiers, shouldSuppressRepeat: true)
+            case let .send(keys, clearModifiers):
+                if clearModifiers {
+                    clearModifiersState()
+                }
+                return ToolbarKeyResolution(keys: keys, didConsumeModifier: clearModifiers, shouldSuppressRepeat: true)
+            case .dropAndClear:
+                clearModifiersState()
+                return ToolbarKeyResolution(keys: [], didConsumeModifier: true, shouldSuppressRepeat: true)
+            }
+        }
+
+        func currentInputSessionToken() -> UUID? {
+            inputSessionTokenProvider?()
+        }
+
+        func canSendAccessoryInput(expectedSessionToken: UUID?) -> Bool {
+            guard inputEnabled else { return false }
+            guard let provider = inputSessionTokenProvider else { return true }
+            guard let liveToken = provider() else { return false }
+            if let expectedSessionToken {
+                return liveToken == expectedSessionToken
+            }
+            return true
+        }
+
+        /// Sends an explicit key from `CtrlxTerminalAccessory` (or a symbol key
+        /// on `CtrlxTerminalKeyboardView`). Returns `true` when hold-to-repeat
+        /// should stop until release (A2, P1-3).
+        @discardableResult
+        func sendAccessoryKey(_ key: TmuxKey, expectedSessionToken: UUID? = nil) -> Bool {
+            guard inputEnabled else {
+                resetAccessoryInteractiveState()
+                return true
+            }
+            guard canSendAccessoryInput(expectedSessionToken: expectedSessionToken) else {
+                ctrlxAccessory?.cancelRepeat()
+                return true
+            }
+            let resolution = resolveExplicitToolbarKey(key)
+            if !resolution.keys.isEmpty {
+                prepareForExternalInput()
+                cancelCursorNavigation()
+                onInput?(resolution.keys)
+            }
+            return resolution.shouldSuppressRepeat
+        }
+
+        /// Sends complete extended sequences (Shift chords, F1–F10, Insert,
+        /// Home/End/PgUp/PgDn/Delete) directly without byte re-parsing and
+        /// without consuming or clearing pending sticky modifiers.
+        func sendExtendedKeyboardKeys(_ keys: [TmuxKey]) {
+            guard canSendAccessoryInput(expectedSessionToken: nil), !keys.isEmpty else { return }
+            prepareForExternalInput()
+            cancelCursorNavigation()
+            onInput?(keys)
+        }
+
+        @discardableResult
+        private func handleModifiedText(_ text: String) -> Bool {
+            let modifiers = activeModifierState
+            guard modifiers.isActive else { return false }
+            guard inputEnabled else {
+                clearModifiersState()
+                return true
+            }
+            let outcome = TerminalModifierKeyEncoder.encodeText(
+                text,
+                modifiers: modifiers,
+                backspaceSendsControlH: backspaceSendsControlH
+            )
+            switch outcome {
+            case let .passthrough(clearModifiers):
+                if clearModifiers {
+                    clearModifiersState()
+                }
+                return false
+            case let .send(keys, clearModifiers):
+                if clearModifiers {
+                    clearModifiersState()
+                }
+                guard !keys.isEmpty else { return true }
+                prepareForExternalInput()
+                cancelCursorNavigation()
+                onInput?(keys)
+                return true
+            case .dropAndClear:
+                clearModifiersState()
+                return true
+            }
+        }
+
+        @discardableResult
+        private func handleModifiedDeleteBackward() -> Bool {
+            let modifiers = activeModifierState
+            guard modifiers.isActive else { return false }
+            guard inputEnabled else {
+                clearModifiersState()
+                return true
+            }
+            let outcome = TerminalModifierKeyEncoder.encodeSpecialKey(
+                .backspace,
+                modifiers: modifiers,
+                backspaceSendsControlH: backspaceSendsControlH
+            )
+            switch outcome {
+            case let .passthrough(clearModifiers):
+                if clearModifiers {
+                    clearModifiersState()
+                }
+                return false
+            case let .send(keys, clearModifiers):
+                if clearModifiers {
+                    clearModifiersState()
+                }
+                guard !keys.isEmpty else { return true }
+                prepareForExternalInput()
+                cancelCursorNavigation()
+                onInput?(keys)
+                return true
+            case .dropAndClear:
+                clearModifiersState()
+                return true
+            }
         }
 
         /// SwiftTerm's accessory toggles its custom input view through the
@@ -511,6 +773,7 @@ enum TerminalCursorTapNavigation {
         }
 
         func resetTerminal() {
+            ctrlxAccessory?.cancelRepeat()
             _ = selectionOutput.take()
             clearSelection()
             restoreTerminalCursor()
@@ -594,6 +857,7 @@ enum TerminalCursorTapNavigation {
             // Stop accepting input immediately, but never synchronously mutate
             // UIKit's responder chain from make/updateUIView or mounting.
             if !isEnabled {
+                resetAccessoryInteractiveState()
                 cancelCursorNavigation()
                 cancelMouseScroll()
                 cancelQuestionCheck()
@@ -610,6 +874,8 @@ enum TerminalCursorTapNavigation {
         func invalidateInput() {
             _ = selectionOutput.take()
             clearSelection()
+            resetAccessoryInteractiveState()
+            clearExtendedKeyboardState()
             cancelCursorNavigation()
             cancelMouseScroll()
             questionExpansion.invalidate()
@@ -631,15 +897,30 @@ enum TerminalCursorTapNavigation {
             }
             guard let window, inputProxy.window === window else { return false }
             guard state.inputEnabled else {
+                resetAccessoryInteractiveState()
+                clearExtendedKeyboardState()
                 return !inputProxy.isFirstResponder || inputProxy.resignFirstResponder()
             }
 
             let keyboardRequestChanged = keyboardRequested != state.keyboardRequested
             keyboardRequested = state.keyboardRequested
-            inputView = state.keyboardRequested ? nil : hiddenKeyboardView
+            let targetBaseInputView: UIView? = state.keyboardRequested ? nil : hiddenKeyboardView
+            let isShowingExtendedKeyboard = inputView is CtrlxTerminalKeyboardView
+            var inputViewChanged = false
+
+            if !inputProxy.isFirstResponder || keyboardRequestChanged {
+                if inputView !== targetBaseInputView {
+                    inputView = targetBaseInputView
+                    inputViewChanged = true
+                }
+                clearExtendedKeyboardState()
+            } else if !isShowingExtendedKeyboard, inputView !== targetBaseInputView {
+                inputView = targetBaseInputView
+                inputViewChanged = true
+            }
 
             if inputProxy.isFirstResponder {
-                if keyboardRequestChanged {
+                if keyboardRequestChanged || inputViewChanged {
                     inputProxy.reloadInputViews()
                 }
                 scheduleQuestionCheck()
@@ -1208,6 +1489,7 @@ enum TerminalCursorTapNavigation {
 
         override func paste(_ sender: Any?) {
             guard inputEnabled else { return }
+            clearModifiersState()
             do {
                 if let note = try clipboard.imageNoteContent(), let onPasteNote {
                     prepareForExternalInput()

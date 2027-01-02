@@ -77,6 +77,12 @@ struct TerminalInputCursorSynchronizer {
         private static let anchorLength = (anchor as NSString).length
         private static let debugEnabled = ProcessInfo.processInfo.environment["CTRLX_TEXT_INPUT_DEBUG"] == "1"
 
+        var onInterceptModifiedText: ((String) -> Bool)?
+        var onInterceptModifiedDeleteBackward: (() -> Bool)?
+        /// Invoked before forwarding committed shadow-editor deltas (`replace(_:withText:)`,
+        /// IME commits/exits, delegate diffs) so pending sticky modifiers are cleared without
+        /// clearing `Ctrl` on direct single-key software-keyboard backspace (P1-1, P2-3).
+        var onClearModifiersForCommittedEdit: (() -> Void)?
         var onInsertText: ((String) -> Void)?
         var onDeleteBackward: (() -> Void)?
         var onMoveCursor: ((Int) -> Void)?
@@ -173,19 +179,34 @@ struct TerminalInputCursorSynchronizer {
         }
 
         func textViewDidChange(_: UITextView) {
-            synchronizeCommittedDocument()
+            synchronizeCommittedDocument(clearModifiers: true)
         }
 
         override func insertText(_ text: String) {
-            performNativeEdit { super.insertText(text) }
+            if markedTextRange == nil, onInterceptModifiedText?(text) == true {
+                return
+            }
+            performNativeEdit(clearModifiers: true) { super.insertText(text) }
         }
 
         override func deleteBackward() {
-            performNativeEdit { super.deleteBackward() }
+            let wasComposing = markedTextRange != nil
+            if !wasComposing, onInterceptModifiedDeleteBackward?() == true {
+                return
+            }
+            // When the caret sits at the invisible anchor boundary with no selection
+            // and no IME composition, forward backspace directly so empty-shadow resets
+            // (e.g. after consuming an Alt chord) never drop a backspace if UITextView
+            // skips `shouldChangeTextIn` and mutates storage directly.
+            if !wasComposing, selectedRange.length == 0, selectedRange.location <= Self.anchorLength {
+                onDeleteBackward?()
+                return
+            }
+            performNativeEdit(clearModifiers: wasComposing) { super.deleteBackward() }
         }
 
         override func replace(_ range: UITextRange, withText text: String) {
-            performNativeEdit { super.replace(range, withText: text) }
+            performNativeEdit(clearModifiers: true) { super.replace(range, withText: text) }
         }
 
         override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
@@ -194,18 +215,18 @@ struct TerminalInputCursorSynchronizer {
             if markedText != nil {
                 onCompositionStart?()
             }
-            performNativeEdit { super.setMarkedText(markedText, selectedRange: selectedRange) }
+            performNativeEdit(clearModifiers: true) { super.setMarkedText(markedText, selectedRange: selectedRange) }
         }
 
         override func unmarkText() {
-            performNativeEdit { super.unmarkText() }
+            performNativeEdit(clearModifiers: true) { super.unmarkText() }
         }
 
-        private func performNativeEdit(_ edit: () -> Void) {
+        private func performNativeEdit(clearModifiers: Bool, _ edit: () -> Void) {
             nativeEditDepth += 1
             edit()
             nativeEditDepth -= 1
-            synchronizeCommittedDocument()
+            synchronizeCommittedDocument(clearModifiers: clearModifiers)
         }
 
         /// An explicit remote edit/navigation establishes a new insertion point.
@@ -222,10 +243,10 @@ struct TerminalInputCursorSynchronizer {
             // Committing marked text can change only the selection/marked state,
             // not the underlying characters. Observe both delegate callbacks so
             // an IME candidate is forwarded exactly when it becomes committed.
-            synchronizeCommittedDocument()
+            synchronizeCommittedDocument(clearModifiers: true)
         }
 
-        private func synchronizeCommittedDocument() {
+        private func synchronizeCommittedDocument(clearModifiers: Bool) {
             guard !isApplyingInternalEdit, nativeEditDepth == 0 else { return }
             restoreAnchorIfNeeded()
 
@@ -255,6 +276,14 @@ struct TerminalInputCursorSynchronizer {
                 "document utf16=\(committedText.utf16.count) " +
                     "delete=\(delta.deletionCount) insert=\(delta.insertion.debugDescription)"
             )
+
+            let hasCommittedEdit = delta.movementBeforeEdit != 0
+                || delta.deletionCount > 0
+                || !delta.insertion.isEmpty
+                || delta.movementAfterEdit != 0
+            if clearModifiers, hasCommittedEdit {
+                onClearModifiersForCommittedEdit?()
+            }
 
             if delta.movementBeforeEdit != 0 {
                 onMoveCursor?(delta.movementBeforeEdit)
@@ -287,6 +316,9 @@ struct TerminalInputCursorSynchronizer {
             // older remote text to its left. Backspace must reach that remote
             // prefix without removing the anchor or rewriting the local suffix.
             if text.isEmpty, range.length == Self.anchorLength, selectedRange.length == 0 {
+                if onInterceptModifiedDeleteBackward?() == true {
+                    return false
+                }
                 onDeleteBackward?()
             }
             return false

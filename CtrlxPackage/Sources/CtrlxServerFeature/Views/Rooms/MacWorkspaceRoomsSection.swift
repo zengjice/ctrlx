@@ -684,17 +684,14 @@
                 RoomColorBar(color: color)
                     .frame(height: 28)
 
-                Group {
-                    if let emoji = room.emoji, !emoji.isEmpty {
-                        RoomEmojiBadge(emoji: emoji)
-                            .font(.system(size: 15))
-                    } else {
-                        Symbols.rectangleStackFill.image
-                            .font(.system(size: 14))
-                            .foregroundStyle(color?.swiftUIColor ?? (isSelected ? Color.accentColor : Color.secondary))
-                    }
-                }
-                .frame(width: 20)
+                WorkspaceRoomIconView(
+                    roomID: room.id,
+                    emoji: room.emoji,
+                    color: color,
+                    size: 20,
+                    emojiFont: .system(size: 15)
+                )
+                .frame(width: 20, height: 20)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {

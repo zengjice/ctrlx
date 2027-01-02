@@ -63,7 +63,7 @@
                 )
 
                 // Expanding and re-collapsing the software keyboard keeps the tab bar hidden
-                // and preserves the transparent hiddenKeyboardView + TerminalAccessory.
+                // and preserves the transparent hiddenKeyboardView + CtrlxTerminalAccessory.
                 uxTerminal.updateInput(isEnabled: true, keyboardRequested: true)
                 try await waitUntil("Software keyboard expanded", in: window) {
                     uxTerminal.keyboardRequested && uxTerminal.inputView == nil
@@ -79,7 +79,7 @@
                     uxTerminal.inputEnabled
                         && !uxTerminal.keyboardRequested
                         && uxTerminal.inputView?.backgroundColor == .clear
-                        && uxTerminal.inputAccessoryView is TerminalAccessory
+                        && uxTerminal.inputAccessoryView is CtrlxTerminalAccessory
                 }
                 assertTabBarHiddenAndNotHittable(
                     tabBarController,
@@ -438,7 +438,7 @@
                 let hasShortcutAccessory = terminal.inputEnabled
                     && !terminal.keyboardRequested
                     && terminal.inputView?.backgroundColor == .clear
-                    && terminal.inputAccessoryView is TerminalAccessory
+                    && terminal.inputAccessoryView is CtrlxTerminalAccessory
                     && self.hasTerminalInputProxyFirstResponder(in: window)
                 // When running inside a windowed app host, also verify UIKit attached
                 // `inputAccessoryView` to the keyboard window.

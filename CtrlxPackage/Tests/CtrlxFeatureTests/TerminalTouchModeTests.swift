@@ -9,18 +9,15 @@
     @MainActor
     @Suite("Terminal touch mode", .serialized)
     struct TerminalTouchModeTests {
-        @Test("The compact accessory hides only the touch toggle")
+        @Test("The CtrlX accessory exposes 10 shortcut keys and omits the touch toggle")
         func defaultAccessory() throws {
             let view = InteractiveTerminalView(frame: CGRect(x: 0, y: 0, width: 390, height: 300), font: nil)
-            let accessory = try #require(view.inputAccessoryView as? TerminalAccessory)
+            let accessory = try #require(view.inputAccessoryView as? CtrlxTerminalAccessory)
             accessory.setupUI()
             #expect(!view.allowMouseReporting)
-            #expect(!accessory.configuration.showsTouchToggle)
-            #expect(accessory.views.count == 9)
-            #expect(accessory.views.compactMap { $0 as? UIButton }.allSatisfy {
-                $0.actions(forTarget: accessory, forControlEvent: .touchDown)?
-                    .contains(NSStringFromSelector(#selector(TerminalAccessory.toggleTouch(_:)))) != true
-            })
+            #expect(accessory.views.count == 10)
+            #expect(accessory.views.contains { $0.accessibilityIdentifier == "terminal-accessory-alt" })
+            #expect(!accessory.views.contains { $0.accessibilityLabel == "Toggle Touch" })
         }
 
         @Test("Changing the pane mode updates the mounted terminal without replacing its content")
@@ -50,8 +47,8 @@
                 #expect(view.allowMouseReporting == enabled)
                 #expect(view.getSelection() == selected)
                 #expect(terminal.cols == 30 && terminal.rows == 10)
-                let accessory = try #require(view.inputAccessoryView as? TerminalAccessory)
-                #expect(!accessory.configuration.showsTouchToggle)
+                let accessory = try #require(view.inputAccessoryView as? CtrlxTerminalAccessory)
+                #expect(accessory.views.count == 10)
             }
         }
 
