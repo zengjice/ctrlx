@@ -279,7 +279,11 @@ extension AppCoordinator {
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await inspectWorkflowInstance(instance, verifyNativeWriter: true)
             },
-            occupied: { [weak self] agentID in
+            occupied: { [weak self, gate] agentID in
+                // R11-a: Include both local Workflow runs and Participant delegated reservations held by the input gate.
+                if gate.isWorkflowReserved(agentID) {
+                    return "This Agent is participating in a Workflow. Open Workflows or use its terminal to take over."
+                }
                 guard let store = await self?.agentWorkflowStore else { return nil }
                 let occupied = try await store.snapshot().runs.contains {
                     !$0.status.isTerminal && $0.instances.contains { $0.agentID == agentID }
@@ -320,7 +324,7 @@ extension AppCoordinator {
         setupOrbie(hostID: hostID, paths: paths, interaction: messages)
         setupOrbiters(hostID: hostID, paths: paths, interaction: messages)
         guard let orbiters else { throw AgentWorkflowError("Orbiters could not start.") }
-        let management = OrbieManagementService(orbiters: orbiters, interaction: messages, workflows: { [weak self] in self?.agentWorkflowService }, engines: { [weak self] query in
+        let management = OrbieManagementService(orbiters: orbiters, interaction: messages, workflows: { [weak self] in self?.agentWorkflowService }, schedules: { [weak self] in self?.agentScheduleService }, engines: { [weak self] query in
             await self?.orbieEnginesPayload(query) ?? .array([])
         }, validateLaunchModel: { [weak self] pluginID, providerID, workingDirectory, selection in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }

@@ -45,4 +45,20 @@ public extension AgentID {
             let pane = notificationUserInfo["agentPaneID"] as? String, let paneID = UUID(uuidString: pane) else { return nil }
         self.init(hostID: hostID, paneID: paneID)
     }
+
+    /// Canonical string representation `"<hostUUID>/<paneUUID>"` used by CLI and UI pickers.
+    var rawValue: String {
+        "\(hostID.uuidString)/\(paneID.uuidString)"
+    }
+
+    init?(rawValue: String) {
+        let parts = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "/", omittingEmptySubsequences: false)
+        guard
+            parts.count == 2,
+            let hostID = UUID(uuidString: String(parts[0])),
+            let paneID = UUID(uuidString: String(parts[1])) else {
+            return nil
+        }
+        self.init(hostID: hostID, paneID: paneID)
+    }
 }

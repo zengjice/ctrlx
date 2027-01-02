@@ -84,6 +84,12 @@
                 userInfo.merge(workflow.userInfo) { _, current in current }
                 content.threadIdentifier = NotificationDelivery.threadIdentifier(workflow)
             }
+            if let schedule = notification.schedule {
+                userInfo.merge(schedule.userInfo) { _, current in current }
+            }
+            if let stableEventID = notification.stableEventID {
+                userInfo["stableEventID"] = stableEventID
+            }
             content.userInfo = userInfo
             return content
         }
@@ -135,8 +141,10 @@
 
             let content = TerminalNotificationService.content(paneId: paneId, notification: notification, hostId: hostId)
 
-            let identifier = notification.workflow.map(NotificationDelivery.threadIdentifier) ?? UUID().uuidString
-            if notification.workflow != nil {
+            let identifier = notification.stableEventID
+                ?? notification.workflow.map(NotificationDelivery.threadIdentifier)
+                ?? UUID().uuidString
+            if notification.workflow != nil || notification.stableEventID != nil {
                 UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [identifier])
             }
             let request = UNNotificationRequest(
@@ -211,6 +219,7 @@
         /// `hostId` is non-nil when the notification came from a remote host
         /// (viewer mode), so the tap reveals that host's remote session.
         @MainActor package var onWorkflowTapped: ((_ target: AgentWorkflowNotificationTarget, _ hostId: String?) -> Void)?
+        @MainActor package var onScheduleTapped: ((_ target: AgentScheduleNotificationTarget, _ hostId: String?) -> Void)?
 
         @MainActor package var onTapped: ((_ agentID: AgentID?, _ hostId: String?, _ orbiter: OrbiterNotificationTarget?) -> Void)?
 
@@ -245,6 +254,18 @@
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(300))
                         handler?()
+                    }
+                }
+                return
+            }
+
+            if let scheduleTarget = AgentScheduleNotificationTarget(userInfo: userInfo) {
+                let hostId = userInfo["hostId"] as? String
+                await MainActor.run {
+                    let handler = onScheduleTapped
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(300))
+                        handler?(scheduleTarget, hostId)
                     }
                 }
                 return

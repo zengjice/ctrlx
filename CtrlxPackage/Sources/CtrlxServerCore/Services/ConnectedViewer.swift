@@ -613,6 +613,8 @@ final public class ConnectedViewer: Identifiable {
         eventType: String? = nil,
         orbiter: OrbiterNotificationTarget? = nil,
         workflow: AgentWorkflowNotificationTarget? = nil,
+        schedule: AgentScheduleNotificationTarget? = nil,
+        stableEventID: String? = nil,
         includeLiveNotification: Bool = true
     ) async -> Bool {
         guard state.isConnected else {
@@ -635,6 +637,8 @@ final public class ConnectedViewer: Identifiable {
             agentID: agentID,
             orbiter: orbiter,
             workflow: workflow,
+            schedule: schedule,
+            stableEventID: stableEventID,
             timestamp: Date(),
             action: action
         ).forPeer(supportsStableAgentNotifications: supportsStableAgentNotifications)
@@ -685,7 +689,9 @@ final public class ConnectedViewer: Identifiable {
                 agentID: content.agentID,
                 eventType: content.eventType,
                 orbiter: content.orbiter,
-                workflow: content.workflow
+                workflow: content.workflow,
+                schedule: content.schedule,
+                stableEventID: content.stableEventID
             )
         )
         return await withCheckedContinuation { continuation in

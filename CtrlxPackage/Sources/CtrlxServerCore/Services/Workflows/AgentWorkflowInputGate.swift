@@ -6,9 +6,11 @@ import os.lock
 /// tmux rejection before paste) may use this proof to keep an input retryable.
 package struct AgentWorkflowInputNotWritten: LocalizedError, Sendable {
     package let reason: String
+    package let isTransientBusy: Bool
 
-    package init(reason: String) {
+    package init(reason: String, isTransientBusy: Bool = false) {
         self.reason = reason
+        self.isTransientBusy = isTransientBusy
     }
 
     package var errorDescription: String? {
@@ -318,6 +320,10 @@ final package class AgentWorkflowInputGate: Sendable {
         state.withLock { $0.stepModelDeliveries[paneID] != nil }
     }
 
+    package static let workflowReservedMessage = "A Workflow is using this Agent. Wait for it to finish before changing its settings."
+    package static let terminalInputChangedMessage = "Terminal input changed before submission. Nothing was submitted by the workflow."
+    package static let terminalInputChangedBeforeSubmissionMessage = "The terminal input changed before submission. Nothing was sent."
+
     /// Atomically verifies workflow reservation, active step-model delivery, and
     /// restart posture before launching an out-of-band native control write for
     /// an ordinary user action. Does not increment the pane's terminal input generation.
@@ -330,7 +336,7 @@ final package class AgentWorkflowInputGate: Sendable {
         let refTime = now()
         try state.withLockUnchecked { state in
             if let agentID, state.isReserved(agentID, now: refTime) {
-                throw AgentWorkflowError("A Workflow is using this Agent. Wait for it to finish before changing its settings.")
+                throw AgentWorkflowError(Self.workflowReservedMessage)
             }
             if rejectDuringStepModelDelivery, state.stepModelDeliveries[paneID] != nil {
                 throw AgentWorkflowError(Self.stepModelDeliveryActiveMessage)
@@ -481,10 +487,10 @@ final package class AgentWorkflowInputGate: Sendable {
         let refTime = now()
         try state.withLockUnchecked { state in
             guard state.generations[claim.paneID, default: 0] == claim.generation else {
-                throw AgentWorkflowError("Terminal input changed before submission. Nothing was submitted by the workflow.")
+                throw AgentWorkflowError(Self.terminalInputChangedMessage)
             }
             if let agentID, state.isReserved(agentID, now: refTime) {
-                throw AgentWorkflowError("A Workflow is using this Agent. Wait for it to finish before changing its settings.")
+                throw AgentWorkflowError(Self.workflowReservedMessage)
             }
             if checkingRestart || agentID != nil {
                 guard state.restarts[claim.paneID] == nil else { throw Self.rejectedInput }

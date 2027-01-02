@@ -125,29 +125,7 @@ class NotificationService: UNNotificationServiceExtension {
             content.subtitle = notificationContent.subtitle ?? ""
             content.body = notificationContent.body
 
-            // Add context to userInfo for deep linking and analytics
-            content.userInfo["eventType"] = notificationContent.eventType
-            content.userInfo["decrypted"] = true
-            if let workflow = notificationContent.workflow {
-                for (key, value) in workflow.userInfo {
-                    content.userInfo[key] = value
-                }
-                content.threadIdentifier = NotificationDelivery.threadIdentifier(workflow)
-            }
-            if let target = notificationContent.orbiter {
-                for (key, value) in target.userInfo {
-                    content.userInfo[key] = value
-                }
-            }
-            if let agentID = notificationContent.agentID {
-                for (key, value) in agentID.notificationUserInfo {
-                    content.userInfo[key] = value
-                }
-            }
-            content.userInfo["pairId"] = notificationContent.pairId
-            if let paneId = notificationContent.paneId {
-                content.userInfo["paneId"] = paneId
-            }
+            applyRoutingUserInfo(from: notificationContent, to: content)
 
             // Actionable notifications (issue #710): when the push carries an
             // open-form action context, attach the matching category (action
@@ -241,6 +219,42 @@ class NotificationService: UNNotificationServiceExtension {
             NotificationDelivery.matchesWorkflow(userInfo: $0.request.content.userInfo, pairID: pairID, target: target)
         }.map(\.request.identifier)
         center.removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+
+    private func applyRoutingUserInfo(
+        from notificationContent: NotificationContent,
+        to content: UNMutableNotificationContent
+    ) {
+        content.userInfo["eventType"] = notificationContent.eventType
+        content.userInfo["decrypted"] = true
+        if let workflow = notificationContent.workflow {
+            for (key, value) in workflow.userInfo {
+                content.userInfo[key] = value
+            }
+            content.threadIdentifier = NotificationDelivery.threadIdentifier(workflow)
+        }
+        if let schedule = notificationContent.schedule {
+            for (key, value) in schedule.userInfo {
+                content.userInfo[key] = value
+            }
+        }
+        if let stableEventID = notificationContent.stableEventID {
+            content.userInfo["stableEventID"] = stableEventID
+        }
+        if let target = notificationContent.orbiter {
+            for (key, value) in target.userInfo {
+                content.userInfo[key] = value
+            }
+        }
+        if let agentID = notificationContent.agentID {
+            for (key, value) in agentID.notificationUserInfo {
+                content.userInfo[key] = value
+            }
+        }
+        content.userInfo["pairId"] = notificationContent.pairId
+        if let paneId = notificationContent.paneId {
+            content.userInfo["paneId"] = paneId
+        }
     }
 
     private func deliverWithFailure(reason: DecryptionFailureReason, hostName: String?) {

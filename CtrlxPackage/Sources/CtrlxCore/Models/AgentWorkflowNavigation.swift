@@ -202,6 +202,7 @@ final public class AgentWorkflowNavigation {
         case host(String)
         case configuration(route: String, hostID: UUID, id: UUID)
         case run(route: String, hostID: UUID, id: UUID)
+        case schedule(route: String, hostID: UUID, id: UUID)
         case agent(route: String, pane: WorkspacePaneIdentity)
 
         public var route: String {
@@ -209,6 +210,7 @@ final public class AgentWorkflowNavigation {
             case let .host(route),
                  let .configuration(route, _, _),
                  let .run(route, _, _),
+                 let .schedule(route, _, _),
                  let .agent(route, _): route
             }
         }
@@ -1634,17 +1636,49 @@ public enum IOSWorkflowTabRouting {
         mainNavigation: AgentWorkflowNavigation,
         agentSheetNavigation: AgentWorkflowNavigation
     ) -> (tab: IOSRootTab?, dismissAgentSheet: Bool, consumePending: Bool, replacesQueuedExternalAction: Bool, issue: String?) {
+        routeExternalWorkflowPath(
+            [.host(pairID), .run(route: pairID, hostID: target.hostID, id: target.runID)],
+            pairID: pairID,
+            pairedHostIDs: pairedHostIDs,
+            mainNavigation: mainNavigation,
+            agentSheetNavigation: agentSheetNavigation
+        )
+    }
+
+    public static func routeScheduleNotification(
+        target: AgentScheduleNotificationTarget,
+        pairID: String,
+        pairedHostIDs: Set<String>,
+        mainNavigation: AgentWorkflowNavigation,
+        agentSheetNavigation: AgentWorkflowNavigation
+    ) -> (tab: IOSRootTab?, dismissAgentSheet: Bool, consumePending: Bool, replacesQueuedExternalAction: Bool, issue: String?) {
+        routeExternalWorkflowPath(
+            [.host(pairID), .schedule(route: pairID, hostID: target.hostID, id: target.scheduleID)],
+            pairID: pairID,
+            pairedHostIDs: pairedHostIDs,
+            mainNavigation: mainNavigation,
+            agentSheetNavigation: agentSheetNavigation
+        )
+    }
+
+    private static func routeExternalWorkflowPath(
+        _ path: [AgentWorkflowNavigation.Destination],
+        pairID: String,
+        pairedHostIDs: Set<String>,
+        mainNavigation: AgentWorkflowNavigation,
+        agentSheetNavigation: AgentWorkflowNavigation
+    ) -> (tab: IOSRootTab?, dismissAgentSheet: Bool, consumePending: Bool, replacesQueuedExternalAction: Bool, issue: String?) {
         guard pairedHostIDs.contains(pairID) else {
             return (nil, false, true, false, "This notification's Host is no longer paired.")
         }
         if agentSheetNavigation.isPresented {
             if agentSheetNavigation.hasBlockingWork {
-                agentSheetNavigation.open(target, route: pairID, source: .externalNotification)
+                agentSheetNavigation.open(path: path, source: .externalNotification)
                 return (nil, false, true, true, nil)
             }
             return (nil, true, false, true, nil)
         }
-        mainNavigation.open(target, route: pairID, source: .externalNotification)
+        mainNavigation.open(path: path, source: .externalNotification)
         return (.workflows, false, true, true, nil)
     }
 

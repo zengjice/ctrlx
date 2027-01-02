@@ -224,12 +224,12 @@ extension TmuxService {
                 }
                 if inspection.readiness == .unavailable, !capture.inCopyMode {
                     throw AgentWorkflowRetryDeferredError(
-                        reason: inspection.issue ?? "The terminal input changed before submission. Nothing was sent.",
+                        reason: inspection.issue ?? AgentWorkflowInputGate.terminalInputChangedBeforeSubmissionMessage,
                         readiness: .unavailable
                     )
                 }
             }
-            throw AgentWorkflowError("The terminal input changed before submission. Nothing was sent.")
+            throw AgentWorkflowError(AgentWorkflowInputGate.terminalInputChangedBeforeSubmissionMessage)
         }
         var imageNumbers: [Int] = []
         for (index, image) in images.enumerated() {
@@ -283,7 +283,10 @@ extension TmuxService {
         let commands = try AgentWorkflowTmuxSubmission.commands(instance: instance, file: file, capture: capture)
         let result = try await runWorkspaceCommand(commands, target: instance.paneID, identity: instance.workspacePane, launch: launch)
         guard result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) != AgentWorkflowTmuxSubmission.rejection else {
-            throw AgentWorkflowInputNotWritten(reason: "The foreground Agent or terminal input mode changed. Nothing was sent.")
+            throw AgentWorkflowInputNotWritten(
+                reason: "The foreground Agent or terminal input mode changed. Nothing was sent.",
+                isTransientBusy: true
+            )
         }
     }
 }

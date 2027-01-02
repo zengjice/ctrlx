@@ -389,7 +389,9 @@ final public class ConnectedViewerManager {
         agentID: AgentID? = nil,
         eventType: String? = nil,
         orbiter: OrbiterNotificationTarget? = nil,
-        workflow: AgentWorkflowNotificationTarget? = nil
+        workflow: AgentWorkflowNotificationTarget? = nil,
+        schedule: AgentScheduleNotificationTarget? = nil,
+        stableEventID: String? = nil
     ) async {
         await withTaskGroup(of: Void.self) { group in
             for connection in connections.values where connection.state.isConnected {
@@ -404,7 +406,9 @@ final public class ConnectedViewerManager {
                         agentID: agentID,
                         eventType: eventType,
                         orbiter: orbiter,
-                        workflow: workflow
+                        workflow: workflow,
+                        schedule: schedule,
+                        stableEventID: stableEventID
                     )
                 }
             }

@@ -356,6 +356,53 @@
             return room.name
         }
 
+        /// Resolves the active Room list accepted by `verifyScheduleRoomMembership` on this Host (F7-a).
+        /// Shares the exact same `workspaceRoomStore` authority (local, remote primary Host, or Relay account):
+        /// refreshes authoritatively first, falling back to cached Rooms only in offline read-only cache mode.
+        package func resolveScheduleAvailableRooms() async throws -> [WorkspaceRoom] {
+            if let fresh = await workspaceRoomStore.refresh(forceFresh: true) {
+                return fresh.rooms
+            }
+            if workspaceRoomStore.isReadOnlyCache || !workspaceRoomStore.canMutate {
+                return workspaceRoomStore.rooms
+            }
+            throw AgentScheduleError("Workspace Rooms could not be verified right now. Refresh Rooms and try again.", code: "room_unavailable")
+        }
+
+        /// Verifies Room existence and membership for scheduled Workflow saves and preflight (R9-a).
+        /// Aligns 1-to-1 with `AgentWorkflowService`'s start checks:
+        /// - Cross-Host participation (`requiresFreshAuthoritative == true`) requires a fresh authoritative refresh
+        ///   and NEVER falls back to offline cache (throwing `room_unavailable` -> `.busy` when unavailable).
+        /// - Single-Host local participation falls back to cache ONLY in offline read-only cache mode
+        ///   (`isReadOnlyCache || !canMutate`), matching `verifyLocalRoomWorkflowMembership`.
+        /// - Confirmed Room deletion or non-membership throws `AgentWorkflowError` -> `.driftPause`.
+        package func verifyScheduleRoomMembership(
+            roomID: UUID,
+            members: [WorkspaceRoomMember],
+            requiresFreshAuthoritative: Bool
+        ) async throws {
+            let room: WorkspaceRoom
+            if let fresh = await workspaceRoomStore.refresh(forceFresh: true) {
+                guard let found = fresh.room(id: roomID) else {
+                    throw AgentWorkflowError("This Room no longer exists.")
+                }
+                room = found
+            } else if requiresFreshAuthoritative {
+                throw AgentScheduleError("Cannot verify Room membership while offline or unavailable.", code: "room_unavailable")
+            } else if workspaceRoomStore.isReadOnlyCache || !workspaceRoomStore.canMutate,
+                      let cached = workspaceRoomStore.room(id: roomID) {
+                room = cached
+            } else {
+                throw AgentScheduleError("This Room could not be verified right now. Refresh Rooms and try again.", code: "room_unavailable")
+            }
+            for member in members {
+                let agentID = AgentID(hostID: member.hostID, paneID: member.paneID)
+                guard room.contains(agentID: agentID) else {
+                    throw AgentWorkflowError("All participating Agents must belong to Room \"\(room.name)\".")
+                }
+            }
+        }
+
         package func roomWorkflowDisplayName(roomID: UUID) -> String? {
             workspaceRoomStore.room(id: roomID)?.name
         }

@@ -25,11 +25,27 @@ extension AppCoordinator {
             supportsEnhancements: { true },
             supportsPresetMaxRounds: { true },
             supportsAcceptance: { true },
-            hostHomeDirectory: { FileManager.default.homeDirectoryForCurrentUser.path }
-        ) { [weak self] request in
-            guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
-            return try await handleAgentWorkflowRequest(request)
+            supportsSchedules: { true },
+            hostHomeDirectory: { FileManager.default.homeDirectoryForCurrentUser.path },
+            perform: { [weak self] request in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                return try await handleAgentWorkflowRequest(request)
+            },
+            performSchedule: { [weak self] request in
+                guard let self else { throw AgentScheduleError("The Host is shutting down.", code: "shutting_down") }
+                return try await handleAgentScheduleRequest(request)
+            }
+        )
+    }
+
+    package func handleAgentScheduleRequest(
+        _ request: ManageAgentSchedules,
+        ownerScope: AgentScheduleOwnerScope = .operatorManaged
+    ) async throws -> AgentScheduleResponse {
+        guard let agentScheduleService else {
+            throw AgentScheduleError(agentWorkflowStartupError ?? "Schedules are still starting on this Mac. Try again shortly.", code: "not_ready")
         }
+        return try await agentScheduleService.handle(request, ownerScope: ownerScope)
     }
 
     package func handleAgentWorkflowRequest(
@@ -199,7 +215,10 @@ extension AppCoordinator {
                     Task { @MainActor [weak self] in await self?.flushWorkflowNotifications() }
                 },
                 onCompleted: { [weak self] run in
-                    Task { [weak self] in await self?.agentWorkflowService?.handleRunCompleted(run.id) }
+                    Task { [weak self] in
+                        await self?.agentWorkflowService?.handleRunCompleted(run.id)
+                        await self?.agentScheduleService?.handleWorkflowRunEnded(runID: run.id)
+                    }
                 }
             )
             let original = try await store.snapshot()
@@ -638,7 +657,11 @@ extension AppCoordinator {
                     observation.isStartupSplashSkeleton = entry.isStartupSplashSkeleton
                     return observation
                 }
-            }, schedule: { await runner.schedule(runID: $0) }, onRunEnded: { await runner.clearBusyWaits(for: $0) }, onBusyPending: { await runner.clearDeferredRetries(for: $0) }, checkInputOwner: { [weak self] id in try await self?.checkAgentMessageOccupancy(id) }, synchronizeEvents: { [weak self] id in
+            }, schedule: { await runner.schedule(runID: $0) }, onRunEnded: { [weak self] runID in
+                await runner.clearBusyWaits(for: runID)
+                let scheduleService = await MainActor.run { self?.agentScheduleService }
+                await scheduleService?.handleWorkflowRunEnded(runID: runID)
+            }, onBusyPending: { await runner.clearDeferredRetries(for: $0) }, checkInputOwner: { [weak self] id in try await self?.checkAgentMessageOccupancy(id) }, synchronizeEvents: { [weak self] id in
                 guard let self else { throw AgentWorkflowInspectionUnavailable() }
                 try await synchronizeWorkflowEvents(id, allowingStoppedReplay: true)
             }, resumeStep: { invocation, instance in
@@ -770,6 +793,213 @@ extension AppCoordinator {
                     } catch { workflowLogger.error("Could not update workflow presentation: \(error)") }
                 }
             }
+            let scheduleStore = AgentScheduleStore(
+                fileURL: paths.stateRoot.appendingPathComponent("Schedules/schedules.json"),
+                hostID: hostID
+            )
+            agentScheduleStore = scheduleStore
+            let checkLocalChatDraftSync: @MainActor @Sendable (AgentWorkflowInstance) -> Bool = { [weak self] instance in
+                guard let self else { return false }
+                if let pane = self.windowManager.paneStates[instance.paneID], pane.editorSession != nil {
+                    return true
+                }
+                if !self.recoveredWorkspaceDrafts.localDrafts(paneID: instance.paneID).isEmpty {
+                    return true
+                }
+                // R7: Reuse production ChatDrafts composite key (`local:<host>:<server>:<pane>` + scopes)
+                // covering text, attachments, and pending send attempts.
+                if self.hasPendingLocalProjectAgentInput(for: instance) {
+                    return true
+                }
+                if let orbieBinding = self.orbie?.record?.binding,
+                   orbieBinding.matchesBinding(instance),
+                   self.hasPendingLocalOrbieInput() {
+                    return true
+                }
+                if let liveOrbiters = self.orbiters,
+                   let role = liveOrbiters.agents.first(where: { $0.binding?.matchesBinding(instance) == true }),
+                   self.hasPendingLocalOrbiterInput(for: role.id) {
+                    return true
+                }
+                return false
+            }
+            let checkLocalChatDraft: @Sendable (AgentWorkflowInstance) async -> Bool = { instance in
+                await checkLocalChatDraftSync(instance)
+            }
+            let scheduleService = AgentScheduleService(
+                store: scheduleStore,
+                deferUntilHostReady: !workspaceAgentDiscoveryComplete,
+                refreshInstances: { [weak self] in
+                    guard let catalog = await self?.agentRuntimeCatalog else {
+                        throw AgentScheduleError("The Agent directory is unavailable.", code: "unavailable")
+                    }
+                    return try await catalog.snapshot(refresh: true)
+                },
+                inspectInstance: { [weak self] instance in
+                    guard let self else { throw AgentScheduleError("The Host is shutting down.", code: "shutting_down") }
+                    return try await inspectWorkflowInput(instance)
+                },
+                checkMessageAvailability: { [weak self] agentID, instance in
+                    guard let messages = await self?.agentMessages else {
+                        return "Agent messaging is unavailable."
+                    }
+                    return try await messages.availability(agentID, following: instance, supportsRoleFollowUp: false)
+                },
+                hasLocalChatDraft: checkLocalChatDraft,
+                sendTrackedMessage: { [weak self] fireID, instance, text in
+                    let (messages, schedService) = await MainActor.run { (self?.agentMessages, self?.agentScheduleService) }
+                    guard let messages,
+                          let schedService,
+                          !schedService.isShuttingDown,
+                          !messages.isShuttingDown else {
+                        throw CancellationError()
+                    }
+                    // R7 Window 1: Re-check local chat draft before creating an AgentMessage record (covers claimFire persist gap).
+                    if await checkLocalChatDraft(instance) {
+                        throw AgentSchedulePreWriteBusyError("Target Agent \(instance.displayName) has an unsent local chat draft.")
+                    }
+                    if let deadline = AgentScheduleService.activeDeferDeadline, Date() >= deadline {
+                        throw AgentSchedulePreWriteBusyError("Deferred retry window expired.")
+                    }
+                    let message = AgentMessage(id: fireID, instance: instance, text: text)
+                    let preWriteBusyReason = LockIsolated<String?>(nil)
+                    let shutdownAborted = LockIsolated(false)
+                    // R2, R7, R11-a, R11-b: Enforce shutdown, local chat draft, defer deadline, and occupancy/busy state
+                    // across pre-insert, authorize, validate, AND synchronously inside `gate.perform`'s atomic `beforeLaunch`.
+                    do {
+                        try await messages.send(
+                            message,
+                            useNativeChat: false,
+                            validate: { [weak self] in
+                                if await MainActor.run(body: { self == nil || self?.agentScheduleService == nil || self?.agentScheduleService?.isShuttingDown == true }) {
+                                    shutdownAborted.setValue(true)
+                                    throw CancellationError()
+                                }
+                                if let deadline = AgentScheduleService.activeDeferDeadline, Date() >= deadline {
+                                    let reason = "Deferred retry window expired."
+                                    preWriteBusyReason.setValue(reason)
+                                    throw AgentSchedulePreWriteBusyError(reason)
+                                }
+                                if await checkLocalChatDraft(instance) {
+                                    let reason = "Target Agent \(instance.displayName) has an unsent local chat draft."
+                                    preWriteBusyReason.setValue(reason)
+                                    throw AgentSchedulePreWriteBusyError(reason)
+                                }
+                            },
+                            beforeLaunch: { [weak self] in
+                                if self == nil || self?.agentScheduleService == nil || self?.agentScheduleService?.isShuttingDown == true {
+                                    shutdownAborted.setValue(true)
+                                    throw CancellationError()
+                                }
+                                if let deadline = AgentScheduleService.activeDeferDeadline, Date() >= deadline {
+                                    let reason = "Deferred retry window expired."
+                                    preWriteBusyReason.setValue(reason)
+                                    throw AgentSchedulePreWriteBusyError(reason)
+                                }
+                                if checkLocalChatDraftSync(instance) {
+                                    let reason = "Target Agent \(instance.displayName) has an unsent local chat draft."
+                                    preWriteBusyReason.setValue(reason)
+                                    throw AgentSchedulePreWriteBusyError(reason)
+                                }
+                            },
+                            onPreWriteBusy: { reason in
+                                preWriteBusyReason.setValue(reason)
+                            }
+                        )
+                    } catch {
+                        let schedStopped = await MainActor.run { self?.agentScheduleService == nil || self?.agentScheduleService?.isShuttingDown == true }
+                        if shutdownAborted.value || messages.isShuttingDown || schedStopped {
+                            throw CancellationError()
+                        }
+                        if let reason = preWriteBusyReason.value {
+                            throw AgentSchedulePreWriteBusyError(reason)
+                        }
+                        throw error
+                    }
+                    let schedStopped = await MainActor.run { self?.agentScheduleService == nil || self?.agentScheduleService?.isShuttingDown == true }
+                    if shutdownAborted.value || messages.isShuttingDown || schedStopped {
+                        throw CancellationError()
+                    }
+                    if let reason = preWriteBusyReason.value {
+                        throw AgentSchedulePreWriteBusyError(reason)
+                    }
+                },
+                lookupMessage: { [weak self] id in
+                    try await self?.agentMessages?.store.message(id)
+                },
+                lookupWorkflowArchive: {
+                    try await store.snapshot()
+                },
+                resolveAvailableRooms: { [weak self] in
+                    guard let self else { throw AgentScheduleError("The Host is shutting down.", code: "shutting_down") }
+                    return try await self.resolveScheduleAvailableRooms()
+                },
+                resolveRoomCatalog: { [weak self] roomID in
+                    guard let self else { throw AgentScheduleError("The Host is shutting down.", code: "shutting_down") }
+                    return try await buildRoomWorkflowCatalog(roomID: roomID, localHostID: hostID, peerClient: remotePeerClient).instances
+                },
+                verifyRoomMembership: { [weak self] roomID, agentIDs, requiresFresh in
+                    guard let self else { throw AgentScheduleError("The Host is shutting down.", code: "shutting_down") }
+                    let members = agentIDs.map { WorkspaceRoomMember(hostID: $0.hostID, paneID: $0.paneID) }
+                    try await self.verifyScheduleRoomMembership(
+                        roomID: roomID,
+                        members: members,
+                        requiresFreshAuthoritative: requiresFresh
+                    )
+                },
+                resolveRoomName: { [weak self] roomID in
+                    await MainActor.run { self?.roomWorkflowDisplayName(roomID: roomID) }
+                },
+                startWorkflow: { [weak self] req in
+                    guard let workflowService = await self?.agentWorkflowService else {
+                        throw AgentScheduleError("The workflow service is unavailable.", code: "unavailable")
+                    }
+                    return try await workflowService.start(
+                        definitionID: req.definitionID,
+                        expectedRevision: req.expectedRevision,
+                        requestID: req.requestID,
+                        authorizationExpiresAt: req.authorizationExpiresAt,
+                        initialInput: req.initialInput,
+                        roleBindings: req.roleBindings.isEmpty ? nil : req.roleBindings,
+                        roleLaunchSpecs: req.roleLaunchSpecs.isEmpty ? nil : req.roleLaunchSpecs,
+                        expectedInstances: req.expectedInstances.isEmpty ? nil : req.expectedInstances,
+                        notifyOnAgentCompletion: req.notifyOnAgentCompletion,
+                        allowDirectoryMismatch: req.allowDirectoryMismatch,
+                        confirmedDirectoryFingerprint: req.confirmedDirectoryFingerprint,
+                        forbiddenAutoCreateDirectory: req.forbiddenAutoCreateDirectory,
+                        presetOptions: req.presetOptions,
+                        startRoomID: req.startRoomID
+                    )
+                },
+                orbieDirectoryPath: {
+                    paths.orbieDirectory.path
+                },
+                deliverNotification: { [weak self] event in
+                    let presentation = AgentNotificationPresentation(
+                        title: event.title,
+                        subtitle: event.subtitle,
+                        body: event.body,
+                        paneState: nil,
+                        agentID: event.agentID,
+                        eventType: event.eventType,
+                        schedule: event.target,
+                        stableEventID: event.eventID
+                    )
+                    await self?.deliverNotification(presentation, paneID: event.paneID)
+                },
+                onFailure: { workflowLogger.error("Schedule service error: \($0)") }
+            )
+            agentScheduleService = scheduleService
+            await scheduleService.startMonitoring()
+            agentScheduleMessageObserverTask?.cancel()
+            if let messageStore = agentMessages?.store {
+                agentScheduleMessageObserverTask = Task { [weak scheduleService] in
+                    for await _ in await messageStore.changes() {
+                        guard !Task.isCancelled, let scheduleService else { return }
+                        await scheduleService.evaluateDueSchedules()
+                    }
+                }
+            }
 
         } catch {
             agentWorkflowStartupError = "Could not load workflows on this Mac: \(error.localizedDescription)"
@@ -800,6 +1030,13 @@ extension AppCoordinator {
         await stopAgentHandoff()
         agentWorkflowPresentationTask?.cancel()
         agentWorkflowPresentationTask = nil
+        agentScheduleMessageObserverTask?.cancel()
+        agentScheduleMessageObserverTask = nil
+        agentScheduleWakeObserverTask?.cancel()
+        agentScheduleWakeObserverTask = nil
+        await agentScheduleService?.shutdown()
+        agentScheduleService = nil
+        agentScheduleStore = nil
         _ = windowManager.applyWorkflowPresentation([:], completedAlerts: [], completedWatermark: .some(nil))
         orbiterScheduleTask?.cancel()
         await orbiterScheduleTask?.value

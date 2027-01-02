@@ -11,6 +11,7 @@ final package class OrbieManagementService {
     package let orbiters: OrbiterService
     package let interaction: AgentMessageService
     private let workflows: () -> AgentWorkflowService?
+    private let schedules: () -> AgentScheduleService?
     private let homeDirectory: () -> String
     private let engines: (OrbieEnginesQuery) async throws -> JSONValue
     package let validateLaunchModel: (String, String?, String?, AgentModelSelection) async throws -> AgentModelSelection
@@ -21,6 +22,7 @@ final package class OrbieManagementService {
         orbiters: OrbiterService,
         interaction: AgentMessageService,
         workflows: @escaping () -> AgentWorkflowService?,
+        schedules: @escaping () -> AgentScheduleService? = { nil },
         vocabulary: PersonalVocabularyClient = .liveValue,
         homeDirectory: @escaping () -> String = { FileManager.default.homeDirectoryForCurrentUser.path },
         engines: @escaping (OrbieEnginesQuery) async throws -> JSONValue = { _ in .array([]) },
@@ -30,6 +32,7 @@ final package class OrbieManagementService {
         self.orbiters = orbiters
         self.interaction = interaction
         self.workflows = workflows
+        self.schedules = schedules
         self.vocabulary = vocabulary
         self.homeDirectory = homeDirectory
         self.engines = engines
@@ -205,6 +208,16 @@ final package class OrbieManagementService {
                 let saved = try await interaction.store.message(id)
                 return try ["messageID": .string(id.uuidString), "message": saved.map { try OrbieAPIParameters.encode(OrbieMessageSummary($0)) } ?? .null]
             }
+        case "orbie.schedules.list",
+             "orbie.schedules.show",
+             "orbie.schedules.history",
+             "orbie.schedules.create",
+             "orbie.schedules.update",
+             "orbie.schedules.enable",
+             "orbie.schedules.disable",
+             "orbie.schedules.delete",
+             "orbie.schedules.run_now":
+            return try await handleOrbieSchedule(request, caller: caller)
         default:
             return try await controlWorkflow(request, caller: caller)
         }
@@ -468,6 +481,96 @@ final package class OrbieManagementService {
         default: throw AgentWorkflowError("Unsupported Orbie management command.")
         }
         return try ["run": OrbieAPIParameters.encode(AgentWorkflowRunSummary(run))]
+    }
+
+    private func handleOrbieSchedule(_ request: JSONRPCRequest, caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
+        guard let scheduleService = schedules() else {
+            throw AgentScheduleError("Schedules are unavailable on this Host.", code: "unavailable")
+        }
+        let p = request.params
+        let hostID = caller.hostID
+        switch request.method {
+        case "orbie.schedules.list":
+            try AgentScheduleRPCCodec.assertAllowedKeys(p, allowed: [])
+            let response = try await scheduleService.handle(.init(.list, expectedHostID: hostID), ownerScope: .orbieManaged)
+            return try AgentScheduleRPCCodec.encodeResponse(response)
+        case "orbie.schedules.show":
+            try AgentScheduleRPCCodec.assertAllowedKeys(p, allowed: ["id"])
+            let id = try AgentScheduleRPCCodec.requireUUID(p, "id")
+            let response = try await scheduleService.handle(.init(.show(id: id), expectedHostID: hostID), ownerScope: .orbieManaged)
+            return try AgentScheduleRPCCodec.encodeResponse(response)
+        case "orbie.schedules.history":
+            try AgentScheduleRPCCodec.assertAllowedKeys(p, allowed: ["id"])
+            let id = try AgentScheduleRPCCodec.requireUUID(p, "id")
+            let response = try await scheduleService.handle(.init(.history(id: id), expectedHostID: hostID), ownerScope: .orbieManaged)
+            return try AgentScheduleRPCCodec.encodeResponse(response)
+        case "orbie.schedules.create":
+            let draft = try AgentScheduleRPCCodec.parseCreateDraft(p)
+            let response = try await scheduleService.handle(.init(.create(draft: draft), expectedHostID: hostID), ownerScope: .orbieManaged)
+            return try AgentScheduleRPCCodec.encodeResponse(response)
+        case "orbie.schedules.update":
+            try AgentScheduleRPCCodec.assertUpdateAllowedKeys(p)
+            let id = try AgentScheduleRPCCodec.requireUUID(p, "id")
+            let revision = try AgentScheduleRPCCodec.requireRevision(p)
+            let currentResp = try await scheduleService.handle(.init(.show(id: id), expectedHostID: hostID), ownerScope: .orbieManaged)
+            guard let existing = currentResp.schedule else {
+                throw AgentScheduleError("Schedule was not found.", code: "not_found")
+            }
+            guard existing.revision == revision else {
+                throw AgentScheduleError(
+                    "Schedule changed on the Host (expected revision \(revision), current \(existing.revision)). Reload and try again.",
+                    code: "revision_conflict"
+                )
+            }
+            let draft = try AgentScheduleRPCCodec.parseUpdateDraft(p, merging: existing)
+            let response = try await scheduleService.handle(
+                .init(.update(id: id, expectedRevision: revision, draft: draft), expectedHostID: hostID),
+                ownerScope: .orbieManaged
+            )
+            return try AgentScheduleRPCCodec.encodeResponse(response)
+        case "orbie.schedules.enable":
+            try AgentScheduleRPCCodec.assertAllowedKeys(p, allowed: ["id", "revision", "reconfirm"])
+            let id = try AgentScheduleRPCCodec.requireUUID(p, "id")
+            let revision = try AgentScheduleRPCCodec.requireRevision(p)
+            let reconfirm = p["reconfirm"]?.boolValue ?? false
+            if p["reconfirm"] != nil && p["reconfirm"]?.boolValue == nil {
+                throw AgentScheduleError("Parameter 'reconfirm' must be a boolean.", code: "invalid_params")
+            }
+            let response = try await scheduleService.handle(
+                .init(.setEnabled(id: id, expectedRevision: revision, enabled: true, reconfirm: reconfirm), expectedHostID: hostID),
+                ownerScope: .orbieManaged
+            )
+            return try AgentScheduleRPCCodec.encodeResponse(response)
+        case "orbie.schedules.disable":
+            try AgentScheduleRPCCodec.assertAllowedKeys(p, allowed: ["id", "revision"])
+            let id = try AgentScheduleRPCCodec.requireUUID(p, "id")
+            let revision = try AgentScheduleRPCCodec.requireRevision(p)
+            let response = try await scheduleService.handle(
+                .init(.setEnabled(id: id, expectedRevision: revision, enabled: false, reconfirm: false), expectedHostID: hostID),
+                ownerScope: .orbieManaged
+            )
+            return try AgentScheduleRPCCodec.encodeResponse(response)
+        case "orbie.schedules.delete":
+            try AgentScheduleRPCCodec.assertAllowedKeys(p, allowed: ["id", "revision"])
+            let id = try AgentScheduleRPCCodec.requireUUID(p, "id")
+            let revision = try AgentScheduleRPCCodec.requireRevision(p)
+            let response = try await scheduleService.handle(
+                .init(.delete(id: id, expectedRevision: revision), expectedHostID: hostID),
+                ownerScope: .orbieManaged
+            )
+            return try AgentScheduleRPCCodec.encodeResponse(response)
+        case "orbie.schedules.run_now":
+            try AgentScheduleRPCCodec.assertAllowedKeys(p, allowed: ["id", "revision"])
+            let id = try AgentScheduleRPCCodec.requireUUID(p, "id")
+            let revision = try AgentScheduleRPCCodec.requireRevision(p)
+            let response = try await scheduleService.handle(
+                .init(.runNow(id: id, expectedRevision: revision), expectedHostID: hostID),
+                ownerScope: .orbieManaged
+            )
+            return try AgentScheduleRPCCodec.encodeResponse(response)
+        default:
+            throw AgentScheduleError("Unsupported Orbie schedule command.", code: "method_not_found")
+        }
     }
 
     private func resolveRoleBindings(

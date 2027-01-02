@@ -39,7 +39,8 @@ final package class AgentInputWriter {
         inputClaim: AgentWorkflowInputGate.Claim? = nil,
         checkingWorkflowAgent: AgentID? = nil,
         authorize: @escaping @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization,
-        validate: (@Sendable () async throws -> Void)? = nil
+        validate: (@Sendable () async throws -> Void)? = nil,
+        beforeLaunch: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws -> Bool {
         guard instance.pluginID == "codex", let inspectNativeChat, let submitNativeChat else { return false }
         let claim = nativeChatGate.claim(paneID: instance.paneID)
@@ -47,12 +48,18 @@ final package class AgentInputWriter {
         func verify(_ live: AgentWorkflowInstance) throws {
             guard
                 live.matchesBinding(instance), live.workingDirectory == instance.workingDirectory,
-                live.capabilityIssue == nil, live.inputIssue == nil else {
-                throw AgentWorkflowError(live.inputIssue ?? "The Agent changed or is waiting for a native question or approval. Nothing was sent.")
+                live.capabilityIssue == nil else {
+                throw AgentWorkflowError("The Agent changed or is waiting for a native question or approval. Nothing was sent.")
+            }
+            if let inputIssue = live.inputIssue {
+                throw AgentWorkflowInputNotWritten(reason: inputIssue, isTransientBusy: true)
             }
             let expectedReady = chatFollowUp ? (live.readiness == .busy) : (live.readiness == .ready)
             guard expectedReady else {
-                throw AgentWorkflowError(chatFollowUp ? "The Agent is no longer working. Refresh before sending." : "The Agent became busy before this message was sent. Nothing was sent.")
+                throw AgentWorkflowInputNotWritten(
+                    reason: chatFollowUp ? "The Agent is no longer working. Refresh before sending." : "The Agent became busy before this message was sent. Nothing was sent.",
+                    isTransientBusy: true
+                )
             }
         }
         do {
@@ -76,9 +83,11 @@ final package class AgentInputWriter {
                     try Task.checkCancellation()
                     if let inputClaim {
                         try self.gate.perform(inputClaim, checkingWorkflowAgent: checkingWorkflowAgent) {
+                            try beforeLaunch?()
                             try authorization.perform(launch)
                         }
                     } else {
+                        try beforeLaunch?()
                         try authorization.perform(launch)
                     }
                     committed = true
@@ -88,7 +97,11 @@ final package class AgentInputWriter {
             throw error
         } catch {
             if !committed {
-                throw AgentWorkflowInputNotWritten(reason: error.localizedDescription)
+                let transient = error.localizedDescription == AgentWorkflowInputGate.workflowReservedMessage
+                    || error.localizedDescription == AgentWorkflowInputGate.terminalInputChangedMessage
+                    || error.localizedDescription == AgentWorkflowInputGate.terminalInputChangedBeforeSubmissionMessage
+                    || error is AgentRestartError
+                throw AgentWorkflowInputNotWritten(reason: error.localizedDescription, isTransientBusy: transient)
             }
             throw error
         }
@@ -128,25 +141,28 @@ final package class AgentInputWriter {
         case .ready:
             return
         case .draft:
-            throw AgentWorkflowError("The Agent has an unsent draft. Nothing was sent.")
+            throw AgentWorkflowInputNotWritten(reason: "The Agent has an unsent draft. Nothing was sent.", isTransientBusy: true)
         case .awaitingHuman:
-            throw AgentWorkflowError("A question or permission request needs a response. Nothing was sent.")
+            throw AgentWorkflowInputNotWritten(reason: "A question or permission request needs a response. Nothing was sent.", isTransientBusy: true)
         case .busy:
             if allowDeferredReadiness, approval == nil {
                 try self.gate.validate(claim)
                 throw AgentWorkflowRetryDeferredError(reason: "The Agent is still working.", readiness: .busy)
             }
-            throw AgentWorkflowError("The Agent is still working. Nothing was sent.")
+            throw AgentWorkflowInputNotWritten(reason: "The Agent is still working. Nothing was sent.", isTransientBusy: true)
         case .unavailable:
             if AgentWorkflowComposerInspection.isCopyModeIssue(checked.inputIssue) {
-                throw AgentWorkflowError(checked.inputIssue ?? AgentWorkflowComposerInspection.copyModeIssue)
+                throw AgentWorkflowInputNotWritten(
+                    reason: checked.inputIssue ?? AgentWorkflowComposerInspection.copyModeIssue,
+                    isTransientBusy: true
+                )
             }
             let reason = checked.inputIssue ?? "The terminal's empty input could not be verified. Nothing was sent."
             if allowDeferredReadiness, approval == nil {
                 try self.gate.validate(claim)
                 throw AgentWorkflowRetryDeferredError(reason: reason, readiness: .unavailable)
             }
-            throw AgentWorkflowError(reason)
+            throw AgentWorkflowInputNotWritten(reason: reason, isTransientBusy: true)
         }
     }
 
@@ -257,11 +273,15 @@ final package class AgentInputWriter {
                     do {
                         try self.gate.validate(claim)
                     } catch {
-                        throw AgentWorkflowInputNotWritten(reason: error.localizedDescription)
+                        let transient = error.localizedDescription == AgentWorkflowInputGate.workflowReservedMessage
+                            || error.localizedDescription == AgentWorkflowInputGate.terminalInputChangedMessage
+                            || error.localizedDescription == AgentWorkflowInputGate.terminalInputChangedBeforeSubmissionMessage
+                            || error is AgentRestartError
+                        throw AgentWorkflowInputNotWritten(reason: error.localizedDescription, isTransientBusy: transient)
                     }
                     throw deferred
                 }
-                throw AgentWorkflowInputNotWritten(reason: deferred.reason)
+                throw AgentWorkflowInputNotWritten(reason: deferred.reason, isTransientBusy: true)
             }
             throw AgentWorkflowError(deferred.localizedDescription)
         } catch is AgentWorkflowTranscriptChangedBeforeLaunch {
@@ -269,12 +289,21 @@ final package class AgentInputWriter {
                 throw AgentWorkflowTranscriptChangedBeforeLaunch()
             }
             throw AgentWorkflowError("The Agent's native transcript changed while preparing input. Check the draft; nothing will be resent.")
+        } catch let error as AgentWorkflowInputNotWritten {
+            if !committed {
+                throw error
+            }
+            if !images.isEmpty {
+                throw AgentWorkflowError(error.localizedDescription)
+            }
+            throw error
         } catch {
             if !committed {
-                throw AgentWorkflowInputNotWritten(reason: error.localizedDescription)
-            }
-            if !images.isEmpty, error is AgentWorkflowInputNotWritten {
-                throw AgentWorkflowError(error.localizedDescription)
+                let transient = error.localizedDescription == AgentWorkflowInputGate.workflowReservedMessage
+                    || error.localizedDescription == AgentWorkflowInputGate.terminalInputChangedMessage
+                    || error.localizedDescription == AgentWorkflowInputGate.terminalInputChangedBeforeSubmissionMessage
+                    || error is AgentRestartError
+                throw AgentWorkflowInputNotWritten(reason: error.localizedDescription, isTransientBusy: transient)
             }
             throw error
         }

@@ -13,6 +13,9 @@ package actor OrbieQueryService {
         "orbie.workflows.invocations", "orbie.workflows.text", "orbie.workflows.backgroundResult",
         "orbie.workflows.start", "orbie.workflows.pause", "orbie.workflows.resume", "orbie.workflows.end",
         "orbie.workflows.save", "orbie.workflows.validate", "orbie.engines",
+        "orbie.schedules.list", "orbie.schedules.show", "orbie.schedules.history",
+        "orbie.schedules.create", "orbie.schedules.update", "orbie.schedules.enable",
+        "orbie.schedules.disable", "orbie.schedules.delete", "orbie.schedules.run_now",
         "orbie.vocabulary.show", "orbie.vocabulary.snapshot",
         "orbie.vocabulary.preset", "orbie.vocabulary.collect", "orbie.vocabulary.applyResult",
     ]
@@ -50,6 +53,34 @@ package actor OrbieQueryService {
         self.manage = manage
     }
 
+    /// Returns `true` when `peer` belongs to the verified main Orbie AND an
+    /// automatic Orbie review is currently blocking write operations (D4 / TC31).
+    package func isAutomaticReviewActive(for peer: PluginIngressPeer) async throws -> Bool {
+        let record = try await orbie.load()
+        guard record.enabled, record.target != nil else { return false }
+        let instances = try await interaction.catalog.snapshot(refresh: true)
+        guard
+            let current = record.currentInstance(in: instances),
+            peer.contains(processID: current.processID, runtimeID: current.processRuntimeID) else {
+            return false
+        }
+        let verified = try await inspect(current)
+        guard current.matchesBinding(verified), UUID(uuidString: verified.conversationID) != nil else {
+            return false
+        }
+        for id in record.messageIDs.reversed() {
+            guard let item = try await interaction.store.message(id) else { continue }
+            guard item.instance.matchesBinding(verified) else { break }
+            if try await interaction.reviewBlocksWrites(item) {
+                return true
+            }
+            if item.nativeEvent != nil {
+                break
+            }
+        }
+        return false
+    }
+
     package func handle(_ request: JSONRPCRequest, peer: PluginIngressPeer?) async -> JSONRPCResponse {
         guard Self.methods.contains(request.method) else { return .methodNotFound(id: request.id, request.method) }
         guard let peer else { return denied(request.id) }
@@ -71,6 +102,8 @@ package actor OrbieQueryService {
             guard index.hostID == record.hostID else { return denied(request.id) }
             let result = try await read(request, record: record, index: index, instances: instances, caller: verified)
             return .init(id: request.id, result: result)
+        } catch let error as AgentScheduleError {
+            return .init(id: request.id, error: .init(code: error.code, message: error.message))
         } catch {
             return .init(id: request.id, error: .init(code: "orbie_operation_failed", message: error.localizedDescription))
         }
@@ -360,7 +393,7 @@ package actor OrbieQueryService {
         // Automatic reviews can inspect receipts but cannot start a second task
         // via manual send, a preset, or a Workflow. Unconfirmed or failed sends
         // appended to record.messageIDs never lift a still-blocking review.
-        if !["orbie.engines", "orbie.vocabulary.preset", "orbie.vocabulary.show", "orbie.vocabulary.snapshot", "orbie.workflows.validate", "orbie.workflows.backgroundResult"].contains(method) {
+        if !["orbie.engines", "orbie.vocabulary.preset", "orbie.vocabulary.show", "orbie.vocabulary.snapshot", "orbie.workflows.validate", "orbie.workflows.backgroundResult", "orbie.schedules.list", "orbie.schedules.show", "orbie.schedules.history"].contains(method) {
             for id in record.messageIDs.reversed() {
                 guard let item = try await interaction.store.message(id) else { continue }
                 guard item.instance.matchesBinding(caller) else { break }

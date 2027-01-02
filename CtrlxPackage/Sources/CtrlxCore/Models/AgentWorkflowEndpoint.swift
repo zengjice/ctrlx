@@ -42,8 +42,10 @@ public struct AgentWorkflowEndpoint: Identifiable {
     private let supportsEnhancementsCheck: @MainActor @Sendable () -> Bool
     private let supportsPresetMaxRoundsCheck: @MainActor @Sendable () -> Bool
     private let supportsAcceptanceCheck: @MainActor @Sendable () -> Bool
+    private let supportsSchedulesCheck: @MainActor @Sendable () -> Bool
     private let hostHomeDirectoryProvider: @MainActor @Sendable () -> String?
     private let perform: @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
+    private let performSchedule: (@MainActor @Sendable (ManageAgentSchedules) async throws -> AgentScheduleResponse)?
 
     public var isConnected: Bool {
         connected()
@@ -81,6 +83,10 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supportsAcceptanceCheck()
     }
 
+    public var supportsSchedules: Bool {
+        supportsSchedulesCheck() && performSchedule != nil
+    }
+
     public var hostHomeDirectory: String? {
         hostHomeDirectoryProvider()
     }
@@ -96,8 +102,10 @@ public struct AgentWorkflowEndpoint: Identifiable {
         supportsEnhancements: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsPresetMaxRounds: @escaping @MainActor @Sendable () -> Bool = { true },
         supportsAcceptance: @escaping @MainActor @Sendable () -> Bool = { true },
+        supportsSchedules: @escaping @MainActor @Sendable () -> Bool = { false },
         hostHomeDirectory: @escaping @MainActor @Sendable () -> String? = { nil },
-        perform: @escaping @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
+        perform: @escaping @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse,
+        performSchedule: (@MainActor @Sendable (ManageAgentSchedules) async throws -> AgentScheduleResponse)? = nil
     ) {
         self.id = id
         self.name = name
@@ -110,8 +118,10 @@ public struct AgentWorkflowEndpoint: Identifiable {
         self.supportsEnhancementsCheck = supportsEnhancements
         self.supportsPresetMaxRoundsCheck = supportsPresetMaxRounds
         self.supportsAcceptanceCheck = supportsAcceptance
+        self.supportsSchedulesCheck = supportsSchedules
         self.hostHomeDirectoryProvider = hostHomeDirectory
         self.perform = perform
+        self.performSchedule = performSchedule
     }
 
     package func prepareCommand(_ operation: ManageAgentWorkflows.Operation, hostID: UUID? = nil) throws -> ManageAgentWorkflows {
@@ -196,6 +206,26 @@ public struct AgentWorkflowEndpoint: Identifiable {
         }
     }
 
+    public func requestSchedule(
+        _ operation: ManageAgentSchedules.Operation,
+        hostID: UUID? = nil
+    ) async throws -> AgentScheduleResponse {
+        guard isConnected else { throw AgentScheduleError("The Host is offline. Its schedules continue there.", code: "offline") }
+        guard isReady else { throw AgentScheduleError("Waiting for the Host's schedule information.", code: "not_ready") }
+        guard supportsSchedules, let performSchedule else {
+            throw AgentScheduleError("Update CtrlX on \(name) to manage Agent schedules.", code: "unsupported")
+        }
+        let command = ManageAgentSchedules(operation, expectedHostID: hostID)
+        guard try JSONEncoder().encode(command).count <= command.maximumEncodedBytes else {
+            throw AgentScheduleError("The schedule request is too large.", code: "too_large")
+        }
+        let response = try await performSchedule(command)
+        guard response.version == AgentScheduleWire.version, hostID == nil || response.hostID == hostID else {
+            throw AgentScheduleError("The Host or schedule protocol changed. Reload before continuing.", code: "host_mismatch")
+        }
+        return response
+    }
+
     public static func remote(_ host: PairedHost, manager: ViewerConnectionManager?) -> Self {
         let connection = manager?.connection(for: host.id)
         return Self(
@@ -209,18 +239,31 @@ public struct AgentWorkflowEndpoint: Identifiable {
             supportsEnhancements: { connection?.relayClient.hostSupportsWorkflowEnhancements == true },
             supportsPresetMaxRounds: { connection?.relayClient.hostSupportsPresetMaxRounds == true },
             supportsAcceptance: { connection?.relayClient.hostSupportsWorkflowAcceptance == true },
-            hostHomeDirectory: { connection?.relayClient.hostHomeDirectory }
-        ) { command in
-            guard let connection else { throw ViewerRelayClientError.notConnected }
-            let response = try await connection.relayClient.sendCommand(command, paneId: "", timeout: 30).get()
-            guard response.success else {
-                throw ViewerRelayClientError.commandFailed(response.error ?? "The Host rejected the workflow command.")
+            supportsSchedules: { connection?.relayClient.hostAgentScheduleVersion == AgentScheduleWire.version },
+            hostHomeDirectory: { connection?.relayClient.hostHomeDirectory },
+            perform: { command in
+                guard let connection else { throw ViewerRelayClientError.notConnected }
+                let response = try await connection.relayClient.sendCommand(command, paneId: "", timeout: 30).get()
+                guard response.success else {
+                    throw ViewerRelayClientError.commandFailed(response.error ?? "The Host rejected the workflow command.")
+                }
+                guard let workflow = response.agentWorkflow else {
+                    throw UncertainResponseError.missingWorkflowData(response.error)
+                }
+                return workflow
+            },
+            performSchedule: { command in
+                guard let connection else { throw ViewerRelayClientError.notConnected }
+                let response = try await connection.relayClient.sendCommand(command, paneId: "", timeout: 30).get()
+                guard response.success else {
+                    throw ViewerRelayClientError.commandFailed(response.error ?? "The Host rejected the schedule command.")
+                }
+                guard let schedule = response.agentSchedule else {
+                    throw AgentScheduleError(response.error ?? "The Host did not return schedule data.", code: "missing_data")
+                }
+                return schedule
             }
-            guard let workflow = response.agentWorkflow else {
-                throw UncertainResponseError.missingWorkflowData(response.error)
-            }
-            return workflow
-        }
+        )
     }
 }
 

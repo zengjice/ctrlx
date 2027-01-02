@@ -50,6 +50,8 @@ public struct NotificationContent: Codable, Sendable, Equatable {
     public let agentID: AgentID?
     public let orbiter: OrbiterNotificationTarget?
     public let workflow: AgentWorkflowNotificationTarget?
+    public let schedule: AgentScheduleNotificationTarget?
+    public let stableEventID: String?
 
     /// When the event occurred
     public let timestamp: Date
@@ -72,6 +74,8 @@ public struct NotificationContent: Codable, Sendable, Equatable {
         agentID: AgentID? = nil,
         orbiter: OrbiterNotificationTarget? = nil,
         workflow: AgentWorkflowNotificationTarget? = nil,
+        schedule: AgentScheduleNotificationTarget? = nil,
+        stableEventID: String? = nil,
         timestamp: Date = Date(),
         action: NotificationActionContext? = nil
     ) {
@@ -84,6 +88,8 @@ public struct NotificationContent: Codable, Sendable, Equatable {
         self.agentID = agentID
         self.orbiter = orbiter
         self.workflow = workflow
+        self.schedule = schedule
+        self.stableEventID = stableEventID
         self.timestamp = timestamp
         self.action = action
     }
@@ -106,6 +112,8 @@ public struct NotificationContent: Codable, Sendable, Equatable {
             agentID: target,
             orbiter: supported ? orbiter : nil,
             workflow: workflow,
+            schedule: schedule,
+            stableEventID: stableEventID,
             timestamp: timestamp,
             action: target != nil && action?.agent?.agentID == target ? action : nil
         )
@@ -120,7 +128,7 @@ public struct NotificationContent: Codable, Sendable, Equatable {
         var content = self
         while true {
             let encrypted = try await encrypt(content)
-            guard workflow != nil || eventType.hasPrefix("agent.") || eventType == "orbie.scheduled" else { return (content, encrypted) }
+            guard workflow != nil || schedule != nil || eventType.hasPrefix("agent.") || eventType.hasPrefix("schedule.") || eventType == "orbie.scheduled" else { return (content, encrypted) }
             let fields = try APNsFields(
                 encrypted: JSONEncoder().encode(encrypted).base64EncodedString(),
                 pairId: pairId
@@ -136,7 +144,8 @@ public struct NotificationContent: Codable, Sendable, Equatable {
                 subtitle: shortenSubtitle ? content.subtitle.map { Self.truncatedContext($0, maximumUTF8Bytes: $0.utf8.count / 2) } : content.subtitle,
                 body: shortenSubtitle || shortenTitle ? content.body : Self.truncatedContext(content.body, maximumUTF8Bytes: content.body.utf8.count / 2),
                 eventType: eventType, pairId: pairId, paneId: paneId, agentID: agentID,
-                orbiter: orbiter, workflow: workflow, timestamp: timestamp, action: action
+                orbiter: orbiter, workflow: workflow, schedule: schedule, stableEventID: stableEventID,
+                timestamp: timestamp, action: action
             )
             guard shortened != content else {
                 throw AgentWorkflowError("Notification metadata exceeds the APNs payload budget.")
@@ -160,6 +169,8 @@ public struct NotificationContent: Codable, Sendable, Equatable {
         case agentID
         case orbiter
         case workflow
+        case schedule
+        case stableEventID
         case timestamp
         case action
     }
@@ -175,6 +186,8 @@ public struct NotificationContent: Codable, Sendable, Equatable {
         self.agentID = try container.decodeIfPresent(AgentID.self, forKey: .agentID)
         self.orbiter = try container.decodeIfPresent(OrbiterNotificationTarget.self, forKey: .orbiter)
         self.workflow = try container.decodeIfPresent(AgentWorkflowNotificationTarget.self, forKey: .workflow)
+        self.schedule = (try? container.decodeIfPresent(AgentScheduleNotificationTarget.self, forKey: .schedule)) ?? nil
+        self.stableEventID = (try? container.decodeIfPresent(String.self, forKey: .stableEventID)) ?? nil
         self.timestamp = try container.decode(Date.self, forKey: .timestamp)
         // Lenient on purpose (cross-host version skew): a future host may add
         // a `Form` case this build can't decode. A strict decode here would

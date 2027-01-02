@@ -114,6 +114,7 @@
                 method.hasPrefix("agent.")
                 || method.hasPrefix("build.")
                 || method.hasPrefix("workflow.")
+                || method.hasPrefix("schedule.")
                 || method.hasPrefix("orbiter.")
                 || method.hasPrefix("files.")
                 || method.hasPrefix("resources.")

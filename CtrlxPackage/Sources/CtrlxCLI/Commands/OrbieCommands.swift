@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 struct OrbieCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "orbie", abstract: "Manage Agents, Workflows and vocabulary from the verified Orbie conversation", subcommands: [OrbieTabsCommand.self, OrbieAgentsCommand.self, OrbieWorkflowsCommand.self, OrbieEnginesCommand.self, OrbieVocabularyCommand.self])
+    static let configuration = CommandConfiguration(commandName: "orbie", abstract: "Manage Agents, Workflows, Schedules and vocabulary from the verified Orbie conversation", subcommands: [OrbieTabsCommand.self, OrbieAgentsCommand.self, OrbieWorkflowsCommand.self, OrbieSchedulesCommand.self, OrbieEnginesCommand.self, OrbieVocabularyCommand.self])
 }
 
 struct OrbieAgentsCommand: ParsableCommand {
