@@ -30,6 +30,9 @@ public struct RoomNotesView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var timeZone
+    #if os(iOS)
+        @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
     @Dependency(RoomNoteClipboardClient.self) private var clipboard
     @Dependency(PreferencesService.self) private var preferences
     @Dependency(\.continuousClock) private var clock
@@ -479,14 +482,17 @@ public struct RoomNotesView: View {
     // MARK: - Header & Filter
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
+        let note = editing ? notes.first(where: { $0.id == noteID }) : nil
+        return HStack(spacing: 8) {
             if editing {
                 Button { Task { await showList() } } label: {
                     HStack(spacing: 4) {
                         Symbols.chevronLeft.image
                         Text(activeCount == 0 && doneCount > 0 && noteID == nil && !hasContent ? "Done · \(doneCount)" : "Notes")
                             .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
                     .contentShape(Rectangle())
                 }
@@ -497,20 +503,49 @@ public struct RoomNotesView: View {
             }
             HStack(spacing: 8) {
                 Symbols.noteText.image.foregroundStyle(editing ? noteColor : .secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(editing ? (noteID == nil ? "New Note" : "Note") : (showingDone ? "Done Notes" : "Notes"))
-                        .font(.headline)
+                if isCompactVerticalEditing {
+                    Text(noteID == nil ? "New Note" : "Note")
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                    Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Text("·").foregroundStyle(.tertiary)
+                    Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                } else {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(editing ? (noteID == nil ? "New Note" : "Note") : (showingDone ? "Done Notes" : "Notes"))
+                            .font(.headline)
+                            .lineLimit(1)
+                        Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 4)
             }
+            .layoutPriority(-1)
             .allowsHitTesting(false)
+            #if os(iOS)
+                if isCompactVerticalEditing {
+                    if note?.isCompleted != true {
+                        editorPinButton(note: note)
+                    }
+                    RoomNoteReminderControl(
+                        date: $draftReminderDate,
+                        supported: access.supportsDates(),
+                        now: { now },
+                        controlHeight: headerButtonSize,
+                        compactStyle: true
+                    )
+                    .disabled(importingImages || choosingImages)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                }
+            #endif
             if canDiscardUnsavedDraft {
                 Button("Discard", role: .destructive) {
                     discardUnsavedDraft()
                 }
                 .font(.subheadline)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
                 .contentShape(Rectangle())
                 .help(noteID == nil ? "Discard unsaved note" : "Discard unsaved changes")
@@ -538,7 +573,7 @@ public struct RoomNotesView: View {
         }
         .buttonStyle(.borderless)
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, isCompactVerticalEditing ? 4 : 12)
         #if os(macOS)
             .background {
                 FloatingPanelDragArea()
@@ -547,9 +582,17 @@ public struct RoomNotesView: View {
         #endif
     }
 
+    private var isCompactVerticalEditing: Bool {
+        #if os(iOS)
+            editing && verticalSizeClass == .compact
+        #else
+            false
+        #endif
+    }
+
     private var headerButtonSize: CGFloat {
         #if os(iOS)
-            44
+            isCompactVerticalEditing ? 36 : 44
         #else
             28
         #endif
@@ -613,13 +656,15 @@ public struct RoomNotesView: View {
         .accessibilityIdentifier(identifier)
     }
 
+    @ViewBuilder
     private func errorBanner(_ issue: String) -> some View {
-        VStack(spacing: 8) {
-            Text(issue).font(.callout).foregroundStyle(.red).textSelection(.enabled)
-            HStack(spacing: 12) {
+        if isCompactVerticalEditing {
+            HStack(spacing: 8) {
+                Text(issue).font(.caption).foregroundStyle(.red).lineLimit(1).textSelection(.enabled)
+                Spacer(minLength: 4)
                 Button { Task { await reload(force: true) } } label: {
-                    Text("Refresh Notes")
-                        .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                    Text("Refresh Notes").font(.caption)
+                        .frame(minHeight: 28)
                         .contentShape(Rectangle())
                 }
                 if editing, hasContent, error != nil {
@@ -630,14 +675,39 @@ public struct RoomNotesView: View {
                         pendingID = UUID()
                         Task { _ = await finish(animated: true) }
                     } label: {
-                        Text("Save as New Note")
-                            .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                        Text("Save as New Note").font(.caption)
+                            .frame(minHeight: 28)
                             .contentShape(Rectangle())
                     }
                 }
             }
+            .padding(.horizontal, 16).padding(.bottom, 4)
+        } else {
+            VStack(spacing: 8) {
+                Text(issue).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                HStack(spacing: 12) {
+                    Button { Task { await reload(force: true) } } label: {
+                        Text("Refresh Notes")
+                            .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                            .contentShape(Rectangle())
+                    }
+                    if editing, hasContent, error != nil {
+                        Button {
+                            noteID = nil
+                            originalContent = nil
+                            originalReminderDate = nil
+                            pendingID = UUID()
+                            Task { _ = await finish(animated: true) }
+                        } label: {
+                            Text("Save as New Note")
+                                .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16).padding(.bottom, 10)
         }
-        .padding(.horizontal, 16).padding(.bottom, 10)
     }
 
     private func contentProgressTitle(for purpose: ContentRequest.Purpose) -> String {
@@ -652,19 +722,22 @@ public struct RoomNotesView: View {
 
     private var editor: some View {
         let note = notes.first(where: { $0.id == noteID })
-        return VStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    RoundedRectangle(cornerRadius: 2).fill(noteColor.opacity(0.65))
-                        .frame(width: 32, height: 4)
-                    Spacer()
-                    if note?.isCompleted != true {
-                        editorPinButton(note: note)
+        let compact = isCompactVerticalEditing
+        return VStack(spacing: compact ? 6 : 12) {
+            VStack(alignment: .leading, spacing: compact ? 0 : 6) {
+                if !compact {
+                    HStack(spacing: 8) {
+                        RoundedRectangle(cornerRadius: 2).fill(noteColor.opacity(0.65))
+                            .frame(width: 32, height: 4)
+                        Spacer()
+                        if note?.isCompleted != true {
+                            editorPinButton(note: note)
+                        }
                     }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 6)
+                    .padding(.top, 6)
                 }
-                .padding(.leading, 14)
-                .padding(.trailing, 6)
-                .padding(.top, 6)
                 AgentNoteTextEditor(
                     content: $draft,
                     selectAll: noteID != nil,
@@ -684,17 +757,28 @@ public struct RoomNotesView: View {
                 .accessibilityIdentifier("agent-note-editor")
             }
             .background(AgentNotePaper(color: noteColor))
+            .overlay(alignment: .topLeading) {
+                if compact {
+                    RoundedRectangle(cornerRadius: 1.5).fill(noteColor.opacity(0.65))
+                        .frame(width: 32, height: 3)
+                        .padding(.leading, 12)
+                        .padding(.top, 4)
+                        .allowsHitTesting(false)
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 13))
             .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(noteColor.opacity(0.3), lineWidth: 0.5).allowsHitTesting(false))
 
             #if os(iOS)
-                RoomNoteEditorStatusReminderRow(
-                    reminderDate: $draftReminderDate,
-                    supportsDates: access.supportsDates(),
-                    now: { now },
-                    reminderDisabled: importingImages || choosingImages
-                ) { allowsMultiline in
-                    statusControls(note, flexiblePill: true, allowsMultilineStatus: allowsMultiline)
+                if !compact {
+                    RoomNoteEditorStatusReminderRow(
+                        reminderDate: $draftReminderDate,
+                        supportsDates: access.supportsDates(),
+                        now: { now },
+                        reminderDisabled: importingImages || choosingImages
+                    ) { allowsMultiline in
+                        statusControls(note, flexiblePill: true, allowsMultilineStatus: allowsMultiline)
+                    }
                 }
             #else
                 RoomNoteReminderControl(date: $draftReminderDate, supported: access.supportsDates(), now: { now })
@@ -716,7 +800,7 @@ public struct RoomNotesView: View {
 
             editorActionBar(note: note)
         }
-        .padding(.horizontal, 16).padding(.bottom, 16)
+        .padding(.horizontal, 16).padding(.bottom, compact ? 6 : 16)
     }
 
     private func editorPinButton(note: RoomNoteSummary?) -> some View {
@@ -746,13 +830,15 @@ public struct RoomNotesView: View {
     }
 
     private func editorActionBar(note: RoomNoteSummary?) -> some View {
-        HStack(spacing: 4) {
+        let compact = isCompactVerticalEditing
+        let buttonSize: CGFloat = compact ? 36 : 44
+        return HStack(spacing: 4) {
             Menu {
                 Button("Photo Library…") { chooseImages(photos: true) }
                 Button("Choose image files…") { chooseImages(photos: false) }
             } label: {
                 Label("Add images", symbol: .photoBadgePlus).labelStyle(.iconOnly)
-                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    .frame(minWidth: buttonSize, minHeight: buttonSize).contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .help(access.supportsImages() ? "Add Images" : "Update the Host Mac to use images in notes.")
@@ -766,7 +852,7 @@ public struct RoomNotesView: View {
 
             Button { copyFeedbackID = copy(draft) ? UUID() : nil } label: {
                 Label("Copy", symbol: copyFeedbackID == nil ? .docOnDoc : .checkmark).labelStyle(.iconOnly)
-                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    .frame(minWidth: buttonSize, minHeight: buttonSize).contentShape(Rectangle())
             }
             .buttonStyle(.borderless).disabled(!hasContent)
             .help(copyFeedbackID == nil ? "Copy Note" : "Copied").accessibilityLabel("Copy Note")
@@ -790,7 +876,7 @@ public struct RoomNotesView: View {
                 let targetAvailable = terminalSender.isAvailable
                 Button { Task { await sendCurrentDraftToTerminal() } } label: {
                     Label("Send to Terminal", symbol: .paperplaneFill).labelStyle(.iconOnly)
-                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                        .frame(minWidth: buttonSize, minHeight: buttonSize).contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .disabled(!canSendCurrentDraftToTerminal)
@@ -810,12 +896,18 @@ public struct RoomNotesView: View {
                     activeAlert = .delete(note)
                 }
             } label: {
-                Symbols.trash.image.frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                Symbols.trash.image.frame(minWidth: buttonSize, minHeight: buttonSize).contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .help("Delete Note").accessibilityLabel("Delete Note")
             .accessibilityIdentifier("agent-note-editor-delete")
             .disabled(note == nil || importingImages)
+
+            #if os(iOS)
+                if compact {
+                    statusControls(note, flexiblePill: true, allowsMultilineStatus: false, controlHeight: buttonSize)
+                }
+            #endif
 
             Spacer(minLength: 4)
 
@@ -823,12 +915,15 @@ public struct RoomNotesView: View {
                 Text("Save & Close")
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 12)
-                    .frame(minWidth: 44, minHeight: 36)
+                    .frame(minWidth: 44, minHeight: compact ? 32 : 36)
             }
             .keyboardShortcut(.return, modifiers: .command)
             .buttonStyle(.borderedProminent)
-            .frame(minWidth: 44, minHeight: 44)
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(2)
+            .frame(minWidth: 44, minHeight: buttonSize)
             .contentShape(Rectangle())
             .help("Save & Close").accessibilityLabel("Save & Close")
             .accessibilityIdentifier("agent-note-editor-save")
@@ -840,7 +935,8 @@ public struct RoomNotesView: View {
     private func statusControls(
         _ note: RoomNoteSummary?,
         flexiblePill: Bool = false,
-        allowsMultilineStatus: Bool = false
+        allowsMultilineStatus: Bool = false,
+        controlHeight: CGFloat = 44
     ) -> some View {
         let unavailable = noteID != nil && note == nil
         RoomNoteEditorStatusControls(
@@ -851,6 +947,7 @@ public struct RoomNotesView: View {
             disabled: unavailable || !canChangeStatus || !hasContent || importingImages || choosingImages,
             flexibleStatusPill: flexiblePill,
             allowsMultilineStatus: allowsMultilineStatus,
+            controlHeight: controlHeight,
             onRevert: { Task { await revertStatus(note) } },
             onAdvance: { Task { await advanceStatus(note) } }
         )
@@ -1839,6 +1936,7 @@ struct RoomNoteEditorStatusControls: View {
     let disabled: Bool
     var flexibleStatusPill = false
     var allowsMultilineStatus = false
+    var controlHeight: CGFloat = 44
     let onRevert: () -> Void
     let onAdvance: () -> Void
 
@@ -1850,7 +1948,7 @@ struct RoomNoteEditorStatusControls: View {
                     .frame(minWidth: 30, minHeight: 26)
                     .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
                     .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5))
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: controlHeight, minHeight: controlHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1868,17 +1966,19 @@ struct RoomNoteEditorStatusControls: View {
             Button(action: onAdvance) {
                 Label(title, symbol: unavailable ? .exclamationmarkTriangle : status.symbol)
                     .lineLimit(allowsMultilineStatus ? nil : 1)
+                    .truncationMode(.tail)
                     .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: !allowsMultilineStatus, vertical: true)
+                    .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, controlHeight < 44 ? 4 : 6)
                     .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
                     .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5))
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: controlHeight, minHeight: controlHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .layoutPriority(allowsMultilineStatus ? 0 : 1)
             .opacity(disabled ? 0.45 : 1)
             .disabled(disabled)
             .help(hint)
@@ -1892,7 +1992,7 @@ struct RoomNoteEditorStatusControls: View {
                     .lineLimit(1)
             }
             .buttonStyle(.bordered).tint(.secondary)
-            .frame(minWidth: 44, minHeight: 44)
+            .frame(minWidth: controlHeight, minHeight: controlHeight)
             .contentShape(Rectangle())
             .disabled(disabled)
             .help(hint)
